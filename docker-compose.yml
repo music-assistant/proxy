@@ -1,0 +1,32 @@
+services:
+  redis:
+    image: valkey/valkey:8-alpine
+    container_name: map-redis
+    # Bound cache memory and evict least-recently-used keys when full: cache
+    # keys are derived from client-controlled URLs, so the dataset must not be
+    # allowed to grow without limit. Mirror this policy in production.
+    command: ['valkey-server', '--maxmemory', '256mb', '--maxmemory-policy', 'allkeys-lru']
+    ports:
+      - '6379:6379'
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'valkey-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - '3002:3002'
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 3002
+      REDIS_URL: redis://redis:6379
+      PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped

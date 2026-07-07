@@ -1,0 +1,54 @@
+name: Release Action
+
+on:
+  release:
+    types:
+      - published
+
+concurrency:
+  group: '${{ github.workflow }}'
+  cancel-in-progress: true
+
+jobs:
+  publish_container:
+    name: Publish Container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Get version number
+        id: version
+        env:
+          GH_REF: ${{ github.ref }}
+        run: |
+          version=$(echo "$GH_REF" | awk -F"/" '{print $NF}' )
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Get lowercase owner
+        id: owner
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Populate version.json
+        run: |
+          hash=$(git rev-parse HEAD)
+          echo "{\"version\": {\"hash\": \"$hash\", \"version\": \"${{ steps.version.outputs.version }}\"}}" > ./version.json
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Deployment is handled separately: Ansible pulls this image onto the host.
+      - name: Build and push
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          push: true
+          tags: "ghcr.io/${{ steps.owner.outputs.owner }}/music-assistant-proxy:${{ steps.version.outputs.version }}"
+

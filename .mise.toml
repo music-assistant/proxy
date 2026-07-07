@@ -1,0 +1,114 @@
+[tools]
+node = "24.0.0"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Primary Tasks (wrap script/* per the OHF task conventions)
+# ─────────────────────────────────────────────────────────────────────────────
+
+[tasks.setup]
+description = "First-time project setup (deps, .env)"
+run = "script/setup"
+
+[tasks.update]
+description = "Update the project after git pull"
+run = "script/update"
+
+[tasks.dev]
+description = "Start the local development server"
+run = "script/server"
+
+[tasks.test]
+description = "Run the test suite"
+run = "script/test"
+
+[tasks.ci]
+description = "Run the full CI suite (lint, format, typecheck, test, build)"
+run = "script/cibuild"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Development Tasks
+# ─────────────────────────────────────────────────────────────────────────────
+
+[tasks.build]
+description = "Build the NestJS application"
+run = "./node_modules/.bin/nest build"
+
+[tasks."dev:debug"]
+description = "Start the development server with the debugger attached"
+run = "./node_modules/.bin/nest start --debug --watch"
+
+[tasks."start:prod"]
+description = "Start the production build"
+run = "node dist/main"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Code Quality Tasks
+# ─────────────────────────────────────────────────────────────────────────────
+
+[tasks.lint]
+description = "Run ESLint"
+run = "./node_modules/.bin/eslint \"{src,apps,libs,test}/**/*.ts\""
+
+[tasks."lint:fix"]
+description = "Run ESLint with auto-fix"
+run = "./node_modules/.bin/eslint \"{src,apps,libs,test}/**/*.ts\" --fix"
+
+[tasks.format]
+description = "Format code with Prettier"
+run = "./node_modules/.bin/prettier --write \"src/**/*.ts\""
+
+[tasks."format:check"]
+description = "Check formatting with Prettier"
+run = "./node_modules/.bin/prettier --check \"src/**/*.ts\""
+
+[tasks.typecheck]
+description = "Type-check without emitting"
+run = "./node_modules/.bin/tsc --noEmit"
+
+[tasks.check]
+description = "Run lint, format and type checks"
+depends = ["lint", "format:check", "typecheck"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Testing Tasks
+# ─────────────────────────────────────────────────────────────────────────────
+
+[tasks."test:watch"]
+description = "Run tests in watch mode"
+run = "./node_modules/.bin/jest --watch"
+
+[tasks."test:cov"]
+description = "Run tests with coverage"
+run = "./node_modules/.bin/jest --coverage"
+
+[tasks."test:e2e"]
+description = "Run end-to-end tests"
+run = "./node_modules/.bin/jest --config ./test/jest-e2e.json"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Docker Tasks
+# ─────────────────────────────────────────────────────────────────────────────
+
+[tasks."docker:build"]
+description = "Build the Docker image"
+run = "docker build -t music-assistant-proxy ."
+
+[tasks."docker:up"]
+description = "Start services with docker compose"
+run = "docker compose up -d"
+
+[tasks."docker:down"]
+description = "Stop services with docker compose"
+run = "docker compose stop"
+
+[tasks."docker:logs"]
+description = "View docker compose logs"
+run = "docker compose logs -f"
+
+[tasks.clean]
+description = "Remove build artifacts and dependencies"
+run = "rm -rf node_modules dist .tsbuildinfo tsconfig.tsbuildinfo coverage"
+
+[env]
+_.file = ".env"

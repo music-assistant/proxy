@@ -1,0 +1,7 @@
+# pnpm reads build-script approval decisions from here.
+# unrs-resolver ships a native binary used by the ESLint import resolver — allow its build.
+# @nestjs/core and @scarf/scarf only run install-time analytics (Scarf telemetry) — keep blocked.
+allowBuilds:
+  '@nestjs/core': false
+  '@scarf/scarf': false
+  unrs-resolver: true

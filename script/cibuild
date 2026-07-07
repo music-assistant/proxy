@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -e
+
+cd "$(dirname "$0")/.."
+
+script/bootstrap
+
+pnpm lint
+pnpm exec prettier --check "src/**/*.ts"
+pnpm exec tsc --noEmit
+pnpm test
+pnpm build
