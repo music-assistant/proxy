@@ -1,0 +1,62 @@
+# Dependencies
+node_modules
+pnpm-lock.yaml
+
+# Build output
+dist
+build
+*.tsbuildinfo
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# Testing
+coverage
+.nyc_output
+*.log
+
+# CI/CD
+.github
+
+# Documentation
+*.md
+!README.md
+docs
+
+# Development files
+.husky
+.prettierrc
+.eslintrc*
+eslint.config.*
+jest.config.js
+test
+# Note: tsconfig*.json and nest-cli.json are needed for build
+
+# Misc
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp
+*.temp
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose*.yml
+
+# Devcontainer
+.devcontainer

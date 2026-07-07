@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    // Keep GitHub Actions pinned to commit SHAs (with version comments)
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      // Group NestJS framework packages so they upgrade in lockstep
+      "groupName": "NestJS",
+      "matchPackageNames": ["@nestjs/**"]
+    }
+  ]
+}

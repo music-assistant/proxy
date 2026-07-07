@@ -1,0 +1,226 @@
+specification {
+  element person
+  element system
+  element container
+  element component
+
+  element group
+
+  relationship uses
+  relationship queries
+  relationship publishes
+  relationship calls
+  relationship stores
+  relationship retrieves
+  relationship fetches
+}
+
+model {
+
+  // External Actors
+  massInstall = person 'Music Assistant Install' {
+    description 'A Music Assistant install requesting third-party music metadata on behalf of a user'
+    icon https://icons.terrastruct.com/essentials%2F359-users.svg
+  }
+
+  // External Systems — the v1 provider allowlist (MusicBrainz intentionally excluded)
+  theaudiodb = system 'TheAudioDB' {
+    description 'Artist/album/track metadata and artwork'
+    technology 'Public REST API'
+    link https://theaudiodb.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  fanarttv = system 'Fanart.tv' {
+    description 'Music artwork and fan art (HTTP only)'
+    technology 'Public REST API'
+    link http://webservice.fanart.tv
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  lrclib = system 'LRCLIB' {
+    description 'Synchronized and plain song lyrics'
+    technology 'Public REST API'
+    link https://lrclib.net
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  tunein = system 'TuneIn (Radiotime OPML)' {
+    description 'Radio station directory and stream metadata'
+    technology 'Public OPML API'
+    link https://opml.radiotime.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  radioparadise = system 'Radio Paradise' {
+    description 'Radio station now-playing and metadata'
+    technology 'Public REST API'
+    link https://api.radioparadise.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  itunes = system 'iTunes Search' {
+    description 'Apple iTunes catalog search and artwork'
+    technology 'Public REST API'
+    link https://itunes.apple.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  archive = system 'Internet Archive' {
+    description 'Archive.org metadata and media'
+    technology 'Public REST API'
+    link https://archive.org
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  phishin = system 'Phish.in' {
+    description 'Phish live show recordings and metadata'
+    technology 'Public REST API'
+    link https://phish.in
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  radiobrowser = system 'Radio Browser' {
+    description 'Community radio station directory'
+    technology 'Public REST API'
+    link https://api.radio-browser.info
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  // Cache store
+  redisCache = system 'Redis / Valkey' {
+    description 'Shared response cache for the fleet'
+    technology 'Redis / Valkey'
+    icon https://icon.icepanel.io/Technology/svg/Redis.svg
+
+    redisStore = container 'Cache Store' {
+      description 'One Hash per cached entry (status, headers, storedAt, upstream, canon, body) with per-key TTL'
+      technology 'Redis / Valkey'
+      icon https://icon.icepanel.io/Technology/svg/Redis.svg
+    }
+  }
+
+  // Main Application System
+  maProxy = system 'Music Assistant Proxy' {
+    description 'Transparent shared caching reverse-proxy for public music-metadata APIs'
+    technology 'NestJS'
+    icon https://icon.icepanel.io/Technology/svg/Nest.js.svg
+
+    // Application Container
+    nestjsApp = container 'NestJS Proxy App' {
+      description 'Main proxy server'
+      technology 'Node.js 24, NestJS, TypeScript'
+      icon https://icon.icepanel.io/Technology/svg/Node.js.svg
+
+      proxyController = component 'ProxyController' {
+        description 'Handles GET/HEAD /v1/<provider>/<path>; splits the raw URL into upstream path and query'
+        technology 'NestJS Controller'
+        icon https://icons.terrastruct.com/essentials%2F190-play.svg
+        -> proxyService 'delegates request to'
+      }
+
+      proxyService = component 'ProxyService' {
+        description 'Enforces the provider allowlist; orchestrates HIT/MISS flow, single-flight coalescing, TTL and storage decisions (MAX_CACHEABLE_BYTES)'
+        technology 'NestJS Service'
+        icon https://icons.terrastruct.com/essentials%2F308-link.svg
+        -> cacheKeyService 'builds cache key with'
+        -> redisCacheService 'reads/writes cached responses via'
+        -> upstreamClient 'fetches on miss via'
+        -> metricsService 'records hit/miss/error via'
+      }
+
+      cacheKeyService = component 'CacheKeyService' {
+        description 'Canonicalizes provider+method+path+sorted query+Accept headers into a sha256 mapx:v1: key'
+        technology 'NestJS Service'
+        icon https://icons.terrastruct.com/essentials%2F071-data.svg
+      }
+
+      redisCacheService = component 'RedisCacheService' {
+        description 'Binary-safe storage/replay of response Hashes; pipelined hset+expire'
+        technology 'NestJS Service, ioredis'
+        icon https://icon.icepanel.io/Technology/svg/Redis.svg
+        -> redisCache.redisStore 'stores and retrieves entries' {
+          technology 'RESP / ioredis'
+        }
+      }
+
+      upstreamClient = component 'UpstreamClient' {
+        description 'Forwards misses upstream with an abort-based timeout and a hard download cap (MAX_FETCH_BYTES); never logs secret-bearing URLs'
+        technology 'NestJS Service, undici/fetch'
+        icon https://icons.terrastruct.com/essentials%2F092-network.svg
+        -> theaudiodb 'fetches on miss' { technology 'HTTPS' }
+        -> fanarttv 'fetches on miss' { technology 'HTTP' }
+        -> lrclib 'fetches on miss' { technology 'HTTPS' }
+        -> tunein 'fetches on miss' { technology 'HTTPS' }
+        -> radioparadise 'fetches on miss' { technology 'HTTPS' }
+        -> itunes 'fetches on miss' { technology 'HTTPS' }
+        -> archive 'fetches on miss' { technology 'HTTPS' }
+        -> phishin 'fetches on miss' { technology 'HTTPS' }
+        -> radiobrowser 'fetches on miss' { technology 'HTTPS' }
+      }
+
+      metricsService = component 'MetricsService' {
+        description 'In-memory per-provider counters (hits, misses, coalesced, errors, rejected, bypass) served as a JSON snapshot at GET /metrics'
+        technology 'NestJS Service'
+        icon https://icons.terrastruct.com/essentials%2F326-gauge.svg
+      }
+    }
+  }
+
+  // External Actor to System Relationships
+  massInstall -> maProxy 'requests metadata' {
+    technology 'HTTPS, GET /v1/<provider>/<path>'
+  }
+
+  maProxy -> redisCache 'caches responses in' {
+    technology 'Redis / Valkey'
+  }
+
+  maProxy -> theaudiodb 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> fanarttv 'fetches on miss' { technology 'HTTP' }
+  maProxy -> lrclib 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> tunein 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> radioparadise 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> itunes 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> archive 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> phishin 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> radiobrowser 'fetches on miss' { technology 'HTTPS' }
+}
+
+views {
+
+  view index {
+    title 'Music Assistant Proxy - System Context'
+
+    include *
+
+    exclude maProxy.nestjsApp.*
+    exclude redisCache.*
+  }
+
+  view container {
+    title 'Music Assistant Proxy - Container View'
+
+    include
+      massInstall,
+      redisCache,
+      theaudiodb,
+      fanarttv,
+      lrclib,
+      tunein,
+      radioparadise,
+      itunes,
+      archive,
+      phishin,
+      radiobrowser,
+      maProxy.nestjsApp
+
+    exclude maProxy.nestjsApp.*
+  }
+
+  view components of maProxy.nestjsApp {
+    title 'Music Assistant Proxy - Component View'
+
+    include *
+  }
+}

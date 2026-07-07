@@ -1,0 +1,21 @@
+{
+  "name": "Music Assistant Proxy",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    // mise manages the Node.js version (from .mise.toml) and tasks
+    "ghcr.io/devcontainers-extra/features/mise:1": {},
+    // Needed for `docker compose up -d redis` (the Valkey cache store)
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "postCreateCommand": "mise trust --yes && mise install && mise setup",
+  "forwardPorts": [3002, 6379],
+  "portsAttributes": {
+    "3002": { "label": "proxy" },
+    "6379": { "label": "valkey" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["dbaeumer.vscode-eslint", "esbenp.prettier-vscode"]
+    }
+  }
+}
