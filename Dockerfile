@@ -1,5 +1,5 @@
 # ---------- Base ----------
-FROM node:24-alpine AS base
+FROM node:24-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS base
 WORKDIR /app
 
 ENV PNPM_HOME=/pnpm
@@ -33,7 +33,7 @@ RUN ./node_modules/.bin/nest build
 RUN pnpm prune --prod --ignore-scripts
 
 # ---------- Runtime ----------
-FROM node:24-alpine AS runner
+FROM node:24-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 

@@ -3,8 +3,16 @@
   "extends": [
     "config:recommended",
     // Keep GitHub Actions pinned to commit SHAs (with version comments)
-    "helpers:pinGitHubActionDigests"
+    "helpers:pinGitHubActionDigests",
+    // Same for container base images: keep every external FROM / image: on a
+    // digest, and keep that digest updated
+    "docker:pinDigests"
   ],
+  // Per OHF quality standards: dashboard on, 7-day cooldown on new releases, so
+  // a compromised release has time to be spotted and unpublished before this
+  // repo is offered it.
+  "dependencyDashboard": true,
+  "minimumReleaseAge": "7 days",
   "packageRules": [
     {
       // Group NestJS framework packages so they upgrade in lockstep
