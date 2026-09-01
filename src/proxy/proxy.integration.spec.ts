@@ -193,9 +193,8 @@ describe('Proxy integration', (): void => {
     )
 
     const responses = await Promise.all(
-      Array.from(
-        { length: 5 },
-        (): request.Test => request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=a&track=b'),
+      Array.from({ length: 5 }, (): request.Test =>
+        request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=a&track=b'),
       ),
     )
 
