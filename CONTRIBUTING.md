@@ -150,6 +150,23 @@ If the automated workflow doesn't trigger, you can manually run it:
 5. Select the branch (usually `main`)
 6. Click **Run workflow**
 
+## Module System
+
+This package is native ESM (`"type": "module"`, TypeScript `module: nodenext`).
+Two consequences worth knowing:
+
+- **Relative imports need the `.js` extension**, even from a `.ts` file:
+  `import { ProxyService } from './proxy.service.js'`. ESLint enforces this via
+  `file-extension-in-import-ts`.
+- **A type used in a decorated signature must be imported with `import type`**
+  (or a namespace import). `isolatedModules` is on, so the compiler cannot tell
+  on its own whether such an import is erasable.
+
+Sentry's OpenTelemetry instrumentation cannot patch modules that are already
+linked, so `src/instrument.ts` is preloaded with `node --import
+./dist/instrument.js` rather than imported from `main.ts`. Any new entry point
+needs the same flag.
+
 ## Code Quality
 
 Before submitting a PR:

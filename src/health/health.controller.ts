@@ -6,7 +6,7 @@ import { Controller, Get, Inject } from '@nestjs/common'
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger'
 
 import { HEALTH_CONFIG } from './health.constants.js'
-import { HealthControllerConfigParams } from './health.module.js'
+import type { HealthControllerConfigParams } from './health.module.js'
 import { Version } from './health.models.js'
 
 let lastTrigger = Date.now() - 60_000
