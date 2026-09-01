@@ -50,7 +50,11 @@ COPY --from=builder /app/dist ./dist
 
 EXPOSE 3002
 
+# `node -e` runs as CommonJS, which cannot `require` from this ESM package, so
+# the probe uses the global fetch instead.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:3002/__heartbeat__', (r) => {process.exit(r.statusCode === 200 ? 0 : 1)})" || exit 1
+  CMD node -e "fetch('http://localhost:3002/__heartbeat__').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" || exit 1
 
-CMD ["node", "dist/main.js"]
+# Sentry's OpenTelemetry instrumentation must be preloaded before the app graph
+# is linked; under ESM that means --import, not a top-level import in main.ts.
+CMD ["node", "--import", "./dist/instrument.js", "dist/main.js"]

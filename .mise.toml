@@ -36,11 +36,11 @@ run = "./node_modules/.bin/nest build"
 
 [tasks."dev:debug"]
 description = "Start the development server with the debugger attached"
-run = "./node_modules/.bin/nest start --debug --watch"
+run = "./node_modules/.bin/nest start --debug --watch --exec \"node --import ./dist/instrument.js\""
 
 [tasks."start:prod"]
 description = "Start the production build"
-run = "node dist/main"
+run = "node --import ./dist/instrument.js dist/main.js"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Code Quality Tasks
@@ -76,15 +76,15 @@ depends = ["lint", "format:check", "typecheck"]
 
 [tasks."test:watch"]
 description = "Run tests in watch mode"
-run = "./node_modules/.bin/jest --watch"
+run = "node --experimental-vm-modules node_modules/jest/bin/jest.js --watch"
 
 [tasks."test:cov"]
 description = "Run tests with coverage"
-run = "./node_modules/.bin/jest --coverage"
+run = "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage"
 
 [tasks."test:e2e"]
 description = "Run end-to-end tests"
-run = "./node_modules/.bin/jest --config ./test/jest-e2e.json"
+run = "node --experimental-vm-modules node_modules/jest/bin/jest.js --config ./test/jest-e2e.json"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Docker Tasks

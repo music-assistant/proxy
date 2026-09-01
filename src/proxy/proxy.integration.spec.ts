@@ -1,6 +1,6 @@
 import { INestApplication } from '@nestjs/common'
 import { Test, TestingModule } from '@nestjs/testing'
-import * as request from 'supertest'
+import request from 'supertest'
 import RedisMock from 'ioredis-mock'
 import { AppModule } from '../app.module.js'
 import { REDIS_CLIENT } from '../redis/redis.constants.js'

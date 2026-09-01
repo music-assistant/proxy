@@ -1,10 +1,15 @@
 import * as Sentry from '@sentry/nestjs'
 
 /**
- * Sentry must be initialized before any other module is loaded, so this file
- * is imported first in main.ts. Reads process.env directly because it runs
- * before the ConfigModule exists; SENTRY_DSN is validated by the config schema
- * on bootstrap regardless. When SENTRY_DSN is unset the SDK stays disabled.
+ * Sentry must be initialized before any other module is loaded. Under ESM a
+ * top-level import in main.ts is too late: module bindings are resolved before
+ * any code runs, so the OpenTelemetry instrumentation would have nothing left
+ * to patch. This file is therefore preloaded with `node --import
+ * ./dist/instrument.js` (see the start scripts and the Dockerfile CMD).
+ *
+ * Reads process.env directly because it runs before the ConfigModule exists;
+ * SENTRY_DSN is validated by the config schema on bootstrap regardless. When
+ * SENTRY_DSN is unset the SDK stays disabled.
  */
 
 /** Query parameters whose values are secrets and must never reach Sentry. */
