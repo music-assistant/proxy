@@ -1,5 +1,4 @@
 import typescriptEslintEslintPlugin from "@typescript-eslint/eslint-plugin";
-import fileExtensionInImportTs from "eslint-plugin-file-extension-in-import-ts";
 import prettier from "eslint-plugin-prettier";
 import globals from "globals";
 import tsParser from "@typescript-eslint/parser";
@@ -21,7 +20,6 @@ export default [{
 }, ...compat.extends("plugin:@typescript-eslint/recommended", "plugin:prettier/recommended"), {
     plugins: {
         "@typescript-eslint": typescriptEslintEslintPlugin,
-        "file-extension-in-import-ts": fileExtensionInImportTs,
         "prettier": prettier,
     },
 
@@ -56,7 +54,6 @@ export default [{
         "@typescript-eslint/no-floating-promises": "error",
         "no-console": "error",
         "eqeqeq": ["error", "always"],
-        "file-extension-in-import-ts/file-extension-in-import-ts": "error",
         "@typescript-eslint/no-namespace": "off",
         "prettier/prettier": ["error"],
     },
