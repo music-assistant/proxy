@@ -1,6 +1,6 @@
 services:
   redis:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:8-alpine@sha256:b21fd94099dcd4bc6b2b9230daef69b6558b887ad4a2a1afe56ff6e745a88cdb
     container_name: map-redis
     # Bound cache memory and evict least-recently-used keys when full: cache
     # keys are derived from client-controlled URLs, so the dataset must not be
