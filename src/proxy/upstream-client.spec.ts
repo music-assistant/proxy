@@ -50,7 +50,7 @@ describe('UpstreamClient', (): void => {
     )
   })
 
-  it('never exposes the real URL in exceptions — only the safe variant', async (): Promise<void> => {
+  it('never exposes the real URL in exceptions - only the safe variant', async (): Promise<void> => {
     const failingFetch = async (): Promise<Response> => {
       throw new Error('connect ECONNREFUSED')
     }
@@ -58,6 +58,22 @@ describe('UpstreamClient', (): void => {
 
     try {
       await client.fetch(baseInput())
+      fail('expected UpstreamException')
+    } catch (error) {
+      const exception = error as UpstreamException
+      expect(exception).toBeInstanceOf(UpstreamException)
+      expect(JSON.stringify({ msg: exception.message, ctx: exception.context })).not.toContain(
+        'realsecret',
+      )
+      expect(exception.context?.url).toBe(SAFE_URL)
+    }
+  })
+
+  it('reports only the safe URL when the body exceeds maxFetchBytes', async (): Promise<void> => {
+    const client = clientReturning(Buffer.alloc(8192, 0x61))
+
+    try {
+      await client.fetch(baseInput({ maxFetchBytes: 4096 }))
       fail('expected UpstreamException')
     } catch (error) {
       const exception = error as UpstreamException

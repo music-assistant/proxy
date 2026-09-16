@@ -1,11 +1,16 @@
-import { Controller, Get, Head, Logger, Param, Req, Res } from '@nestjs/common'
+import { BadRequestException, Controller, Get, Head, Logger, Param, Req, Res } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { ProxyService } from './proxy.service.js'
 
 /**
  * Catch-all reverse-proxy controller mounted under /v1/:provider/*.
- * The upstream path and query are derived from the raw request URL rather
- * than the parsed wildcard to preserve exact encoding.
+ * The upstream path and query are derived from the raw request URL rather than
+ * the parsed wildcard: the PATH has to arrive at `canonicalizePath` exactly as
+ * the client spelled it, because deciding what `%2f` or `..` means is that
+ * function's job and no parser upstream of it may pre-empt it. The query is a
+ * different matter - it is deliberately re-serialized into one canonical
+ * spelling downstream so the fetched URL and the key it is stored under cannot
+ * disagree; see `stripCredentialParams`.
  */
 @Controller('v1')
 export class ProxyController {
@@ -45,10 +50,15 @@ export class ProxyController {
 
   /**
    * Shared request handler: delegates to ProxyService and writes the status,
-   * headers and cache metadata (X-Cache, Age) onto the Express response.
+   * headers and cache metadata (X-Cache, Age) onto the Express response. A HEAD
+   * served from the cache ends without a body but carries the same length and
+   * validators as the equivalent GET; a HEAD miss describes nothing it did not
+   * receive.
    * @param provider - The provider key from the route.
    * @param req - The incoming Express request.
    * @param res - The Express response to write to.
+   * @throws BadRequestException if the upstream path cannot be recovered from
+   * the raw request URL.
    */
   private async proxy(provider: string, req: Request, res: Response): Promise<void> {
     const { path, query } = this.splitRemainder(req.originalUrl, provider)
@@ -65,31 +75,90 @@ export class ProxyController {
     for (const [name, value] of Object.entries(result.headers)) {
       res.setHeader(name, value)
     }
-    res.setHeader('Content-Length', result.body.length)
     res.setHeader('X-Cache', result.cache)
     if (result.cache === 'HIT') {
       res.setHeader('Age', String(result.ageSec))
     }
 
     if (req.method === 'HEAD') {
+      // A HEAD is answered from the cache when there is an entry and from a
+      // real upstream HEAD when there is not, and an upstream HEAD returns no
+      // body by design - the miss is deliberately not upgraded to a GET. So
+      // only a HIT has the bytes of the representation behind it, and only a
+      // HIT may describe them: on a miss, `Content-Length: 0` and a generated
+      // ETag are both claims about a resource this response never saw.
+      if (result.cache === 'HIT') {
+        res.setHeader('Content-Length', result.body.length)
+        this.setGeneratedEtag(req, res, result.body)
+      }
       res.end()
       return
     }
 
+    res.setHeader('Content-Length', result.body.length)
     res.send(result.body)
+  }
+
+  /**
+   * Applies the ETag that Express would have generated for the equivalent GET.
+   *
+   * The HEAD path ends via `res.end()`, which skips the ETag generation
+   * `res.send()` performs, so a conditional-request client saw a validator on
+   * the GET and none on the HEAD for the same resource. Generating it from the
+   * same body through the app's own `etag fn` keeps the two byte-identical.
+   *
+   * Express only generates an ETag when the response does not already carry
+   * one, so an upstream ETag replayed from the cache entry still wins; this
+   * mirrors that. Last-Modified needs no such treatment - it comes from the
+   * stored headers and is already set on both paths.
+   *
+   * Call this only where the body IS the representation. Running it on a HEAD
+   * miss, whose body is zero bytes by design, handed the client
+   * `W/"0-47DEQpj..."` - a perfectly well-formed validator for a resource that
+   * is neither empty nor that ETag, which a conditional GET would then act on.
+   * @param req - The incoming request, used to reach the app's etag function.
+   * @param res - The response to set the header on.
+   * @param body - The body the equivalent GET would have sent.
+   */
+  private setGeneratedEtag(req: Request, res: Response, body: Buffer): void {
+    if (res.getHeader('ETag') !== undefined) {
+      return
+    }
+
+    const etagFn: unknown = req.app.get('etag fn')
+    if (typeof etagFn !== 'function') {
+      return
+    }
+
+    const generated = (etagFn as (chunk: Buffer, encoding?: string) => string | undefined)(body)
+    if (generated !== undefined) {
+      res.setHeader('ETag', generated)
+    }
   }
 
   /**
    * Splits the raw request URL after the `/v1/:provider/` marker into the
    * upstream path and query string, preserving the original encoding.
+   *
+   * A miss is a hard error rather than an empty remainder: `provider` arrives
+   * URL-decoded while `originalUrl` does not, so a percent-encoded provider
+   * segment (`/v1/lrc%6cib/...`) makes the marker unfindable. Failing open
+   * there dropped both the path AND the query and fetched the provider's bare
+   * base URL, which is exactly the request nobody asked for.
    * @param originalUrl - The raw request URL (req.originalUrl).
    * @param provider - The provider key used to locate the split marker.
-   * @returns The upstream `path` and `query` (each empty if absent).
+   * @returns The upstream `path` and `query` (query empty if absent).
+   * @throws BadRequestException when the marker is not present in the raw URL.
    */
   private splitRemainder(originalUrl: string, provider: string): { path: string; query: string } {
     const marker = `/v1/${provider}/`
     const markerIndex = originalUrl.indexOf(marker)
-    const remainder = markerIndex === -1 ? '' : originalUrl.slice(markerIndex + marker.length)
+    if (markerIndex === -1) {
+      // The raw URL is client-controlled, so it is deliberately not logged.
+      this.logger.warn('Could not locate the /v1/:provider/ marker in the raw request URL')
+      throw new BadRequestException('Malformed request URL')
+    }
+    const remainder = originalUrl.slice(markerIndex + marker.length)
 
     const queryIndex = remainder.indexOf('?')
     if (queryIndex === -1) {

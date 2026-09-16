@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core'
+import type { NestExpressApplication } from '@nestjs/platform-express'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import { AppModule } from './app.module.js'
 import { Logger } from '@nestjs/common'
@@ -18,16 +19,24 @@ async function bootstrap(): Promise<void> {
   // Create NestJS application
   // ConfigModule will validate environment variables using class-validator schema
   const isDevelopment = process.env.NODE_ENV !== 'production'
-  const app = await NestFactory.create(AppModule, {
+  // Docs are served in dev/test by default; SWAGGER_ENABLED=true forces them
+  // on anywhere (e.g. a production-mode container) without changing NODE_ENV.
+  const swaggerEnabled = isDevelopment || process.env.SWAGGER_ENABLED === 'true'
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: isDevelopment ? ['debug', 'verbose', 'log', 'warn', 'error'] : ['error'],
   })
+
+  // x-powered-by is stripped by removePoweredByHeader, registered for every
+  // route in AppModule. It moved there so it is covered by the suite: nothing
+  // runs this function under test.
 
   //We store the context here so it is accesible in custom decorators as a singleton -- Do not remove
   contextHolder.setContext(app)
 
-  // Setup Swagger documentation (development only — the proxy's public
-  // surface is documented in the README; no need to serve API docs in prod)
-  if (isDevelopment) {
+  // Setup Swagger documentation (dev/test by default, or SWAGGER_ENABLED=true -
+  // the proxy's public surface is documented in the README; no need to serve
+  // API docs in prod unless explicitly opted in)
+  if (swaggerEnabled) {
     const config = new DocumentBuilder()
       .setTitle('Music Assistant Proxy')
       .setDescription('Caching reverse proxy for Music Assistant metadata providers')
@@ -44,7 +53,7 @@ async function bootstrap(): Promise<void> {
   await app.listen(port)
 
   logger.log(`Application is running on: http://localhost:${port}`)
-  if (isDevelopment) {
+  if (swaggerEnabled) {
     logger.log(`Swagger documentation available at: http://localhost:${port}/api`)
   }
 }

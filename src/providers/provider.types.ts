@@ -1,3 +1,5 @@
+import { SecretName } from '../credentials/credential.types.js'
+
 export type ProviderKey =
   | 'theaudiodb'
   | 'fanarttv'
@@ -8,22 +10,99 @@ export type ProviderKey =
   | 'archive'
   | 'phishin'
   | 'radiobrowser'
+  | 'applemusic'
+  | 'lastfm'
+  | 'acoustid'
+  | 'qobuz'
 
-export interface KeyInjection {
-  in: 'query' | 'header'
-  name: string
-  envVar: string
-}
+/**
+ * How one shared secret is attached to an outbound upstream request.
+ *
+ * A provider declares a list of these; the strip list applied to the inbound
+ * request is derived from the same declarations, so the set of names the proxy
+ * injects and the set it refuses from clients can never drift apart.
+ */
+export type CredentialInjection =
+  | { kind: 'query'; name: string; secret: SecretName }
+  | { kind: 'header'; name: string; secret: SecretName }
+  | { kind: 'bearer'; secret: SecretName }
 
 export interface ProviderDefinition {
   key: ProviderKey
   baseUrl: string
   defaultTtlFloorSec: number
   errorTtlSec: number
-  keyInjection?: KeyInjection
+  /** Secrets injected server-side. Absent for anonymous providers. */
+  credentials?: CredentialInjection[]
+  /**
+   * Path prefixes this provider will serve, matched against the canonical
+   * path. When set, anything else is refused before a credential is attached,
+   * so a shared key cannot be aimed at an arbitrary endpoint on the host.
+   *
+   * Mandatory for a credentialed provider - see `RegisteredProvider`, which
+   * makes omitting one a compile error rather than a silent oracle.
+   */
+  allowedPathPrefixes?: string[]
+  /**
+   * Path prefixes always refused, even when they match an allowed prefix.
+   * Covers mutating and credential-bearing endpoints that upstreams expose
+   * over GET, which no method filter can catch.
+   */
+  deniedPathPrefixes?: string[]
+  /**
+   * Path prefixes whose immediately following segment is credential material.
+   *
+   * Some upstreams spell their API key as a path segment rather than as a
+   * parameter or a header: TheAudioDB v1 is `/api/v1/json/<key>/<endpoint>`.
+   * A client that fills that position is presenting a credential of its own,
+   * exactly as `?api_key=` does, and is refused for the same reasons - it would
+   * otherwise be forwarded upstream, spend the caller's quota, and derive the
+   * shared cache key from one caller's key.
+   *
+   * Declared per provider rather than guessed globally. A blanket
+   * "high-entropy segment" heuristic would refuse the opaque identifiers that
+   * are the normal traffic here: MusicBrainz IDs, Apple catalog ids,
+   * archive.org identifiers. Only a provider that documents a key at a known
+   * position can tell a credential from an id, so only a provider declares one.
+   */
+  credentialPathPrefixes?: string[]
 }
 
+/**
+ * A provider whose outbound requests carry one of our secrets.
+ *
+ * The allowlist is required, and required to be non-empty. Without one, every
+ * path on the host is served: `theaudiodb` and `fanarttv` answered a garbage
+ * path with the upstream's own 404 while an unknown or unconfigured provider
+ * answered the shared refusal, and the difference in those two bodies told an
+ * outsider which credentials this deployment holds. A shared app-level key also
+ * has no business being aimed at a surface nobody listed.
+ */
+export type CredentialedProvider = ProviderDefinition & {
+  credentials: CredentialInjection[]
+  allowedPathPrefixes: [string, ...string[]]
+}
+
+/**
+ * A provider that carries nothing of ours. It needs no allowlist: there is no
+ * credential to protect and no credential state to leak, so constraining one
+ * would only refuse requests for no gain.
+ */
+export type AnonymousProvider = ProviderDefinition & { credentials?: undefined }
+
+/**
+ * A registry entry. The union is what enforces "every credentialed provider
+ * declares a path allowlist" at compile time.
+ */
+export type RegisteredProvider = CredentialedProvider | AnonymousProvider
+
+/**
+ * A provider definition resolved against runtime configuration.
+ *
+ * Deliberately carries no secret values: the proxy reads them from the secret
+ * registry at the moment of use, so plaintext never rides along in a
+ * per-request object that gets logged, serialized or attached to an exception.
+ */
 export interface ResolvedProvider extends ProviderDefinition {
   ttlFloorSec: number
-  injectedKeyValue?: string
 }

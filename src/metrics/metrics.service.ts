@@ -7,6 +7,11 @@ interface ProviderCounters {
   upstreamError: number
   rejected: number
   bypass: number
+  credentialRejected: number
+  pathRejected: number
+  bypassRefused: number
+  upstreamAuthFailure: number
+  secretEcho: number
 }
 
 type CounterName = keyof ProviderCounters
@@ -42,6 +47,11 @@ export class MetricsService {
       upstreamError: 0,
       rejected: 0,
       bypass: 0,
+      credentialRejected: 0,
+      pathRejected: 0,
+      bypassRefused: 0,
+      upstreamAuthFailure: 0,
+      secretEcho: 0,
     }
   }
 
@@ -63,6 +73,11 @@ export class MetricsService {
 
   /**
    * Records a request served by joining an in-flight single-flight load.
+   *
+   * Counted where a caller JOINS a flight, never from inside the loader: the
+   * loader's post-queue cache re-check is a plain hit - it is answered from
+   * Redis and reported as `X-Cache: HIT` - and counting it here both overstated
+   * coalescing and lost a hit.
    * @param provider - The provider key.
    */
   coalesced(provider: string): void {
@@ -78,11 +93,11 @@ export class MetricsService {
   }
 
   /**
-   * Records a request rejected because the provider is unknown.
-   * @param provider - The provider key.
+   * Records a request rejected before a provider could be resolved.
+   * @param reason - The bounded rejection reason, never a raw client string.
    */
-  rejected(provider: string): void {
-    this.bump(provider, 'rejected')
+  rejected(reason: string): void {
+    this.bump(reason, 'rejected')
   }
 
   /**
@@ -94,6 +109,49 @@ export class MetricsService {
   }
 
   /**
+   * Records a request refused because the client supplied credential material.
+   * @param provider - The provider key.
+   */
+  credentialRejected(provider: string): void {
+    this.bump(provider, 'credentialRejected')
+  }
+
+  /**
+   * Records a request refused by the provider's path constraint.
+   * @param provider - The provider key.
+   */
+  pathRejected(provider: string): void {
+    this.bump(provider, 'pathRejected')
+  }
+
+  /**
+   * Records a cache-bypassing request refused because the provider's requests
+   * carry one of our secrets.
+   * @param provider - The provider key.
+   */
+  bypassRefused(provider: string): void {
+    this.bump(provider, 'bypassRefused')
+  }
+
+  /**
+   * Records an upstream 401/403 on a credentialed provider, replaced with a
+   * proxy-owned failure so the credential state is not observable.
+   * @param provider - The provider key.
+   */
+  upstreamAuthFailure(provider: string): void {
+    this.bump(provider, 'upstreamAuthFailure')
+  }
+
+  /**
+   * Records an upstream echoing one of our configured secrets back in a
+   * successful response body. Any non-zero value here needs investigating.
+   * @param provider - The provider key.
+   */
+  secretEcho(provider: string): void {
+    this.bump(provider, 'secretEcho')
+  }
+
+  /**
    * Aggregates all counters for the metrics endpoint.
    * @returns A JSON snapshot of per-provider counters plus aggregated totals.
    */
@@ -101,14 +159,14 @@ export class MetricsService {
     const totals = this.empty()
     const providers: Record<string, ProviderCounters> = {}
 
+    // Summed by key rather than field-by-field so a new counter cannot be
+    // added to ProviderCounters and silently left out of the totals.
+    const names = Object.keys(totals) as CounterName[]
     for (const [provider, counters] of this.counters.entries()) {
       providers[provider] = { ...counters }
-      totals.cacheHit += counters.cacheHit
-      totals.cacheMiss += counters.cacheMiss
-      totals.coalesced += counters.coalesced
-      totals.upstreamError += counters.upstreamError
-      totals.rejected += counters.rejected
-      totals.bypass += counters.bypass
+      for (const name of names) {
+        totals[name] += counters[name]
+      }
     }
 
     return { totals, providers }

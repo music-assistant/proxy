@@ -85,6 +85,36 @@ describe('computeTtl', (): void => {
     expect(ttl).toBe(0)
   })
 
+  it('D7: returns 0 for no-cache', (): void => {
+    // No revalidation path exists here, so a stored no-cache response would be
+    // served stale for the whole provider floor instead of being re-checked.
+    const ttl = computeTtl({
+      cacheControl: 'no-cache, max-age=100',
+      floorSec: 3600,
+      nowSec,
+    })
+    expect(ttl).toBe(0)
+  })
+
+  it('D7: returns 0 for a bare no-cache with no other directive', (): void => {
+    expect(computeTtl({ cacheControl: 'no-cache', floorSec: 3600, nowSec })).toBe(0)
+  })
+
+  it('D7: matches no-cache case-insensitively', (): void => {
+    expect(computeTtl({ cacheControl: 'No-Cache', floorSec: 3600, nowSec })).toBe(0)
+  })
+
+  it('D7: still caches the qualified no-cache="<field>" form', (): void => {
+    // The qualified form restricts the named response fields, not the response,
+    // so it stays cacheable; only the bare directive means "do not reuse".
+    const ttl = computeTtl({
+      cacheControl: 'no-cache="set-cookie", max-age=100',
+      floorSec: 10,
+      nowSec,
+    })
+    expect(ttl).toBe(100)
+  })
+
   it('returns 0 for private', (): void => {
     const ttl = computeTtl({
       cacheControl: 'private, max-age=100',

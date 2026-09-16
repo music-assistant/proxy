@@ -1,4 +1,8 @@
-import { buildOutboundHeaders, filterStoredResponseHeaders } from './header-policy.js'
+import {
+  buildOutboundHeaders,
+  filterStoredResponseHeaders,
+  normalizeHeaderValue,
+} from './header-policy.js'
 
 describe('buildOutboundHeaders', (): void => {
   it('forwards the safe client header subset', (): void => {
@@ -41,6 +45,28 @@ describe('buildOutboundHeaders', (): void => {
     expect(out['accept-encoding']).toBe('gzip, deflate, br')
   })
 
+  it('D5: asks for identity encoding when a Range header is forwarded', (): void => {
+    // Byte offsets are relative to the representation the upstream sends. Asking
+    // for a range of a COMPRESSED representation hands fetch a truncated gzip
+    // member, which it decodes to nothing: a 206 with an empty body.
+    const out = buildOutboundHeaders({
+      clientHeaders: { range: 'bytes=0-99' },
+      userAgent: 'MAP-Test/1.0',
+    })
+    expect(out['range']).toBe('bytes=0-99')
+    expect(out['accept-encoding']).toBe('identity')
+  })
+
+  it('D5: keeps the normal accept-encoding when no Range is forwarded', (): void => {
+    // identity is a bot-like signal some WAFs answer with 426, so the exception
+    // must not leak onto the normal path.
+    const out = buildOutboundHeaders({
+      clientHeaders: { accept: 'application/json' },
+      userAgent: 'MAP-Test/1.0',
+    })
+    expect(out['accept-encoding']).toBe('gzip, deflate, br')
+  })
+
   it('sets the user-agent to the passed value', (): void => {
     const out = buildOutboundHeaders({
       clientHeaders: {},
@@ -49,13 +75,63 @@ describe('buildOutboundHeaders', (): void => {
     expect(out['user-agent']).toBe('MAP-Test/1.0')
   })
 
-  it('injects the injectHeader (lowercased name) when provided', (): void => {
+  it('injects each injected header with a lower-cased name', (): void => {
     const out = buildOutboundHeaders({
       clientHeaders: {},
       userAgent: 'MAP-Test/1.0',
-      injectHeader: { name: 'X-API-KEY', value: 'secret' },
+      injectHeaders: [
+        { name: 'X-API-KEY', value: 'secret' },
+        { name: 'X-App-Id', value: 'appid' },
+      ],
     })
     expect(out['x-api-key']).toBe('secret')
+    expect(out['x-app-id']).toBe('appid')
+  })
+
+  it('supports a bearer credential as an authorization header', (): void => {
+    const out = buildOutboundHeaders({
+      clientHeaders: {},
+      userAgent: 'MAP-Test/1.0',
+      injectHeaders: [{ name: 'authorization', value: 'Bearer token' }],
+    })
+    expect(out['authorization']).toBe('Bearer token')
+  })
+
+  it('lets an injected header win over anything forwarded from the client', (): void => {
+    const out = buildOutboundHeaders({
+      // `accept` is forwarded; prove the injection is applied last regardless.
+      clientHeaders: { accept: 'application/json', 'x-api-key': 'client-supplied' },
+      userAgent: 'MAP-Test/1.0',
+      injectHeaders: [{ name: 'X-API-KEY', value: 'ours' }],
+    })
+    expect(out['x-api-key']).toBe('ours')
+    expect(out['accept']).toBe('application/json')
+  })
+
+  it('L21: collapses a multi-valued header the same way the cache key does', (): void => {
+    const multi = ['application/json', 'text/plain']
+    const out = buildOutboundHeaders({
+      clientHeaders: { accept: multi },
+      userAgent: 'MAP-Test/1.0',
+    })
+    // One shared normalization: a first-value rule here and a joined rule in
+    // the key would let the fetched request diverge from the key it is under.
+    expect(out['accept']).toBe(normalizeHeaderValue(multi))
+    expect(out['accept']).toBe('application/json, text/plain')
+  })
+})
+
+describe('normalizeHeaderValue', (): void => {
+  it('passes a single value through', (): void => {
+    expect(normalizeHeaderValue('en-US')).toBe('en-US')
+  })
+
+  it('joins a multi-valued header', (): void => {
+    expect(normalizeHeaderValue(['en-US', 'fr'])).toBe('en-US, fr')
+  })
+
+  it('returns undefined for an absent header', (): void => {
+    expect(normalizeHeaderValue(undefined)).toBeUndefined()
   })
 })
 
@@ -84,5 +160,22 @@ describe('filterStoredResponseHeaders', (): void => {
     expect(out['cache-control']).toBeUndefined()
     expect(out['age']).toBeUndefined()
     expect(out['content-type']).toBe('image/png')
+  })
+
+  it('drops every header that reports on the credential we used', (): void => {
+    const out = filterStoredResponseHeaders({
+      'www-authenticate': 'Bearer realm="api"',
+      'x-ratelimit-remaining': '3',
+      'x-ratelimit-limit': '100',
+      'retry-after': '30',
+      location: 'https://elsewhere.test/?api_key=leak',
+      'content-type': 'application/json',
+    })
+    expect(out['www-authenticate']).toBeUndefined()
+    expect(out['x-ratelimit-remaining']).toBeUndefined()
+    expect(out['x-ratelimit-limit']).toBeUndefined()
+    expect(out['retry-after']).toBeUndefined()
+    expect(out['location']).toBeUndefined()
+    expect(out['content-type']).toBe('application/json')
   })
 })

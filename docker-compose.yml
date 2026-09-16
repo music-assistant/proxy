@@ -26,6 +26,33 @@ services:
       PORT: 3002
       REDIS_URL: redis://redis:6379
       PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
+      # Opt in to Swagger docs at /api even in production mode (default off).
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+      # Reported by GET /__version__; stamp it at build or deploy time.
+      GIT_COMMIT: ${GIT_COMMIT:-}
+      # Shared app-level provider secrets, injected into upstream requests.
+      # Never per-user credentials. Leaving one unset takes that single provider
+      # out of service (404); it never falls back to forwarding a key the client
+      # supplied. See .env.example and docs/DESIGN.md ("Secret Custody").
+      THEAUDIODB_API_KEY: ${THEAUDIODB_API_KEY:-}
+      FANARTTV_API_KEY: ${FANARTTV_API_KEY:-}
+      APPLE_MUSIC_TOKEN: ${APPLE_MUSIC_TOKEN:-}
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      ACOUSTID_API_KEY: ${ACOUSTID_API_KEY:-}
+      QOBUZ_APP_ID: ${QOBUZ_APP_ID:-}
+      # Held, never injected and never vended. These are validated at startup
+      # and registered for redaction so the values are recognized if they ever
+      # surface in a log line, an exception or an upstream response body. A
+      # GET-only proxy that hands no secret to a caller has no place to use
+      # them, and none may be added.
+      DEEZER_DECRYPT_KEY: ${DEEZER_DECRYPT_KEY:-}
+      SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+      TIDAL_CLIENT_ID_V2: ${TIDAL_CLIENT_ID_V2:-}
+      TIDAL_CLIENT_SECRET_V2: ${TIDAL_CLIENT_SECRET_V2:-}
+      TIDAL_CLIENT_ID: ${TIDAL_CLIENT_ID:-}
+      TIDAL_CLIENT_SECRET: ${TIDAL_CLIENT_SECRET:-}
+      LASTFM_API_SECRET: ${LASTFM_API_SECRET:-}
+      QOBUZ_APP_SECRET: ${QOBUZ_APP_SECRET:-}
     depends_on:
       redis:
         condition: service_healthy

@@ -28,26 +28,50 @@ GET /v1/<provider>/<upstream-path>?<query>
 
 Health endpoints: `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`. Metrics: `GET /metrics`. Default port: `3002`.
 
+`/__version__` reports the version from `package.json` and the commit from `GIT_COMMIT`; stamp that variable at build or deploy time or it reports `dev`. None of these endpoints is authenticated - the app has no guards at all, so the edge in front of it must keep `/metrics`, `/api` and the health endpoints off the public internet.
+
 ## Provider Allowlist (v1)
 
-> MusicBrainz is intentionally **excluded** — OHF runs its own dedicated mirror.
+> MusicBrainz is intentionally **excluded** - OHF runs its own dedicated mirror.
 
-| Provider key   | Upstream base URL                   | TTL floor |
-| -------------- | ----------------------------------- | --------- |
-| `theaudiodb`   | https://theaudiodb.com              | 30d       |
-| `fanarttv`     | http://webservice.fanart.tv         | 30d       |
-| `lrclib`       | https://lrclib.net                  | 14d       |
-| `tunein`       | https://opml.radiotime.com          | 1h        |
-| `radioparadise`| https://api.radioparadise.com       | 7d        |
-| `itunes`       | https://itunes.apple.com            | 30d       |
-| `archive`      | https://archive.org                 | 7d        |
-| `phishin`      | https://phish.in                    | 7d        |
-| `radiobrowser` | https://api.radio-browser.info      | 1d        |
+| Provider key   | Upstream base URL                   | TTL floor | Injected key            |
+| -------------- | ----------------------------------- | --------- | ----------------------- |
+| `theaudiodb`   | https://www.theaudiodb.com          | 30d       | `X-API-KEY` header      |
+| `fanarttv`     | https://webservice.fanart.tv        | 30d       | `api_key` query         |
+| `lrclib`       | https://lrclib.net                  | 14d       | none                    |
+| `tunein`       | https://opml.radiotime.com          | 1h        | none                    |
+| `radioparadise`| https://api.radioparadise.com       | 7d        | none                    |
+| `itunes`       | https://itunes.apple.com            | 30d       | none                    |
+| `archive`      | https://archive.org                 | 7d        | none                    |
+| `phishin`      | https://phish.in                    | 7d        | none                    |
+| `radiobrowser` | https://all.api.radio-browser.info  | 1d        | none                    |
+| `applemusic`   | https://api.music.apple.com         | 30d       | `Authorization: Bearer` |
+| `lastfm`       | https://ws.audioscrobbler.com       | 7d        | `api_key` query         |
+| `acoustid`     | https://api.acoustid.org            | 30d       | `client` query          |
+| `qobuz`        | https://www.qobuz.com               | 30d       | `X-App-Id` header       |
 
-Shared app-level API keys are injected server-side (these are **not** user secrets):
+Injected keys are shared **app-level** keys, never per-user credentials. Six of the thirteen providers are credentialed; the other seven are anonymous. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
 
-- `theaudiodb`: `X-API-KEY` header on v2 (v1 embeds the key in the path already)
-- `fanarttv`: `api_key` query parameter
+Each of the six credentialed providers is limited to part of its host; anything else returns `404`:
+
+- `theaudiodb`: **`/api/v2/` in practice** (`/api/v1/` is inside the allowlist but its key-in-path is refused - see the caveat below; the rest of the host is the web site)
+- `fanarttv`: `/v3/` only
+- `applemusic`: `/v1/catalog/` only (`/v1/me/` needs a per-user token this proxy does not hold)
+- `lastfm`: `/2.0/` only
+- `acoustid`: `/v2/lookup` only
+- `qobuz`: `/api.json/0.2/` only, minus `user/login`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
+
+A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
+
+### Operational caveats
+
+- **`qobuz` does not currently work.** Catalog reads answer `401 "User authentication is required"` upstream: the `X-App-Id` app credential is not enough, and Qobuz wants a per-user token the proxy does not hold. Because upstream `401`s from a credentialed provider are never relayed, every `qobuz` request comes back as a proxy-owned `502`. Do not route traffic to it.
+- **Four providers never cache anything.** `applemusic`, `phishin`, `archive` and `radioparadise` were observed sending `private`, `no-store` or `no-cache` on every response, which the proxy honors, so every request is a MISS and nothing is stored. Their TTL floors and `TTL_FLOOR_*` overrides have no effect. A permanent 0% hit rate for those four in `/metrics` is expected, not an incident.
+- **TheAudioDB v1 is not usable through the proxy.** v1 spells the API key as a path segment (`/api/v1/json/<key>/...`), and the proxy refuses any caller-supplied credential, including that one, with a `400`. It has its own TheAudioDB key and sends it as the v2 `X-API-KEY` header, so use `/api/v2/` endpoints. See "TheAudioDB v1 is refused" in [docs/DESIGN.md](docs/DESIGN.md).
+- **`Range` requests are never cached.** Anonymous providers forward them straight through, uncached; the six credentialed providers refuse them with the same `404` as an unknown provider, so the refusal does not reveal which keys this deployment holds. Look for the `bypassRefused` counter in `/metrics` rather than for a distinct status.
+- **A Redis fault degrades, it does not fail the request.** A failed cache read is served as a miss; a failed cache write returns the response anyway. Both are logged (read at `warn`, write at `error`) and that log is the only signal - from the outside a broken cache looks like a cache with a poor hit rate.
+
+The proxy is also given eight further Music Assistant secrets (Deezer, Spotify, Tidal, and the Last.fm and Qobuz signing secrets) that it validates at startup and redacts from logs, but **never** injects into a request and never returns to a caller. See "Secret Custody" in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Prerequisites
 
@@ -86,14 +110,20 @@ mise docker:build   # Build image manually
 
 ## Configuration
 
-All configuration is provided via environment variables. See [`.env.example`](.env.example) for the full list of variables, including the Redis/Valkey connection, outbound behavior (timeouts, User-Agent, cache size cap), the shared app-level API keys, and per-provider TTL floor overrides.
+All configuration is provided via environment variables. See [`.env.example`](.env.example) for the full list, including the Redis/Valkey connection, outbound behavior (timeouts, User-Agent, cache size cap), per-provider TTL floor overrides, `SWAGGER_ENABLED` (opt in to the `/api` docs from a production-mode process) and `GIT_COMMIT` (stamped at build or deploy time and reported by `/__version__`).
+
+The 14 provider secrets are grouped there into two blocks: the six injected into upstream requests, and the eight that are only held (validated at startup and redacted from logs, never sent anywhere). All of them are optional; leaving an injected one unset simply takes that provider out of service (`404`).
+
+Error reporting is off unless `SENTRY_DSN` is set. Setting it **in `.env` now works**; it previously did not, because the Sentry preload runs before the config module reads that file, so a DSN configured there was silently ignored and the app ran with error reporting inert. If you set one in `.env` before, check that events are actually arriving.
 
 ## Security & Operational Notes
 
 - The proxy only ever talks to the allowlisted provider hosts; the client controls the path and query, never the host.
-- Injected provider keys are excluded from cache keys and redacted in logs, exceptions, and stored cache metadata.
+- All 14 configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key.
+- A request that carries credential material of its own is refused with `400`: a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
+- For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and `Retry-After` is dropped from `429`, so callers cannot use the proxy to probe the state of a shared key.
 - Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB); `MAX_CACHEABLE_BYTES` separately caps what gets stored.
-- The app has **no built-in rate limiting** — run it behind an edge that enforces per-IP limits (in the OHF deployment: Cloudflare rate-limiting rules in front of a `cloudflared` tunnel).
+- The app has **no built-in rate limiting** - run it behind an edge that enforces per-IP limits (in the OHF deployment: Cloudflare rate-limiting rules in front of a `cloudflared` tunnel).
 - Run the cache store with a memory bound and eviction (`maxmemory` + `allkeys-lru`, see `docker-compose.yml`) since cache keys derive from client-controlled URLs.
 
 See the "Security Hardening" section of [docs/DESIGN.md](docs/DESIGN.md) for details, and [SECURITY.md](SECURITY.md) for how to report vulnerabilities.

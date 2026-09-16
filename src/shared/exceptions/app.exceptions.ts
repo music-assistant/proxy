@@ -1,3 +1,5 @@
+import { scrubText } from '../../credentials/redaction.js'
+
 /**
  * Base application exception
  */
@@ -26,14 +28,31 @@ export class ProviderNotAllowedException extends AppException {
  */
 export class UpstreamException extends AppException {
   /**
-   * @param url - The upstream URL the failure relates to. Callers must pass a
-   * secret-free (redacted) URL — this value ends up in logs and error tooling.
+   * @param url - The upstream URL the failure relates to. Callers should pass
+   * an already-redacted URL, but redaction is applied here as well: this value
+   * reaches logs and error tooling, so it must not depend on every present and
+   * future caller remembering the convention.
+   * @param statusCode - The upstream status code, when there was one.
+   * @param message - An explicit message. Also scrubbed before it is stored.
    */
   constructor(url: string, statusCode?: number, message?: string) {
-    super(message || `Upstream request failed: ${url}`, {
-      url,
+    const safeUrl = scrubText(url)
+    super(message ? scrubText(message) : `Upstream request failed: ${safeUrl}`, {
+      url: safeUrl,
       statusCode,
     })
+  }
+}
+
+/**
+ * Exception thrown when an injected credential is required but not configured.
+ *
+ * Names the secret and its environment variable so an operator can fix the
+ * deployment, and never carries a value.
+ */
+export class MissingSecretException extends AppException {
+  constructor(secretName: string, envVar: string) {
+    super(`Secret ${secretName} is not configured (set ${envVar})`, { secretName, envVar })
   }
 }
 

@@ -42,6 +42,43 @@ describe('SingleFlightService', (): void => {
     expect(b).toBe('value')
   })
 
+  it('D6: calls onJoin once per joiner and never for the caller that starts the load', async (): Promise<void> => {
+    // A joiner never runs the loader, so anything counted from inside the loader
+    // is invisible for every request but the winner: eight coalesced requests
+    // produced one upstream fetch and a coalesced count of zero.
+    const gate = deferred<string>()
+    let loads = 0
+    let joins = 0
+    const loader = (): Promise<string> => {
+      loads += 1
+      return gate.promise
+    }
+    const onJoin = (): void => {
+      joins += 1
+    }
+
+    const all = Array.from({ length: 8 }, (): Promise<string> => service.run('k', loader, onJoin))
+
+    gate.resolve('value')
+    const results = await Promise.all(all)
+
+    expect(loads).toBe(1)
+    expect(joins).toBe(7)
+    expect(results.every((value): boolean => value === 'value')).toBe(true)
+  })
+
+  it('D6: does not call onJoin for a call made after the previous load settles', async (): Promise<void> => {
+    let joins = 0
+    const onJoin = (): void => {
+      joins += 1
+    }
+
+    await service.run('k', () => Promise.resolve('a'), onJoin)
+    await service.run('k', () => Promise.resolve('b'), onJoin)
+
+    expect(joins).toBe(0)
+  })
+
   it('clears the slot after settle', async (): Promise<void> => {
     await service.run('k', () => Promise.resolve('value'))
     expect(service.inFlightCount()).toBe(0)

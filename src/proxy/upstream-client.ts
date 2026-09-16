@@ -22,21 +22,23 @@ export class UpstreamClient {
    * The body is read incrementally and the fetch is aborted outright once it
    * exceeds maxFetchBytes, so a huge upstream response cannot exhaust memory.
    * Only `safeUrl` (never the real, possibly secret-bearing `url`) appears in
-   * logs and exceptions.
+   * logs and exceptions. It is required rather than defaulted to `url`: a
+   * caller that forgets it must not silently start leaking the real URL into
+   * every log line, exception and error report.
    * @param input - The URL, its loggable variant, method, headers and limits.
    * @returns The upstream status, lower-cased headers, body buffer and tooLarge flag.
    * @throws UpstreamException on network failure, timeout or an oversized body.
    */
   async fetch(input: {
     url: string
-    safeUrl?: string
+    safeUrl: string
     method: 'GET' | 'HEAD'
     headers: Record<string, string>
     timeoutMs: number
     maxBytes: number
     maxFetchBytes: number
   }): Promise<UpstreamResponse> {
-    const safeUrl = input.safeUrl ?? input.url
+    const safeUrl = input.safeUrl
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), input.timeoutMs)
 
