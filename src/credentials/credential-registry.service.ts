@@ -1,0 +1,152 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import { MissingSecretException } from '../shared/exceptions/app.exceptions.js'
+import { SECRETS } from './credential-catalog.js'
+import { SecretName } from './credential.types.js'
+import {
+  buildBufferRedactor,
+  buildRedactor,
+  collectSecretValues,
+  redactQueryParams,
+} from './redaction.js'
+
+/**
+ * Custodian for the shared app-level secrets this deployment holds.
+ *
+ * Two jobs. It is the only place a secret value is read, so plaintext never
+ * rides along in a per-request object that might be logged or serialized; and
+ * it owns the redactor built over the live values, which is what lets every
+ * other layer scrub text without knowing what the secrets are.
+ */
+@Injectable()
+export class CredentialRegistryService implements OnModuleInit {
+  private readonly logger = new Logger(CredentialRegistryService.name)
+
+  /** Configured values, resolved once. Config is immutable after boot. */
+  private readonly values: Map<SecretName, string> = new Map()
+
+  private redactor: (text: string) => string = (text: string): string => text
+
+  /**
+   * Byte-level counterpart of `redactor`, compiled once alongside it.
+   *
+   * Both are built in the constructor because configuration is immutable after
+   * boot and these run on the hot path: `redact` is called for the path, the
+   * canonical string, the upstream URL and every stored header of a cache miss.
+   */
+  private bufferRedactor: (body: Buffer) => Buffer = (body: Buffer): Buffer => body
+
+  private maskable: string[] = []
+
+  constructor(private readonly configService: ConfigService) {
+    for (const definition of Object.values(SECRETS)) {
+      const value = this.configService.get<string>(definition.envVar)
+      if (value !== undefined && value.trim() !== '') {
+        this.values.set(definition.name, value)
+      }
+    }
+
+    const env: Record<string, string | undefined> = {}
+    for (const definition of Object.values(SECRETS)) {
+      env[definition.envVar] = this.values.get(definition.name)
+    }
+
+    this.maskable = collectSecretValues(env)
+    this.redactor = buildRedactor(this.maskable)
+    this.bufferRedactor = buildBufferRedactor(this.maskable)
+  }
+
+  /**
+   * Logs the credential inventory at startup: which secrets are catalogued,
+   * their custody, and whether each is configured. Deliberately logs no value,
+   * no prefix of a value and no length - a length is a meaningful hint about a
+   * secret, and this line goes wherever the logs go.
+   */
+  onModuleInit(): void {
+    const injected: string[] = []
+    const held: string[] = []
+
+    for (const definition of Object.values(SECRETS)) {
+      const state = this.values.has(definition.name) ? 'configured' : 'not configured'
+      const entry = `${definition.name} (${state})`
+      if (definition.custody === 'inject') {
+        injected.push(entry)
+      } else {
+        held.push(entry)
+      }
+    }
+
+    this.logger.log(`Credential inventory - injected: ${injected.join(', ')}`)
+    this.logger.log(`Credential inventory - held, never injected: ${held.join(', ')}`)
+  }
+
+  /**
+   * Checks whether a secret has a configured value.
+   * @param name - The catalogued secret name.
+   * @returns True if a non-empty value is configured.
+   */
+  has(name: SecretName): boolean {
+    return this.values.has(name)
+  }
+
+  /**
+   * Reads a configured secret value at the point of use.
+   * @param name - The catalogued secret name.
+   * @returns The configured value.
+   * @throws MissingSecretException when the secret is not configured.
+   */
+  require(name: SecretName): string {
+    const value = this.values.get(name)
+    if (value === undefined) {
+      throw new MissingSecretException(name, SECRETS[name].envVar)
+    }
+    return value
+  }
+
+  /**
+   * Removes credential material from arbitrary text: every configured secret
+   * value, plus the value of every deny-listed query parameter.
+   * @param text - The text to scrub.
+   * @returns The scrubbed text.
+   */
+  redact(text: string): string {
+    if (text === '') {
+      return text
+    }
+    return this.redactor(redactQueryParams(text))
+  }
+
+  /**
+   * Cheap containment check used to decide whether a body is worth scrubbing.
+   * Uses substring search rather than a regex so a large body costs little.
+   * @param text - The text to inspect.
+   * @returns True if any configured secret value appears in the text.
+   */
+  containsSecret(text: string): boolean {
+    return this.maskable.some((value) => text.includes(value))
+  }
+
+  /**
+   * Masks configured secret values inside a response body.
+   *
+   * Works on bytes throughout. The body may be an image or an archive, and
+   * decoding one to UTF-8 to run a string replace turned every byte sequence
+   * that was not valid UTF-8 into U+FFFD - so a binary body that merely happened
+   * to contain a secret's bytes was handed to the client, and written to the
+   * cache, corrupted everywhere ELSE. Only the matched bytes change now.
+   *
+   * Returns the original buffer object untouched when nothing matched, so the
+   * proxy's byte-transparency guarantee holds for the overwhelmingly common
+   * case: a new buffer is only allocated when a replacement actually happened,
+   * and the caller can use identity to tell the two apart.
+   * @param body - The upstream response body.
+   * @returns The original buffer, or a masked copy if a secret was present.
+   */
+  redactBuffer(body: Buffer): Buffer {
+    if (body.length === 0 || this.maskable.length === 0) {
+      return body
+    }
+
+    return this.bufferRedactor(body)
+  }
+}

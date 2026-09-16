@@ -1,0 +1,233 @@
+import { Logger } from '@nestjs/common'
+import { Redis } from 'ioredis'
+import { CachedEntry } from '../proxy/proxy.models.js'
+import { RedisCacheService } from './redis-cache.service.js'
+
+/** One pipeline command's result, in ioredis' `[error, value]` shape. */
+type PipelineResult = [Error | null, unknown]
+
+/** The behaviour a fake Redis should exhibit for one call. */
+interface FakeRedisBehaviour {
+  hgetBuffer?: () => Promise<Buffer | null>
+  hmget?: () => Promise<(string | null)[]>
+  /** Rejects the whole pipeline, as a disconnect or a retry exhaustion does. */
+  execRejects?: Error
+  /** Resolves the pipeline but reports a per-command failure, as OOM does. */
+  execResults?: PipelineResult[] | null
+}
+
+/**
+ * Builds a Redis double with a scripted outcome for each call the cache makes.
+ * @param behaviour - The outcomes this double should produce.
+ * @returns A stand-in usable wherever the cache service expects a client.
+ */
+function fakeRedis(behaviour: FakeRedisBehaviour): Redis {
+  const hset = (): void => {}
+  const expire = (): void => {}
+
+  return {
+    hgetBuffer:
+      behaviour.hgetBuffer ?? ((): Promise<Buffer | null> => Promise.resolve(Buffer.from('b'))),
+    hmget:
+      behaviour.hmget ??
+      ((): Promise<(string | null)[]> => Promise.resolve(['200', '{}', '1', 'u', 'c'])),
+    pipeline: (): unknown => ({
+      hset,
+      expire,
+      exec: (): Promise<PipelineResult[] | null> =>
+        behaviour.execRejects !== undefined
+          ? Promise.reject(behaviour.execRejects)
+          : Promise.resolve(
+              behaviour.execResults ?? [
+                [null, 'OK'],
+                [null, 1],
+              ],
+            ),
+    }),
+  } as unknown as Redis
+}
+
+/**
+ * Runs a function with Nest's Logger.warn and Logger.error captured rather than
+ * printed. Done by prototype swap because the suite runs as ESM, where the
+ * `jest` global is not available.
+ * @param run - The function to execute while logging is captured.
+ * @returns Every warning and error the function logged, tagged by level.
+ */
+async function captureLogs(run: () => Promise<void>): Promise<string[]> {
+  const emitted: string[] = []
+  const originalWarn = Logger.prototype.warn
+  const originalError = Logger.prototype.error
+
+  Logger.prototype.warn = function captureWarn(message: unknown): void {
+    emitted.push(`warn: ${String(message)}`)
+  }
+  Logger.prototype.error = function captureError(message: unknown): void {
+    emitted.push(`error: ${String(message)}`)
+  }
+
+  try {
+    await run()
+  } finally {
+    Logger.prototype.warn = originalWarn
+    Logger.prototype.error = originalError
+  }
+
+  return emitted
+}
+
+const KEY = 'mapx:v2:0123456789abcdef'
+
+const ENTRY: CachedEntry = {
+  status: 200,
+  headers: { 'content-type': 'application/json' },
+  body: Buffer.from('{"artist":"radiohead"}', 'utf8'),
+  storedAt: 1_700_000_000,
+  upstreamUrl: 'https://ws.audioscrobbler.com/2.0/?api_key=REDACTED',
+  canon: 'GET lastfm /2.0/',
+}
+
+describe('RedisCacheService', (): void => {
+  describe('get', (): void => {
+    it('decodes a stored entry', async (): Promise<void> => {
+      const service = new RedisCacheService(
+        fakeRedis({
+          hgetBuffer: (): Promise<Buffer | null> => Promise.resolve(Buffer.from('body-bytes')),
+          hmget: (): Promise<(string | null)[]> =>
+            Promise.resolve(['200', '{"content-type":"image/png"}', '42', 'https://x.test', 'c']),
+        }),
+      )
+
+      const hit = await service.get(KEY)
+
+      expect(hit).not.toBeNull()
+      expect(hit?.status).toBe(200)
+      expect(hit?.headers).toEqual({ 'content-type': 'image/png' })
+      expect(hit?.storedAt).toBe(42)
+    })
+
+    it('reports a genuine miss as null', async (): Promise<void> => {
+      const service = new RedisCacheService(
+        fakeRedis({ hgetBuffer: (): Promise<Buffer | null> => Promise.resolve(null) }),
+      )
+
+      expect(await service.get(KEY)).toBeNull()
+    })
+
+    it('R3 (cache faults 500): degrades a failed read to a miss instead of throwing', async (): Promise<void> => {
+      // A read fault used to propagate out of the cache and fail a request the
+      // proxy could have served perfectly well by refetching upstream.
+      const service = new RedisCacheService(
+        fakeRedis({
+          hgetBuffer: (): Promise<Buffer | null> =>
+            Promise.reject(new Error('Stream is not writeable')),
+        }),
+      )
+
+      const logs = await captureLogs(async (): Promise<void> => {
+        expect(await service.get(KEY)).toBeNull()
+      })
+
+      expect(logs.some((line): boolean => line.startsWith('warn:'))).toBe(true)
+      expect(logs.join('\n')).toContain(KEY)
+    })
+
+    it('R3 (cache faults 500): degrades a failed metadata read to a miss', async (): Promise<void> => {
+      const service = new RedisCacheService(
+        fakeRedis({
+          hmget: (): Promise<(string | null)[]> =>
+            Promise.reject(new Error('READONLY You cannot write against a read only replica')),
+        }),
+      )
+
+      await captureLogs(async (): Promise<void> => {
+        expect(await service.get(KEY)).toBeNull()
+      })
+    })
+
+    it('R3 (cache faults 500): degrades an undecodable entry to a miss and names the error type', async (): Promise<void> => {
+      // A corrupt `headers` field must re-fetch and overwrite, not pin a 500 on
+      // that key until the TTL expires. The log has to make it obvious this is
+      // our own decoding failing rather than Redis being unreachable.
+      const service = new RedisCacheService(
+        fakeRedis({
+          hmget: (): Promise<(string | null)[]> =>
+            Promise.resolve(['200', 'not-json-at-all', '1', 'u', 'c']),
+        }),
+      )
+
+      const logs = await captureLogs(async (): Promise<void> => {
+        expect(await service.get(KEY)).toBeNull()
+      })
+
+      expect(logs.join('\n')).toContain('SyntaxError')
+    })
+  })
+
+  describe('set', (): void => {
+    it('R3 (cache faults 500): returns normally when the pipeline rejects', async (): Promise<void> => {
+      // The write happens after the upstream has already answered and inside the
+      // single-flight load, so a throw here failed both the winner and every
+      // request coalesced behind it, for a request that actually succeeded.
+      const service = new RedisCacheService(
+        fakeRedis({ execRejects: new Error('Connection is closed.') }),
+      )
+
+      const logs = await captureLogs(async (): Promise<void> => {
+        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBeUndefined()
+      })
+
+      expect(logs.some((line): boolean => line.startsWith('error:'))).toBe(true)
+      expect(logs.join('\n')).toContain('Connection is closed.')
+      expect(logs.join('\n')).toContain(KEY)
+    })
+
+    it('R3 (cache faults 500): logs an OOM reported inside the pipeline results', async (): Promise<void> => {
+      // `exec()` resolves with per-command errors rather than rejecting, so the
+      // documented `maxmemory` failure mode was previously discarded in silence:
+      // the cache simply stopped filling with nothing in the log to say why.
+      const oom = new Error("OOM command not allowed when used memory > 'maxmemory'.")
+      const service = new RedisCacheService(
+        fakeRedis({
+          execResults: [
+            [oom, null],
+            [null, 1],
+          ],
+        }),
+      )
+
+      const logs = await captureLogs(async (): Promise<void> => {
+        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBeUndefined()
+      })
+
+      expect(logs.some((line): boolean => line.startsWith('error:'))).toBe(true)
+      expect(logs.join('\n')).toContain('OOM command not allowed')
+    })
+
+    it('R3 (cache faults 500): stays quiet when the write succeeds', async (): Promise<void> => {
+      // Degrading must not be so broad that a healthy cache looks noisy, or the
+      // log stops being worth reading.
+      const service = new RedisCacheService(fakeRedis({}))
+
+      const logs = await captureLogs(async (): Promise<void> => {
+        await service.set(KEY, ENTRY, 3600)
+      })
+
+      expect(logs).toEqual([])
+    })
+  })
+
+  describe('ping', (): void => {
+    it('reports false rather than throwing when Redis is unreachable', async (): Promise<void> => {
+      const service = new RedisCacheService({
+        ping: (): Promise<string> => Promise.reject(new Error('ECONNREFUSED')),
+      } as unknown as Redis)
+
+      const logs = await captureLogs(async (): Promise<void> => {
+        expect(await service.ping()).toBe(false)
+      })
+
+      expect(logs.join('\n')).toContain('Redis ping failed')
+    })
+  })
+})

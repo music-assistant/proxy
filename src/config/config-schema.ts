@@ -50,6 +50,15 @@ export class EnvironmentVariables {
   @IsOptional()
   LOG_NAME?: string
 
+  // Force-enable Swagger docs at /api regardless of NODE_ENV.
+  // dev/test already serve docs by default; set to 'true' to opt in elsewhere.
+  @IsString()
+  @IsOptional()
+  @IsIn(['true', 'false'], {
+    message: 'SWAGGER_ENABLED must be one of: true, false',
+  })
+  SWAGGER_ENABLED?: string
+
   // Upstream / caching tuning
   @IsOptional()
   @IsNumberString()
@@ -81,7 +90,31 @@ export class EnvironmentVariables {
   @IsNumberString()
   SENTRY_TRACES_SAMPLE_RATE?: string
 
-  // Provider API keys
+  // Shared app-level provider secrets.
+  //
+  // src/credentials/credential-catalog.ts is the source of truth for this set; the
+  // fields below only exist so ConfigModule stops treating them as unknown
+  // variables. Every one is optional on purpose: a provider that declares a
+  // credential fails closed at request time - ProviderConfigService.get()
+  // returns undefined and that one provider is refused - instead of failing the
+  // whole boot. A missing key must cost one provider, never the service.
+  //
+  // Do NOT add @Matches, @MinLength or any other value-shape constraint here.
+  // A failing constraint is precisely what makes config-validation report the
+  // property, and that report is the code path this file's secrets must never
+  // reach. Constraint-free fields cannot trip the printer at all.
+  @IsOptional()
+  @IsString()
+  QOBUZ_APP_ID?: string
+
+  @IsOptional()
+  @IsString()
+  QOBUZ_APP_SECRET?: string
+
+  @IsOptional()
+  @IsString()
+  SPOTIFY_CLIENT_ID?: string
+
   @IsOptional()
   @IsString()
   THEAUDIODB_API_KEY?: string
@@ -89,6 +122,42 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   FANARTTV_API_KEY?: string
+
+  @IsOptional()
+  @IsString()
+  DEEZER_DECRYPT_KEY?: string
+
+  @IsOptional()
+  @IsString()
+  APPLE_MUSIC_TOKEN?: string
+
+  @IsOptional()
+  @IsString()
+  TIDAL_CLIENT_ID?: string
+
+  @IsOptional()
+  @IsString()
+  TIDAL_CLIENT_SECRET?: string
+
+  @IsOptional()
+  @IsString()
+  TIDAL_CLIENT_ID_V2?: string
+
+  @IsOptional()
+  @IsString()
+  TIDAL_CLIENT_SECRET_V2?: string
+
+  @IsOptional()
+  @IsString()
+  LASTFM_API_KEY?: string
+
+  @IsOptional()
+  @IsString()
+  LASTFM_API_SECRET?: string
+
+  @IsOptional()
+  @IsString()
+  ACOUSTID_API_KEY?: string
 
   // Per-provider TTL floor overrides (seconds)
   @IsOptional()
@@ -126,4 +195,20 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsNumberString()
   TTL_FLOOR_RADIOBROWSER?: string
+
+  @IsOptional()
+  @IsNumberString()
+  TTL_FLOOR_APPLEMUSIC?: string
+
+  @IsOptional()
+  @IsNumberString()
+  TTL_FLOOR_LASTFM?: string
+
+  @IsOptional()
+  @IsNumberString()
+  TTL_FLOOR_ACOUSTID?: string
+
+  @IsOptional()
+  @IsNumberString()
+  TTL_FLOOR_QOBUZ?: string
 }

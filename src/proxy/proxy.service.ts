@@ -1,24 +1,94 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { BadGatewayException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
-import { ResolvedProvider } from '../providers/provider.types.js'
+import { ProviderDefinition, ResolvedProvider } from '../providers/provider.types.js'
+import {
+  injectedCredentialNames,
+  isPathAllowed,
+  isProviderKey,
+  PROVIDERS,
+} from '../providers/provider-registry.js'
+import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
 import { MetricsService } from '../metrics/metrics.service.js'
-import { CacheKeyService, normalizePath } from './cache-key.service.js'
+import {
+  CacheKeyService,
+  canonicalizePath,
+  normalizeAccept,
+  normalizeAcceptLanguage,
+} from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
-import { buildOutboundHeaders, filterStoredResponseHeaders } from './header-policy.js'
+import {
+  buildOutboundHeaders,
+  filterStoredResponseHeaders,
+  normalizeHeaderValue,
+} from './header-policy.js'
+import {
+  assertNoClientCredentials,
+  assertNoPathCredential,
+  redactCredentialParams,
+  redactPathCredentials,
+  resolveCredentialInjections,
+  ResolvedInjections,
+  stripCredentialParams,
+} from './credential-guard.js'
 import { computeTtl } from './ttl.js'
 import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
+
+/** Characters of an upstream error body rendered into the debug log. */
+const UPSTREAM_EXCERPT_CHARS = 300
+
+/**
+ * Bytes of an upstream error body decoded before redaction runs.
+ *
+ * Redaction has to see a whole secret to mask it, so it runs on the decoded
+ * prefix rather than on the excerpt; the cap is what keeps a multi-megabyte
+ * error body from being stringified on the error path. It is safe at this size
+ * because it is more than an order of magnitude past the excerpt budget: for a
+ * secret to be cut in half by the cap AND still show its prefix inside the
+ * rendered excerpt, it would have to be longer than the distance between them,
+ * which is far longer than any credential this proxy holds.
+ */
+const UPSTREAM_DECODE_BYTES = 8192
 const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
 const DEFAULT_ERROR_TTL_SEC = 60
 const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 
-/** Placeholder written in place of an injected secret in loggable/stored URLs. */
-const REDACTED = 'REDACTED'
+/**
+ * The body returned in place of any upstream error body from a provider whose
+ * requests carry one of our secrets. Upstreams routinely quote the offending
+ * key back ("invalid api_key XYZ"), so the real body is never proxied on.
+ */
+/** Single wording for every upstream failure, so the body and the thrown
+ * exception cannot drift into two answers a caller could tell apart. */
+const GENERIC_ERROR_MESSAGE = 'Upstream request failed'
+const GENERIC_ERROR_BODY = Buffer.from(JSON.stringify({ error: GENERIC_ERROR_MESSAGE }))
+
+/** Headers returned alongside a synthesized error body. */
+const GENERIC_ERROR_HEADERS: Record<string, string> = { 'content-type': 'application/json' }
+
+/**
+ * The single message behind every "this proxy will not serve that" refusal:
+ * unknown provider, provider whose credential is unconfigured, path outside the
+ * provider's constraint, path that will not canonicalize, and Range request to a
+ * provider carrying one of our secrets.
+ *
+ * Shared rather than written out five times on purpose. Each of the last three
+ * is only reachable AFTER a provider resolved, which requires its secret to be
+ * configured, so any distinct answer there tells an outsider that this
+ * deployment holds that key: "Not found" on the path check said
+ * `/v1/applemusic/v1/me/library/albums` had reached a provider with a working
+ * token, and "Range requests are not supported for this provider" said the same
+ * about the Range check, while an unconfigured provider answered "Unknown
+ * provider". The status, the body and the wording have to match for all of them
+ * or the difference is the oracle. Refusals decided BEFORE resolution are free
+ * to say more, and do.
+ */
+const REFUSED_MESSAGE = 'Unknown provider'
 
 /** An upstream URL paired with a secret-free variant safe to log or persist. */
 interface UpstreamUrl {
@@ -26,9 +96,39 @@ interface UpstreamUrl {
   safeUrl: string
 }
 
+/** The inbound request as handed over by the controller. */
+export interface ProxyRequest {
+  provider: string
+  path: string
+  query: string
+  method: 'GET' | 'HEAD'
+  headers: Record<string, string | string[] | undefined>
+}
+
 /**
- * Core caching reverse-proxy logic: resolves a provider, serves cached
- * responses, coalesces concurrent misses and applies the storage policy.
+ * An inbound request that has cleared the credential and path guards.
+ * Everything downstream works from this shape, so no un-stripped query and no
+ * un-redacted path can reach the cache key, an upstream URL or a log line.
+ */
+interface GuardedRequest {
+  provider: string
+  method: 'GET' | 'HEAD'
+  headers: Record<string, string | string[] | undefined>
+  /** Canonical upstream path, exactly as the cache key and the URL builder use it. */
+  normPath: string
+  /**
+   * Loggable variant of normPath: a credential segment the caller put in the
+   * path is masked, and so is every configured secret of ours.
+   */
+  safePath: string
+  /** The inbound query with every credential-shaped parameter removed. */
+  query: string
+}
+
+/**
+ * Core caching reverse-proxy logic: resolves a provider, refuses
+ * client-supplied credentials, serves cached responses, coalesces concurrent
+ * misses and applies the storage policy.
  */
 @Injectable()
 export class ProxyService {
@@ -41,114 +141,334 @@ export class ProxyService {
     private readonly upstream: UpstreamClient,
     private readonly cacheKey: CacheKeyService,
     private readonly metrics: MetricsService,
+    private readonly secrets: CredentialRegistryService,
     private readonly config: ConfigService,
   ) {}
 
   /**
-   * Entry point for a proxied request. Resolves the provider, serves a cache
-   * hit when present, bypasses the cache for range requests, and otherwise
-   * coalesces the miss through single-flight before loading from upstream.
+   * Entry point for a proxied request.
+   *
+   * Order matters and is load-bearing, and it is split in two by what each
+   * check is allowed to know.
+   *
+   * The credential refusals run FIRST, decided from the static registry - which
+   * is public, checked-in source - and never from whether a secret happens to be
+   * configured here: header and query material, then the path reduced to its one
+   * canonical form, then credential material in that path. Running them after
+   * the provider resolved was itself an oracle: `?api_key=x` answered 400 on a
+   * configured provider and 404 on an unconfigured or unknown one, so a single
+   * request told the two apart.
+   *
+   * The provider is then resolved fail-closed, and every later refusal - path
+   * outside the allowlist, Range on a credentialed provider - answers with the
+   * one shared 404, because each of those is only reachable once a working key
+   * exists. Only after all of it does any code path attach one of our secrets or
+   * touch the cache.
    * @param input - The provider key, request path/query, method and headers.
    * @returns The proxied response with status, headers, body and cache metadata.
-   * @throws NotFoundException if the provider is not allow-listed.
+   * @throws NotFoundException, with an identical status and body in each case,
+   * if the provider is unknown, its credentials are unconfigured, its path
+   * constraint refuses the request, or it was sent a Range request while
+   * carrying one of our secrets.
+   * @throws BadRequestException if the client supplied credential material in a
+   * header, a query parameter or the path.
    */
-  async handle(input: {
-    provider: string
-    path: string
-    query: string
-    method: 'GET' | 'HEAD'
-    headers: Record<string, string | string[] | undefined>
-  }): Promise<ProxyResult> {
+  async handle(input: ProxyRequest): Promise<ProxyResult> {
+    // The registry entry, if the key names one at all. Public information: it
+    // says which names this provider would inject and where it spells a key in
+    // a path, and says nothing about whether this deployment holds that key.
+    // Every check driven off it is therefore free to answer distinctly.
+    const definition: ProviderDefinition | undefined = isProviderKey(input.provider)
+      ? PROVIDERS[input.provider]
+      : undefined
+    // Bucket every pre-resolution counter under a bounded label, never the raw
+    // client string: counting by that would let callers grow the map without
+    // bound.
+    const label = definition?.key ?? 'unknown'
+    const injectedNames =
+      definition !== undefined ? injectedCredentialNames(definition) : { query: [], header: [] }
+
+    try {
+      // Named-offender 400 rather than the shared 404, deliberately: this is the
+      // one refusal a Music Assistant developer can act on, it is the common
+      // misconfiguration, and it is now decided identically for a configured, an
+      // unconfigured and an unknown provider.
+      assertNoClientCredentials(input.headers, input.query, injectedNames)
+    } catch (error) {
+      this.metrics.credentialRejected(label)
+      throw error
+    }
+
+    const canonicalPath = canonicalizePath(input.path)
+    if (!canonicalPath.ok) {
+      // Same counter and same 404 as a path outside the allowlist: a path that
+      // cannot be reduced to one unambiguous form is a path this proxy will not
+      // serve, and the client-visible answer must not say which of the two it
+      // was. Refused rather than clamped - `..` climbing above the provider base
+      // used to be flattened by the URL parser on the wire, which served an
+      // endpoint the allowlist had never seen.
+      this.metrics.pathRejected(label)
+      throw new NotFoundException(REFUSED_MESSAGE)
+    }
+
+    const normPath = canonicalPath.path
+    const credentialPathPrefixes = definition?.credentialPathPrefixes ?? []
+    try {
+      assertNoPathCredential(normPath, credentialPathPrefixes)
+    } catch (error) {
+      this.metrics.credentialRejected(label)
+      // Redacted before it is logged: the refused segment is the CALLER's
+      // secret, and `this.secrets.redact` only knows our own configured values.
+      this.logger.debug(
+        `REFUSE ${label} ${input.method} ${this.safePath(normPath, credentialPathPrefixes)} ` +
+          `(credential in path)`,
+      )
+      throw error
+    }
+
+    // Fail closed: `get()` also returns undefined when a declared credential is
+    // unconfigured. Both cases - and the two refusals below - answer 404 with
+    // the same body so an outsider cannot probe which providers hold a working
+    // key.
     const resolved = this.providerConfig.get(input.provider)
     if (!resolved) {
-      // Bucket rejections under a constant key: counting by the raw client
-      // string would let callers grow the metrics map without bound.
-      this.metrics.rejected('unknown')
-      throw new NotFoundException('Unknown provider')
+      this.metrics.rejected(this.providerConfig.rejectionReason(input.provider) ?? 'unknown')
+      throw new NotFoundException(REFUSED_MESSAGE)
     }
 
-    const accept = this.firstHeader(input.headers['accept'])
-    const acceptLanguage = this.firstHeader(input.headers['accept-language'])
-    const range = this.firstHeader(input.headers['range'])
+    // Bounded before they reach either the key or the outbound request, and
+    // bounded to the SAME value for both.
+    const accept = normalizeAccept(normalizeHeaderValue(input.headers['accept']))
+    const acceptLanguage = normalizeAcceptLanguage(
+      normalizeHeaderValue(input.headers['accept-language']),
+    )
 
-    // Range requests bypass the cache entirely.
-    if (range !== undefined) {
-      this.metrics.bypass(input.provider)
-      this.logger.debug(`BYPASS ${input.provider} ${input.method} /${input.path} (range)`)
-      const upstreamResponse = await this.fetchUpstream(resolved, input)
-      return {
-        status: upstreamResponse.status,
-        headers: this.buildReturnedHeaders(upstreamResponse),
-        body: upstreamResponse.body,
-        cache: 'BYPASS',
-        ageSec: 0,
-      }
-    }
-
-    const ignoreParams = resolved.keyInjection?.in === 'query' ? [resolved.keyInjection.name] : []
-
-    const { key, canon } = this.cacheKey.build({
+    const request: GuardedRequest = {
       provider: input.provider,
       method: input.method,
-      path: input.path,
-      query: input.query,
+      headers: this.withBoundedNegotiation(input.headers, accept, acceptLanguage),
+      normPath,
+      safePath: this.safePath(normPath, credentialPathPrefixes),
+      query: stripCredentialParams(input.query, injectedNames.query),
+    }
+
+    if (!isPathAllowed(resolved, request.normPath)) {
+      this.metrics.pathRejected(request.provider)
+      // 404, not 403: a 403 would confirm the path exists on the upstream. The
+      // body is the shared refusal message, byte-identical to the rejections
+      // above - the counters stay distinct, the client-visible answer does not.
+      throw new NotFoundException(REFUSED_MESSAGE)
+    }
+
+    const range = normalizeHeaderValue(request.headers['range'])
+    if (range !== undefined) {
+      return this.handleBypass(resolved, request)
+    }
+
+    const { key, canon } = this.cacheKey.build({
+      provider: request.provider,
+      method: request.method,
+      path: request.normPath,
+      query: request.query,
       accept,
       acceptLanguage,
-      ignoreParams,
+      ignoreParams: injectedNames.query,
     })
 
     const hit = await this.redis.get(key)
     if (hit) {
-      this.metrics.cacheHit(input.provider)
+      this.metrics.cacheHit(request.provider)
       this.logger.debug(
-        `HIT    ${input.provider} ${input.method} /${input.path} (${hit.body.length}b)`,
+        `HIT    ${request.provider} ${request.method} ${request.safePath} (${hit.body.length}b)`,
       )
       return this.toHit(hit)
     }
 
-    return this.singleFlight.run(key, () => this.loadMiss(resolved, input, key, canon))
+    // HEAD gets its own coalescing slot even though it shares the cache key: a
+    // HEAD winning the flight would otherwise hand its 0-byte body to every GET
+    // joined behind it.
+    const flightKey = request.method === 'HEAD' ? `${key}:HEAD` : key
+    return this.singleFlight.run(
+      flightKey,
+      () => this.loadMiss(resolved, request, key, canon),
+      () => this.metrics.coalesced(request.provider),
+    )
   }
 
   /**
-   * Loads a cache miss: re-checks for a coalesced hit, fetches from upstream
-   * and applies the storage policy (success/error TTLs, large-body skip,
-   * retry-after passthrough) before returning the response.
+   * Renders a canonical path for a log line: the caller's credential segments
+   * masked first, then every configured secret of ours.
+   * @param normPath - The canonical path.
+   * @param credentialPathPrefixes - The provider's declared credential prefixes.
+   * @returns The path with both kinds of credential material masked.
+   */
+  private safePath(normPath: string, credentialPathPrefixes: string[]): string {
+    return this.secrets.redact(redactPathCredentials(normPath, credentialPathPrefixes))
+  }
+
+  /**
+   * Replaces the two negotiation headers with their bounded forms.
+   *
+   * Everything downstream - the cache key AND the outbound request - reads the
+   * request from here, which is the point: `Accept` and `Accept-Language` are
+   * client-controlled and unbounded, they select a representation, and they
+   * participate in the key. Bounding them in one place is what keeps a caller
+   * from minting unlimited distinct keys, each one a fresh upstream fetch on
+   * the shared credential, and bounding them for both consumers at once is what
+   * keeps the value that was sent and the value that was keyed identical.
+   * @param headers - The inbound headers, in any casing.
+   * @param accept - The bounded Accept, or undefined for no preference.
+   * @param acceptLanguage - The bounded Accept-Language, or undefined.
+   * @returns A copy of the headers carrying only the bounded forms.
+   */
+  private withBoundedNegotiation(
+    headers: Record<string, string | string[] | undefined>,
+    accept: string | undefined,
+    acceptLanguage: string | undefined,
+  ): Record<string, string | string[] | undefined> {
+    const out: Record<string, string | string[] | undefined> = {}
+    for (const [name, value] of Object.entries(headers)) {
+      const lower = name.toLowerCase()
+      if (lower !== 'accept' && lower !== 'accept-language') {
+        out[name] = value
+      }
+    }
+
+    // Dropped rather than defaulted when nothing recognizable was asked for: an
+    // absent Accept and `Accept: */*` mean the same thing to an upstream, and
+    // they have to reach the cache key as the same thing too.
+    if (accept !== undefined) {
+      out['accept'] = accept
+    }
+    if (acceptLanguage !== undefined) {
+      out['accept-language'] = acceptLanguage
+    }
+
+    return out
+  }
+
+  /**
+   * Serves a Range request, which bypasses the cache entirely.
+   *
+   * A range read is refused outright for a provider whose requests carry one of
+   * our secrets: it is not a real use case for a metadata API, and allowing it
+   * would turn the proxy into an unmetered, uncached credentialed upstream that
+   * a client could drive one byte range at a time.
    * @param resolved - The resolved provider definition.
-   * @param input - The request path/query, method and headers.
+   * @param request - The guarded request.
+   * @returns The uncached upstream response.
+   * @throws NotFoundException for a credentialed provider.
+   */
+  private async handleBypass(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+  ): Promise<ProxyResult> {
+    if (this.hasCredentials(resolved)) {
+      this.metrics.bypassRefused(request.provider)
+      // The shared 404, not the 400 that named the reason. This refusal is only
+      // reachable once the provider resolved, which means its secret IS
+      // configured, so "Range requests are not supported for this provider"
+      // answered a configured provider distinctly from an unconfigured or
+      // unknown one - it said outright that this deployment holds that key.
+      // Unlike the credential refusals above, the reason cannot be moved ahead
+      // of resolution without answering for a provider that may not be in
+      // service at all, so the diagnostic goes to the log and the counter
+      // instead, where an operator can still see it and a caller cannot.
+      this.logger.debug(
+        `REFUSE ${request.provider} ${request.method} ${request.safePath} (range, credentialed)`,
+      )
+      throw new NotFoundException(REFUSED_MESSAGE)
+    }
+
+    this.metrics.bypass(request.provider)
+    this.logger.debug(`BYPASS ${request.provider} ${request.method} ${request.safePath} (range)`)
+    const upstreamResponse = await this.fetchUpstream(resolved, request)
+    return {
+      status: upstreamResponse.status,
+      headers: this.buildReturnedHeaders(upstreamResponse),
+      body: upstreamResponse.body,
+      cache: 'BYPASS',
+      ageSec: 0,
+    }
+  }
+
+  /**
+   * Loads a cache miss: re-checks for a coalesced hit, fetches from upstream,
+   * strips any upstream clue about the credential and applies the storage
+   * policy (success/error TTLs, large-body skip, retry-after passthrough).
+   * @param resolved - The resolved provider definition.
+   * @param request - The guarded request.
    * @param key - The Redis cache key for this request.
-   * @param canon - The canonical request string stored alongside the entry.
+   * @param canon - The canonical request string this key was hashed from.
    * @returns The freshly loaded MISS response.
    */
   private async loadMiss(
     resolved: ResolvedProvider,
-    input: {
-      provider: string
-      path: string
-      query: string
-      method: 'GET' | 'HEAD'
-      headers: Record<string, string | string[] | undefined>
-    },
+    request: GuardedRequest,
     key: string,
     canon: string,
   ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
-    const coalescedHit = await this.redis.get(key)
-    if (coalescedHit) {
-      this.metrics.coalesced(input.provider)
-      this.logger.debug(`HIT*   ${input.provider} ${input.method} /${input.path} (coalesced)`)
-      return this.toHit(coalescedHit)
+    const recheckHit = await this.redis.get(key)
+    if (recheckHit) {
+      // Counted as the hit it is. This request ran the loader rather than
+      // joining one - `coalesced` belongs to the callers that awaited someone
+      // else's flight, which SingleFlightService counts as they join - and it
+      // is answered from Redis with `X-Cache: HIT`, so counting it as a join
+      // both overstated coalescing and lost a hit.
+      this.metrics.cacheHit(request.provider)
+      this.logger.debug(
+        `HIT*   ${request.provider} ${request.method} ${request.safePath} (post-queue)`,
+      )
+      return this.toHit(recheckHit)
     }
 
-    const upstreamUrl = this.buildUpstreamUrl(resolved, input.path, input.query)
+    const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
-      `MISS   ${input.provider} ${input.method} /${input.path} -> fetching ${upstreamUrl.safeUrl}`,
+      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
     )
-    const upstreamResponse = await this.fetchUpstream(resolved, input, upstreamUrl)
+    const raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+
+    if (this.isCredentialStateOracle(resolved, raw.status)) {
+      // An upstream 401/403 tells the client whether our key is missing, valid,
+      // revoked or throttled. Answer with a proxy-owned failure instead, and
+      // never cache it: the credential state can change at any time.
+      this.metrics.upstreamAuthFailure(request.provider)
+      this.logger.error(
+        `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
+          `check the configured credential: ${this.upstreamErrorExcerpt(raw.body)}`,
+      )
+      return {
+        status: 502,
+        headers: { ...GENERIC_ERROR_HEADERS },
+        body: Buffer.from(GENERIC_ERROR_BODY),
+        cache: 'MISS',
+        ageSec: 0,
+      }
+    }
+
+    const upstreamResponse = this.sanitizeUpstreamResponse(resolved, request.provider, raw)
     const nowSec = Math.floor(Date.now() / 1000)
-    const storedHeaders = filterStoredResponseHeaders(upstreamResponse.headers)
+    const storedHeaders = this.redactHeaderValues(
+      filterStoredResponseHeaders(upstreamResponse.headers),
+    )
     const returnedHeaders: Record<string, string> = { ...storedHeaders }
 
     const status = upstreamResponse.status
+    // A HEAD is answered with a 0-byte body and shares the GET cache key by
+    // design, so storing one would pin `200 / Content-Length: 0` under that key
+    // for the whole TTL and starve every later GET of the real body. A HEAD miss
+    // is fetched, returned and dropped. It is deliberately NOT upgraded to an
+    // upstream GET: that turns a cheap client request into an expensive one and
+    // sends the upstream traffic nobody asked for. Serving a HEAD from an entry
+    // a GET already stored stays correct and is unaffected.
+    const storable = request.method !== 'HEAD'
+    // The stored copy of the canonical string is redacted; the copy the key was
+    // hashed from is not. Redaction therefore cannot move an entry to a
+    // different key - it only blunts the audit field. Two requests whose paths
+    // differ solely by secret material still hash apart and stay separate
+    // entries, they just share an identical redacted `canon` in Redis.
+    const safeCanon = this.secrets.redact(canon)
     let storedTtl = 0
 
     if (status >= 200 && status <= 399 && !upstreamResponse.tooLarge) {
@@ -158,10 +478,10 @@ export class ProxyService {
         floorSec: resolved.ttlFloorSec,
         nowSec,
       })
-      if (ttl > 0) {
+      if (ttl > 0 && storable) {
         await this.store(
           key,
-          canon,
+          safeCanon,
           status,
           storedHeaders,
           upstreamResponse.body,
@@ -172,11 +492,23 @@ export class ProxyService {
         storedTtl = ttl
       }
     } else if (status === 404 || status === 410) {
-      const ttl = this.errorTtl(resolved)
-      if (ttl > 0) {
+      // Read from the RAW response, not the sanitized one: for a credentialed
+      // provider every non-2xx reply has had its headers replaced wholesale, so
+      // the sanitized copy no longer carries the upstream's own `no-store`. The
+      // directive decides only whether this is stored - it is dropped from what
+      // is returned and from what is stored either way - so reading it here
+      // gives back nothing about the credential.
+      const ttl = this.errorTtl(resolved, raw.headers, nowSec)
+      // `tooLarge` guards this branch for the same reason it guards the one
+      // above, and it was missing here: an upstream 404 with a 40 MB body (an
+      // archive.org error page, an Apple HTML 404) was written to Redis in
+      // defiance of MAX_CACHEABLE_BYTES, bounded only by the 100 MiB fetch cap.
+      // Under the documented maxmemory + allkeys-lru that evicts the whole
+      // useful cache to hold one error page.
+      if (ttl > 0 && storable && !upstreamResponse.tooLarge) {
         await this.store(
           key,
-          canon,
+          safeCanon,
           status,
           storedHeaders,
           upstreamResponse.body,
@@ -187,18 +519,21 @@ export class ProxyService {
         storedTtl = ttl
       }
     } else if (status === 429 || status >= 500) {
-      this.metrics.upstreamError(input.provider)
+      this.metrics.upstreamError(request.provider)
       const retryAfter = upstreamResponse.headers['retry-after']
-      if (status === 429 && retryAfter !== undefined) {
+      // Retry-After on a credentialed provider is a shared-quota oracle: it
+      // reports how close OUR key is to its limit, so it is suppressed there
+      // and kept only for anonymous providers.
+      if (status === 429 && retryAfter !== undefined && !this.hasCredentials(resolved)) {
         returnedHeaders['retry-after'] = retryAfter
       }
     }
 
-    this.metrics.cacheMiss(input.provider)
+    this.metrics.cacheMiss(request.provider)
     this.logger.debug(
-      `MISS   ${input.provider} ${input.method} /${input.path} <- ${status} ` +
+      `MISS   ${request.provider} ${request.method} ${request.safePath} <- ${status} ` +
         `${upstreamResponse.body.length}b ` +
-        `${storedTtl > 0 ? `cached ttl=${storedTtl}s` : upstreamResponse.tooLarge ? 'uncached (too large)' : 'not cached'}`,
+        `${this.storeOutcome(storedTtl, storable, upstreamResponse.tooLarge)}`,
     )
 
     return {
@@ -211,14 +546,153 @@ export class ProxyService {
   }
 
   /**
+   * Describes what became of a freshly fetched response, for the MISS log line.
+   * @param storedTtl - The TTL the entry was stored under, or 0 if not stored.
+   * @param storable - Whether this request was allowed to write a cache entry.
+   * @param tooLarge - Whether the body exceeded the cacheable size limit.
+   * @returns A short phrase naming the storage outcome.
+   */
+  private storeOutcome(storedTtl: number, storable: boolean, tooLarge: boolean): string {
+    if (storedTtl > 0) {
+      return `cached ttl=${storedTtl}s`
+    }
+    if (!storable) {
+      return 'uncached (HEAD)'
+    }
+    if (tooLarge) {
+      return 'uncached (too large)'
+    }
+    return 'not cached'
+  }
+
+  /**
+   * Reports whether an upstream status would leak the state of our credential.
+   * @param resolved - The resolved provider definition.
+   * @param status - The upstream HTTP status code.
+   * @returns True when the status must be replaced with a proxy-owned failure.
+   */
+  private isCredentialStateOracle(resolved: ResolvedProvider, status: number): boolean {
+    // Anonymous providers carry nothing of ours, so their 401/403 is the
+    // client's own business and passes through untouched.
+    return this.hasCredentials(resolved) && (status === 401 || status === 403)
+  }
+
+  /**
+   * Strips upstream clues about the credential from a response.
+   *
+   * For a credentialed provider every non-2xx body is replaced wholesale: error
+   * bodies commonly quote the key, the account or the plan. A 2xx body is
+   * passed through, but is swept for configured secrets first - a hit there
+   * means an upstream is echoing our key back to every caller, which is loud
+   * enough to be an error, not a warning.
+   * @param resolved - The resolved provider definition.
+   * @param provider - The provider key, for metrics and logs.
+   * @param response - The raw upstream response.
+   * @returns The response with any credential clue removed.
+   */
+  private sanitizeUpstreamResponse(
+    resolved: ResolvedProvider,
+    provider: string,
+    response: UpstreamResponse,
+  ): UpstreamResponse {
+    if (!this.hasCredentials(resolved)) {
+      return response
+    }
+
+    if (response.status < 200 || response.status > 299) {
+      // Replacing the body is what keeps a caller from reading the state of the
+      // shared key, but it also blinds the operator: several upstreams answer
+      // both "your key is wrong" and "your request is wrong" with the same
+      // status, so without this line nobody can tell a revoked credential from
+      // a malformed query. The excerpt is redacted with the live secret values
+      // and truncated, and it only ever reaches the server's own debug log.
+      this.logger.debug(
+        `UPSTREAM ${provider} <- ${response.status}: ` + this.upstreamErrorExcerpt(response.body),
+      )
+      return {
+        status: response.status,
+        headers: { ...GENERIC_ERROR_HEADERS },
+        body: Buffer.from(GENERIC_ERROR_BODY),
+        tooLarge: false,
+      }
+    }
+
+    // redactBuffer returns the same buffer when nothing matched, so identity is
+    // the cheap guard here: it avoids stringifying a large binary body only to
+    // test it for a substring. The byte comparison behind it is what decides
+    // whether to shout, so an implementation that always copies cannot turn
+    // this into a false alarm on every successful response.
+    const body = this.secrets.redactBuffer(response.body)
+    if (body !== response.body && !body.equals(response.body)) {
+      this.metrics.secretEcho(provider)
+      this.logger.error(
+        `SECRET ${provider} upstream echoed a configured secret in a 2xx body; ` +
+          `redacted before returning and caching`,
+      )
+      return { ...response, body }
+    }
+
+    return response
+  }
+
+  /**
+   * Renders an upstream error body as a short, secret-free excerpt for the
+   * server log. Never reaches a client.
+   * @param body - The raw upstream error body.
+   * @returns A redacted, single-line excerpt truncated to a fixed budget.
+   */
+  private upstreamErrorExcerpt(body: Buffer): string {
+    if (body.length === 0) {
+      return '(empty body)'
+    }
+
+    // Redact first, truncate second. The other order left a secret that
+    // straddled the excerpt boundary showing its first characters in the log,
+    // and this line is logged at ERROR level, so it survives a production
+    // logger configured to keep errors only.
+    const decoded = body.toString('utf8', 0, Math.min(body.length, UPSTREAM_DECODE_BYTES))
+    const collapsed = this.secrets.redact(decoded).replace(/\s+/g, ' ').trim()
+    const excerpt = collapsed.slice(0, UPSTREAM_EXCERPT_CHARS)
+    const truncated = excerpt.length < collapsed.length || body.length > UPSTREAM_DECODE_BYTES
+
+    return `${excerpt}${truncated ? '...' : ''}`
+  }
+
+  /**
+   * Sweeps configured secrets out of the header values we return and store.
+   *
+   * The allow-list already drops the headers that report on credential state;
+   * this covers the remaining case of an upstream reflecting the key into a
+   * header it is allowed to keep, such as content-disposition or etag.
+   * @param headers - The already allow-listed response headers.
+   * @returns The same headers with any configured secret redacted.
+   */
+  private redactHeaderValues(headers: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {}
+    for (const [name, value] of Object.entries(headers)) {
+      out[name] = this.secrets.redact(value)
+    }
+    return out
+  }
+
+  /**
+   * Reports whether the provider's requests carry one of our secrets.
+   * @param resolved - The resolved provider definition.
+   * @returns True when at least one credential is injected.
+   */
+  private hasCredentials(resolved: ResolvedProvider): boolean {
+    return (resolved.credentials?.length ?? 0) > 0
+  }
+
+  /**
    * Persists a cache entry under the given key with the supplied TTL.
    * @param key - The Redis cache key.
-   * @param canon - The canonical request string.
+   * @param canon - The redacted canonical request string.
    * @param status - The upstream HTTP status code.
    * @param headers - The filtered response headers to store.
    * @param body - The response body buffer.
    * @param nowSec - The store timestamp in epoch seconds.
-   * @param upstreamUrl - The resolved upstream URL the body came from.
+   * @param upstreamUrl - The redacted upstream URL the body came from.
    * @param ttl - Time-to-live in seconds.
    */
   private async store(
@@ -231,6 +705,17 @@ export class ProxyService {
     upstreamUrl: string,
     ttl: number,
   ): Promise<void> {
+    // Last line of defence before anything is persisted. Both audit fields have
+    // already been redacted; if a configured secret survived that, skip the
+    // write entirely rather than leave plaintext sitting in Redis for the whole
+    // TTL. This should never fire, so it is logged as an error when it does.
+    if (this.secrets.containsSecret(canon) || this.secrets.containsSecret(upstreamUrl)) {
+      this.logger.error(
+        'Refusing to cache: a configured secret survived redaction of the audit fields',
+      )
+      return
+    }
+
     const entry: CachedEntry = {
       status,
       headers,
@@ -244,92 +729,113 @@ export class ProxyService {
 
   /**
    * Fetches the upstream response, building the outbound URL and headers and
-   * injecting the provider API key (header or query) where configured.
+   * attaching the provider's credential headers where configured.
    * @param resolved - The resolved provider definition.
-   * @param input - The request path/query, method and headers.
+   * @param request - The guarded request.
    * @param precomputedUrl - Optional pre-built upstream URL to reuse.
    * @returns The raw upstream response.
    */
   private async fetchUpstream(
     resolved: ResolvedProvider,
-    input: {
-      path: string
-      query: string
-      method: 'GET' | 'HEAD'
-      headers: Record<string, string | string[] | undefined>
-    },
+    request: GuardedRequest,
     precomputedUrl?: UpstreamUrl,
   ): Promise<UpstreamResponse> {
-    const { url, safeUrl } =
-      precomputedUrl ?? this.buildUpstreamUrl(resolved, input.path, input.query)
-
-    const injectHeader =
-      resolved.keyInjection?.in === 'header' && resolved.injectedKeyValue
-        ? { name: resolved.keyInjection.name, value: resolved.injectedKeyValue }
-        : undefined
+    const { url, safeUrl } = precomputedUrl ?? this.buildUpstreamUrl(resolved, request)
 
     const headers = buildOutboundHeaders({
-      clientHeaders: input.headers,
+      clientHeaders: request.headers,
       userAgent: this.userAgent(),
-      injectHeader,
+      injectHeaders: this.injections(resolved).headers,
     })
 
-    return this.upstream.fetch({
-      url,
-      safeUrl,
-      method: input.method,
-      headers,
-      timeoutMs: this.timeoutMs(),
-      maxBytes: this.maxBytes(),
-      maxFetchBytes: this.maxFetchBytes(),
-    })
+    try {
+      return await this.upstream.fetch({
+        url,
+        safeUrl,
+        method: request.method,
+        headers,
+        timeoutMs: this.timeoutMs(),
+        maxBytes: this.maxBytes(),
+        maxFetchBytes: this.maxFetchBytes(),
+      })
+    } catch (error) {
+      // An unreachable, timed-out or oversized upstream is not a fault in this
+      // service, so it must not surface as a 500: that misreports whose problem
+      // it is, escapes the metric an operator would alert on, and reaches error
+      // tooling as an unhandled exception for what is routine flakiness on
+      // community-run mirrors. UpstreamClient has already logged the cause
+      // against the redacted URL, so nothing further is logged here.
+      this.metrics.upstreamError(request.provider)
+      throw new BadGatewayException(GENERIC_ERROR_MESSAGE, {
+        cause: error instanceof Error ? error : undefined,
+      })
+    }
   }
 
   /**
-   * Composes the absolute upstream URL from the provider base, request path
-   * and query, injecting the API key as a query parameter when configured.
-   * The path uses the same slash-collapsing normalization as the cache key so
-   * the fetched URL can never diverge from the key it is stored under.
+   * Resolves the provider's credentials to concrete outbound values, reading
+   * each secret from the registry at the moment of use.
    * @param resolved - The resolved provider definition.
-   * @param path - The request path relative to the provider base URL.
-   * @param query - The raw query string.
+   * @returns The query and header injections for this request.
+   */
+  private injections(resolved: ResolvedProvider): ResolvedInjections {
+    return resolveCredentialInjections(resolved.credentials, (name) => this.secrets.require(name))
+  }
+
+  /**
+   * Composes the absolute upstream URL from the provider base, the guarded
+   * path and the stripped query, attaching credential query parameters.
+   *
+   * The path is `canonicalizePath`'s output verbatim - the same string the cache
+   * key was built from, and a fixed point of the URL parser - so the fetched URL
+   * can never diverge from the key it is stored under. Re-shaping it here (this
+   * used to strip leading slashes on its own) is what let `//api//search` and
+   * `api/search` fetch one URL under two keys.
+   * @param resolved - The resolved provider definition.
+   * @param request - The guarded request supplying the path and stripped query.
    * @returns The real upstream URL plus a secret-free variant for logs/storage.
    */
-  private buildUpstreamUrl(resolved: ResolvedProvider, path: string, query: string): UpstreamUrl {
+  private buildUpstreamUrl(resolved: ResolvedProvider, request: GuardedRequest): UpstreamUrl {
     const base = resolved.baseUrl.replace(/\/+$/, '')
-    const normPath = normalizePath(path).replace(/^\/+/, '')
-    const baseAndPath = `${base}/${normPath}`
+    const baseAndPath = `${base}/${request.normPath}`
 
-    const params = new URLSearchParams(query)
-    const injectQueryKey =
-      resolved.keyInjection?.in === 'query' &&
-      resolved.injectedKeyValue !== undefined &&
-      resolved.injectedKeyValue !== ''
-        ? resolved.keyInjection.name
-        : undefined
-
-    if (injectQueryKey !== undefined) {
-      params.set(injectQueryKey, resolved.injectedKeyValue as string)
+    const injections = this.injections(resolved)
+    const params = new URLSearchParams(request.query)
+    for (const injected of injections.query) {
+      // Applied AFTER the client's parameters, and with set() rather than
+      // append(), so our value always wins. This ordering is load-bearing: the
+      // inbound guards should have removed every credential-shaped parameter
+      // already, and this is the backstop that makes a survivor harmless rather
+      // than authoritative.
+      params.set(injected.name, injected.value)
     }
-    const url = this.withQuery(baseAndPath, params)
+    const serialized = params.toString()
 
-    if (injectQueryKey !== undefined) {
-      params.set(injectQueryKey, REDACTED)
-    }
-    const safeUrl = injectQueryKey !== undefined ? this.withQuery(baseAndPath, params) : url
+    // The safe variant redacts by NAME (every injected parameter plus anything
+    // else on the deny-list), then runs the whole composed URL through the
+    // registry so a secret sitting in the path - or anywhere else - is caught
+    // too. Everything that logs, stores or reports a URL uses this one.
+    const safeUrl = this.secrets.redact(
+      this.withQuery(
+        baseAndPath,
+        redactCredentialParams(
+          serialized,
+          injections.query.map((injected): string => injected.name),
+        ),
+      ),
+    )
 
-    return { url, safeUrl }
+    return { url: this.withQuery(baseAndPath, serialized), safeUrl }
   }
 
   /**
-   * Appends a query string to a URL when the params are non-empty.
+   * Appends a query string to a URL when it is non-empty.
    * @param baseAndPath - The URL without a query string.
-   * @param params - The query parameters to serialize.
-   * @returns The URL with the serialized query appended, if any.
+   * @param query - The serialized query string.
+   * @returns The URL with the query appended, if any.
    */
-  private withQuery(baseAndPath: string, params: URLSearchParams): string {
-    const queryString = params.toString()
-    return queryString === '' ? baseAndPath : `${baseAndPath}?${queryString}`
+  private withQuery(baseAndPath: string, query: string): string {
+    return query === '' ? baseAndPath : `${baseAndPath}?${query}`
   }
 
   /**
@@ -349,29 +855,19 @@ export class ProxyService {
   }
 
   /**
-   * Builds the response headers for a bypassed request, preserving retry-after on 429s.
+   * Builds the response headers for a bypassed request, preserving retry-after
+   * on 429s. Only anonymous providers reach the bypass path, so retry-after
+   * here cannot report on the state of one of our keys.
    * @param response - The raw upstream response.
    * @returns The filtered headers to return to the client.
    */
   private buildReturnedHeaders(response: UpstreamResponse): Record<string, string> {
-    const headers = filterStoredResponseHeaders(response.headers)
+    const headers = this.redactHeaderValues(filterStoredResponseHeaders(response.headers))
     const retryAfter = response.headers['retry-after']
     if (response.status === 429 && retryAfter !== undefined) {
       headers['retry-after'] = retryAfter
     }
     return headers
-  }
-
-  /**
-   * Returns the first value of a possibly-multi-valued header.
-   * @param value - The header value, which may be a string, array or undefined.
-   * @returns The single header value, or undefined if not present.
-   */
-  private firstHeader(value: string | string[] | undefined): string | undefined {
-    if (value === undefined) {
-      return undefined
-    }
-    return Array.isArray(value) ? value[0] : value
   }
 
   /**
@@ -408,11 +904,41 @@ export class ProxyService {
   }
 
   /**
-   * Resolves the error-response TTL, preferring the env override over the provider default.
+   * Resolves the TTL a 404/410 is stored under.
+   *
+   * The error TTL is a fixed budget rather than a negotiated one, so it is
+   * passed as both the floor and the cap: an upstream max-age neither shortens
+   * nor extends it. What the upstream DOES still decide is whether the response
+   * may be stored at all - `no-store`, `no-cache` and `private` zero it, exactly
+   * as they do on the success path. This branch used to return the budget
+   * unconditionally, so a 404 explicitly marked `no-store` was cached for the
+   * whole fleet for a minute, which TTL policy item 1 says it never is.
    * @param resolved - The resolved provider definition supplying the fallback TTL.
-   * @returns The error TTL in seconds.
+   * @param headers - The upstream response headers, read for Cache-Control.
+   * @param nowSec - The current time in epoch seconds.
+   * @returns The error TTL in seconds, or 0 when the upstream forbids storing it.
    */
-  private errorTtl(resolved: ResolvedProvider): number {
+  private errorTtl(
+    resolved: ResolvedProvider,
+    headers: Record<string, string>,
+    nowSec: number,
+  ): number {
+    const budget = this.configuredErrorTtl(resolved)
+    return computeTtl({
+      cacheControl: headers['cache-control'],
+      floorSec: budget,
+      maxSec: budget,
+      nowSec,
+    })
+  }
+
+  /**
+   * Resolves the error-TTL budget, preferring the env override over the
+   * provider default.
+   * @param resolved - The resolved provider definition supplying the fallback TTL.
+   * @returns The configured error TTL in seconds.
+   */
+  private configuredErrorTtl(resolved: ResolvedProvider): number {
     const configured = this.config.get('ERROR_TTL_SECONDS')
     if (configured !== undefined && configured !== '') {
       return Number(configured)

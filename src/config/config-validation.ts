@@ -1,6 +1,65 @@
 import { plainToInstance } from 'class-transformer'
 import { validateSync } from 'class-validator'
 import { EnvironmentVariables } from './config-schema.js'
+import { SECRETS } from '../credentials/credential-catalog.js'
+import { scrubText } from '../credentials/redaction.js'
+
+/**
+ * Env var names of every catalogued app-level secret, upper-cased for lookup.
+ * Derived from the catalog so a newly added secret is classified without anyone
+ * remembering to update this file.
+ */
+const CATALOGUED_SECRET_ENV_VARS = new Set(
+  Object.values(SECRETS).map((definition): string => definition.envVar.toUpperCase()),
+)
+
+/**
+ * Name fragments that mark a config property as secret-bearing.
+ *
+ * URL and DSN are in this list deliberately. REDIS_URL carries
+ * `redis://:password@host` and SENTRY_DSN carries the project key, so both hand
+ * over a live credential the moment anything echoes them, even though neither
+ * name says "secret".
+ */
+const SECRET_NAME_FRAGMENTS = ['SECRET', 'TOKEN', 'PASSWORD', '_KEY', 'APIKEY', 'DSN', 'URL']
+
+/**
+ * Decides whether a config property's value must never be echoed.
+ * @param property - The environment variable name being reported on.
+ * @returns True when the property is catalogued or named as secret-bearing.
+ */
+export function isSecretProperty(property: string): boolean {
+  const name = property.toUpperCase()
+  return (
+    CATALOGUED_SECRET_ENV_VARS.has(name) ||
+    SECRET_NAME_FRAGMENTS.some((fragment): boolean => name.includes(fragment))
+  )
+}
+
+/**
+ * Renders a config value for inclusion in a validation failure report.
+ *
+ * A secret gets presence only - no length, no prefix, no masked sample, since
+ * each of those narrows the value for whoever reads the output. That matters
+ * because main.ts calls `void bootstrap()`, so a validation throw becomes an
+ * unhandled rejection and Sentry captures this message verbatim; whatever is
+ * printed here is also filed in an issue tracker.
+ * @param property - The environment variable name.
+ * @param value - The raw value supplied for that variable.
+ * @returns A display string that is safe to print.
+ */
+export function describeConfigValue(property: string, value: unknown): string {
+  if (value === undefined || value === null || value === '') {
+    return '(not set)'
+  }
+  if (isSecretProperty(property)) {
+    return '(set)'
+  }
+  // Non-secret values are genuinely useful to see (PORT, LOG_LEVEL, NODE_ENV),
+  // but they still go through the redactor: a value can embed a credential even
+  // when its property name gives no hint that it does.
+  return `"${scrubText(String(value))}"`
+}
 
 /**
  * Validates environment variables using class-validator
@@ -23,16 +82,16 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
   if (errors.length > 0) {
     const errorMessages: string[] = []
 
-    errors.forEach((error) => {
+    errors.forEach((error): void => {
       if (error.constraints) {
-        const currentValue = config[error.property]
-        const displayValue =
-          currentValue === undefined || currentValue === '' ? '(not set)' : `"${currentValue}"`
-
         errorMessages.push(`\n  ${error.property}:`)
-        errorMessages.push(`    Current value: ${displayValue}`)
-        Object.values(error.constraints).forEach((message) => {
-          errorMessages.push(`    • ${message.replace(/.*? /, '')}`)
+        errorMessages.push(
+          `    Current value: ${describeConfigValue(error.property, config[error.property])}`,
+        )
+        Object.values(error.constraints).forEach((message): void => {
+          // Constraint messages describe the rule, not the value, but they are
+          // library-generated strings; scrub them too rather than trusting that.
+          errorMessages.push(`    • ${scrubText(message.replace(/.*? /, ''))}`)
         })
       }
     })

@@ -11,13 +11,21 @@ export class SingleFlightService {
   /**
    * Runs the loader for the given key, or joins the existing in-flight promise
    * if one is already running for that key. The slot is released when settled.
+   *
+   * `onJoin` fires here rather than inside the loader because a joiner never
+   * runs the loader at all - it awaits the winner's promise. Anything counted
+   * from inside the loader therefore misses every joiner, which is exactly how
+   * eight coalesced requests can produce one upstream fetch and a zero count.
    * @param key - The coalescing key.
    * @param loader - The async loader to run on the first call for this key.
+   * @param onJoin - Called once for each caller that joins an in-flight load,
+   * never for the caller that starts one.
    * @returns The loader's result, shared across all concurrent callers.
    */
-  async run<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  async run<T>(key: string, loader: () => Promise<T>, onJoin?: () => void): Promise<T> {
     const existing = this.inFlight.get(key)
     if (existing) {
+      onJoin?.()
       return existing as Promise<T>
     }
 

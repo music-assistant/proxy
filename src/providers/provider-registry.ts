@@ -1,23 +1,44 @@
-import { ProviderDefinition, ProviderKey } from './provider.types.js'
+import { ProviderDefinition, ProviderKey, RegisteredProvider } from './provider.types.js'
 
 /**
  * Static registry of supported upstream providers.
- * Base URLs, default TTL floors (seconds) and error TTLs are defined here.
+ *
+ * Base URLs, default TTL floors (seconds), error TTLs, the secrets injected
+ * server-side and the path constraints each provider will serve are defined
+ * here. Secret values live in the secret registry, never in this file.
+ *
+ * Typed as `RegisteredProvider` rather than `ProviderDefinition` so that a
+ * credentialed provider without a path allowlist does not compile.
  */
-export const PROVIDERS: Record<ProviderKey, ProviderDefinition> = {
+export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   theaudiodb: {
     key: 'theaudiodb',
-    baseUrl: 'https://theaudiodb.com',
+    // Pinned to the 'www.' host on purpose: the apex 301s to www., and a
+    // cross-origin redirect only strips Authorization and Cookie, so the
+    // injected X-API-KEY would be re-sent to the redirect target. Pinning
+    // avoids both the extra hop and the re-send.
+    baseUrl: 'https://www.theaudiodb.com',
     defaultTtlFloorSec: 2592000,
     errorTtlSec: 60,
-    keyInjection: { in: 'header', name: 'X-API-KEY', envVar: 'THEAUDIODB_API_KEY' },
+    credentials: [{ kind: 'header', name: 'X-API-KEY', secret: 'theaudiodb_api_key' }],
+    // The two API surfaces this host serves. v1 embeds the key in the path and
+    // v2 needs the injected header; everything else on www.theaudiodb.com is
+    // the web site, which our key has no business being attached to.
+    allowedPathPrefixes: ['/api/v1/', '/api/v2/'],
+    // v1's shape is `/api/v1/json/<key>/<endpoint>`, so the segment after this
+    // prefix is the caller's API key. The proxy supplies this provider's
+    // credential itself (as the X-API-KEY header) and has no path injection, so
+    // a caller filling that position is always presenting a key of its own.
+    credentialPathPrefixes: ['/api/v1/json/'],
   },
   fanarttv: {
     key: 'fanarttv',
-    baseUrl: 'http://webservice.fanart.tv',
+    baseUrl: 'https://webservice.fanart.tv',
     defaultTtlFloorSec: 2592000,
     errorTtlSec: 60,
-    keyInjection: { in: 'query', name: 'api_key', envVar: 'FANARTTV_API_KEY' },
+    credentials: [{ kind: 'query', name: 'api_key', secret: 'fanarttv_api_key' }],
+    // v3 is the whole of the fanart.tv webservice API.
+    allowedPathPrefixes: ['/v3/'],
   },
   lrclib: {
     key: 'lrclib',
@@ -62,6 +83,56 @@ export const PROVIDERS: Record<ProviderKey, ProviderDefinition> = {
     defaultTtlFloorSec: 86400,
     errorTtlSec: 60,
   },
+  applemusic: {
+    key: 'applemusic',
+    baseUrl: 'https://api.music.apple.com',
+    defaultTtlFloorSec: 2592000,
+    errorTtlSec: 60,
+    credentials: [{ kind: 'bearer', secret: 'apple_music_token' }],
+    // Catalog only. Everything under /v1/me/ additionally needs a per-user
+    // Music-User-Token this proxy does not hold, and the library endpoints
+    // there are writes.
+    allowedPathPrefixes: ['/v1/catalog/'],
+  },
+  lastfm: {
+    key: 'lastfm',
+    baseUrl: 'https://ws.audioscrobbler.com',
+    defaultTtlFloorSec: 604800,
+    errorTtlSec: 60,
+    credentials: [{ kind: 'query', name: 'api_key', secret: 'lastfm_api_key' }],
+    allowedPathPrefixes: ['/2.0/'],
+  },
+  acoustid: {
+    key: 'acoustid',
+    baseUrl: 'https://api.acoustid.org',
+    defaultTtlFloorSec: 2592000,
+    errorTtlSec: 60,
+    // AcoustID names the API key parameter 'client', not 'api_key'.
+    credentials: [{ kind: 'query', name: 'client', secret: 'acoustid_api_key' }],
+    allowedPathPrefixes: ['/v2/lookup'],
+  },
+  qobuz: {
+    key: 'qobuz',
+    baseUrl: 'https://www.qobuz.com',
+    defaultTtlFloorSec: 2592000,
+    errorTtlSec: 60,
+    credentials: [{ kind: 'header', name: 'X-App-Id', secret: 'qobuz_app_id' }],
+    allowedPathPrefixes: ['/api.json/0.2/'],
+    // Qobuz delivers mutations over GET, so no method filter can stop them.
+    // user/login carries a plaintext password in the query string, which must
+    // never reach our logs or cache keys, and track/getFileUrl needs the
+    // app_secret signature plus a per-user token and is never cacheable.
+    deniedPathPrefixes: [
+      '/api.json/0.2/user/login',
+      '/api.json/0.2/favorite/create',
+      '/api.json/0.2/favorite/delete',
+      '/api.json/0.2/playlist/create',
+      '/api.json/0.2/playlist/delete',
+      '/api.json/0.2/playlist/subscribe',
+      '/api.json/0.2/playlist/unsubscribe',
+      '/api.json/0.2/track/getFileUrl',
+    ],
+  },
 }
 
 export const PROVIDER_KEYS: ProviderKey[] = Object.keys(PROVIDERS) as ProviderKey[]
@@ -73,4 +144,75 @@ export const PROVIDER_KEYS: ProviderKey[] = Object.keys(PROVIDERS) as ProviderKe
  */
 export function isProviderKey(value: string): value is ProviderKey {
   return Object.prototype.hasOwnProperty.call(PROVIDERS, value)
+}
+
+/**
+ * Shapes a path or path prefix for the prefix match: a leading slash and lower
+ * case. Deliberately NOT a canonicalization - `canonicalizePath` has already
+ * settled what the path IS, and a second opinion on that here is what let the
+ * guard and the wire disagree in the first place.
+ * @param value - The canonical path, or a declared prefix.
+ * @returns The value with a leading slash, lower-cased.
+ */
+function normalizeForMatch(value: string): string {
+  const withSlash = value.startsWith('/') ? value : `/${value}`
+  return withSlash.toLowerCase()
+}
+
+/**
+ * Query and header names this provider injects, lower-cased. Drives the
+ * inbound strip list so injected and refused names cannot drift.
+ *
+ * A bearer credential contributes no name: it becomes an Authorization header,
+ * which is refused from clients wholesale rather than by provider-specific name.
+ * @param def - The provider definition to inspect.
+ * @returns The lower-cased query and header names the provider injects.
+ */
+export function injectedCredentialNames(def: ProviderDefinition): {
+  query: string[]
+  header: string[]
+} {
+  const query: string[] = []
+  const header: string[] = []
+
+  for (const credential of def.credentials ?? []) {
+    if (credential.kind === 'query') {
+      query.push(credential.name.toLowerCase())
+    } else if (credential.kind === 'header') {
+      header.push(credential.name.toLowerCase())
+    }
+  }
+
+  return { query, header }
+}
+
+/**
+ * True when the canonical path is servable: it matches an allowed prefix
+ * (when any are declared) and no denied prefix. Denied prefixes always win,
+ * and a provider that declares no allowed prefixes serves everything that is
+ * not denied - which the type system now permits only for a provider that
+ * carries none of our secrets. Matching is case-insensitive and tolerates a
+ * missing leading slash on the caller's path.
+ *
+ * The path must already have been through `canonicalizePath`. This check is
+ * only as good as the agreement between the string it reads and the string that
+ * is fetched, and that agreement is that function's job, not this one's.
+ * @param def - The provider definition holding the constraints.
+ * @param canonicalPath - The canonical request path, with or without a leading slash.
+ * @returns True if the provider will serve this path.
+ */
+export function isPathAllowed(def: ProviderDefinition, canonicalPath: string): boolean {
+  const path = normalizeForMatch(canonicalPath)
+
+  const denied = def.deniedPathPrefixes ?? []
+  if (denied.some((prefix: string): boolean => path.startsWith(normalizeForMatch(prefix)))) {
+    return false
+  }
+
+  const allowed = def.allowedPathPrefixes
+  if (allowed === undefined || allowed.length === 0) {
+    return true
+  }
+
+  return allowed.some((prefix: string): boolean => path.startsWith(normalizeForMatch(prefix)))
 }

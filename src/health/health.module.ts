@@ -12,7 +12,6 @@ export interface HealthControllerConfigParams {
   version: Version
   extraHealthData?: () => Promise<Record<string, any>>
 }
-// TODO: The health module was just copied from the service hub project, so it may need some adjustments. no correct version is returned yet.
 export interface HealthModuleAsyncParams extends Pick<ModuleMetadata, 'imports' | 'providers'> {
   useFactory: (
     ...args: any[]

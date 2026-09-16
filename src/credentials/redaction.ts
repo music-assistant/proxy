@@ -1,0 +1,267 @@
+import { SECRETS } from './credential-catalog.js'
+import { isDeniedQueryParam } from './credential-names.js'
+
+/** Placeholder written wherever credential material is removed. */
+export const REDACTED = 'REDACTED'
+
+/**
+ * Values shorter than this are never masked. Masking a one- or two-character
+ * value would shred unrelated text everywhere it happened to occur, which is
+ * both useless and actively misleading in a log.
+ */
+const MIN_MASKABLE_LENGTH = 4
+
+/**
+ * Escapes regular-expression metacharacters so a secret value containing them
+ * is matched literally rather than compiled as a pattern.
+ * @param value - The raw string to embed in a pattern.
+ * @returns The escaped string.
+ */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Reads every catalogued secret's configured value out of an env-like source.
+ * Values that are absent, blank or too short to mask safely are skipped.
+ * @param env - The environment to read from (process.env or a test double).
+ * @returns The configured secret values, deduplicated.
+ */
+export function collectSecretValues(env: Record<string, string | undefined>): string[] {
+  const values = new Set<string>()
+
+  for (const definition of Object.values(SECRETS)) {
+    const value = env[definition.envVar]
+    if (value !== undefined && value.trim() !== '' && value.length >= MIN_MASKABLE_LENGTH) {
+      values.add(value)
+    }
+  }
+
+  return [...values]
+}
+
+/**
+ * Builds a replacer that masks each supplied value wherever it appears.
+ * Values are matched longest-first so that when one secret contains another,
+ * the longer match wins and no fragment of it survives.
+ * @param values - The literal values to mask.
+ * @returns A function replacing every occurrence with the redaction placeholder.
+ */
+export function buildRedactor(values: string[]): (text: string) => string {
+  const maskable = values
+    .filter((value) => value.length >= MIN_MASKABLE_LENGTH)
+    .sort((a, b) => b.length - a.length)
+
+  if (maskable.length === 0) {
+    return (text: string): string => text
+  }
+
+  const pattern = new RegExp(maskable.map(escapeRegExp).join('|'), 'g')
+
+  return (text: string): string => text.replace(pattern, REDACTED)
+}
+
+/**
+ * Builds a replacer that masks each supplied value inside a raw byte buffer.
+ *
+ * Deliberately NOT `buildRedactor` applied to `body.toString('utf8')`. Decoding
+ * a binary body - artwork, an `archive` download - replaces every byte sequence
+ * that is not valid UTF-8 with U+FFFD, and re-encoding that decoded string is
+ * what the proxy would then return to the client AND write to the cache. A body
+ * that merely happened to contain the secret's bytes came back corrupted
+ * everywhere else. Matching and splicing therefore both run on bytes, so every
+ * byte outside a match survives exactly.
+ *
+ * The placeholder is SPLICED in, not padded to the matched length. Padding has
+ * no length to pad to: a value only has to be `MIN_MASKABLE_LENGTH` characters
+ * to be maskable, which is shorter than the placeholder, so a same-length
+ * rewrite is not always possible. Splicing is safe because nothing downstream
+ * asserts the original length - `filterStoredResponseHeaders` keeps neither
+ * `content-length` nor `content-range` - and because the spliced body is the
+ * one that is both returned and stored, so a later cache hit replays byte for
+ * byte what the miss returned. Byte-transparency is a promise about bodies the
+ * proxy passes through untouched, and a body containing one of our secrets is
+ * by definition not one of those.
+ *
+ * Values are matched longest-first at the leftmost position, which is the order
+ * `buildRedactor`'s alternation already gives them, so when one secret contains
+ * another the longer wins and no fragment of it survives.
+ * @param values - The literal values to mask.
+ * @returns A function returning the original buffer when nothing matched, or a masked copy.
+ */
+export function buildBufferRedactor(values: string[]): (body: Buffer) => Buffer {
+  const needles = values
+    .filter((value) => value.length >= MIN_MASKABLE_LENGTH)
+    .map((value) => Buffer.from(value, 'utf8'))
+    .sort((a, b) => b.length - a.length)
+
+  if (needles.length === 0) {
+    return (body: Buffer): Buffer => body
+  }
+
+  const placeholder = Buffer.from(REDACTED, 'utf8')
+
+  return (body: Buffer): Buffer => {
+    // One native indexOf scan per needle, advanced as the cursor moves, rather
+    // than comparing every needle at every offset: a cacheable body can be
+    // megabytes and this runs on the response path.
+    const nextAt = needles.map((needle): number => body.indexOf(needle))
+    const pieces: Buffer[] = []
+    let copiedTo = 0
+
+    for (;;) {
+      let bestNeedle = -1
+      for (let index = 0; index < needles.length; index += 1) {
+        if (nextAt[index] >= 0 && nextAt[index] < copiedTo) {
+          nextAt[index] = body.indexOf(needles[index], copiedTo)
+        }
+        if (nextAt[index] < 0) {
+          continue
+        }
+        // Strictly earlier only: needles are sorted longest-first, so on a tie
+        // the longer one is already held and keeps the position.
+        if (bestNeedle < 0 || nextAt[index] < nextAt[bestNeedle]) {
+          bestNeedle = index
+        }
+      }
+
+      if (bestNeedle < 0) {
+        break
+      }
+
+      pieces.push(body.subarray(copiedTo, nextAt[bestNeedle]), placeholder)
+      copiedTo = nextAt[bestNeedle] + needles[bestNeedle].length
+    }
+
+    // Nothing matched, so hand back the very same object: the proxy treats
+    // buffer identity as proof that a body was passed through untouched.
+    if (copiedTo === 0) {
+      return body
+    }
+
+    pieces.push(body.subarray(copiedTo))
+    return Buffer.concat(pieces)
+  }
+}
+
+/**
+ * One `name=value` pair of a query string, wherever one appears in the text.
+ *
+ * The name stops at `=` and the value at the next separator, so the pair is
+ * recognized by shape rather than by a list of spellings - which is what lets
+ * the fold below decide whether it is credential material. `?` is excluded from
+ * the name so that the first parameter of a URL is matched by the `?` that
+ * introduces it rather than swallowed into a name beginning at the start of the
+ * text.
+ */
+const QUERY_PARAM_PAIR = /(^|[?&])([^=&#?\s]+)=(?:[^&#\s]*)/g
+
+/**
+ * Masks the value of every credential-shaped query parameter in a URL or a bare
+ * query string, preserving the parameter name so the shape of the request
+ * stays readable.
+ *
+ * Matching runs through `isDeniedQueryParam`, the same fold the inbound guard
+ * refuses on. Matching literal names instead is how the two drifted apart:
+ * `api_key%20=`, `%20api_key=`, `api+key=`, `api_key[]=` and `api_key[0]=` were
+ * each correctly refused with a 400 and then written verbatim, value and all,
+ * into the request log line for that refusal. A name worth refusing is a name
+ * worth redacting, so there is one matcher and both callers use it.
+ * @param text - A full URL, a query string, or any text containing one.
+ * @returns The text with credential-shaped parameter values replaced.
+ */
+export function redactQueryParams(text: string): string {
+  if (text === '') {
+    return text
+  }
+
+  return text.replace(QUERY_PARAM_PAIR, (match: string, prefix: string, name: string): string =>
+    isDeniedQueryParam(name) ? `${prefix}${name}=${REDACTED}` : match,
+  )
+}
+
+/**
+ * The redactor `scrubText` last built, and the secret values it was built from.
+ *
+ * `scrubText` is called once per string per log line, and once per string
+ * reachable from a Sentry event, so compiling the alternation on every call was
+ * the dominant cost on the error path. Only the compiled pattern is cached;
+ * the environment is still read every call, which is a fixed number of property
+ * reads and cheap by comparison.
+ *
+ * Caching on the VALUES rather than caching unconditionally is what keeps this
+ * correct, and the distinction is load-bearing: `process.env` is NOT stable
+ * across boot. `ConfigModule` copies `.env` into it while the container is
+ * initializing, so a redactor cached before that - this module is reachable from
+ * the preloaded Sentry instrumentation, which runs first - would miss every
+ * secret configured only in the file, for the whole life of the process. It is
+ * also what lets the specs vary the `env` argument: a different environment
+ * yields different values and rebuilds.
+ *
+ * The cache holds one entry because there is only ever one environment in a
+ * running process; a spec that alternates environments simply rebuilds.
+ */
+let cachedValues: string[] | undefined
+let cachedRedactor: ((text: string) => string) | undefined
+
+/**
+ * Compares two secret-value lists for equality.
+ *
+ * `collectSecretValues` walks the catalog in a fixed order, so equal
+ * environments always produce element-wise equal lists.
+ * @param left - The list just collected.
+ * @param right - The list the cached redactor was built from.
+ * @returns True when the two lists hold the same values in the same order.
+ */
+function sameValues(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) {
+    return false
+  }
+  return left.every((value, index): boolean => value === right[index])
+}
+
+/**
+ * Returns a redactor for an environment, reusing the last one when the
+ * configured secret values have not changed.
+ * @param env - The environment to read secret values from.
+ * @returns A replacer masking every configured secret value.
+ */
+function redactorFor(env: Record<string, string | undefined>): (text: string) => string {
+  const values = collectSecretValues(env)
+  if (
+    cachedRedactor === undefined ||
+    cachedValues === undefined ||
+    !sameValues(values, cachedValues)
+  ) {
+    cachedValues = values
+    cachedRedactor = buildRedactor(values)
+  }
+  return cachedRedactor
+}
+
+/**
+ * Removes credential material from arbitrary text: every configured secret
+ * value, plus the value of every deny-listed query parameter.
+ *
+ * Never throws. This runs on the error path (logs, exceptions, Sentry events),
+ * where a redactor that can fail is worse than no redactor at all, so any
+ * unexpected failure falls back to returning the placeholder rather than the
+ * unredacted input.
+ * @param text - The text to scrub.
+ * @param env - The environment to read secret values from. Defaults to process.env.
+ * @returns The scrubbed text.
+ */
+export function scrubText(
+  text: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  if (typeof text !== 'string' || text === '') {
+    return text
+  }
+
+  try {
+    return redactorFor(env)(redactQueryParams(text))
+  } catch {
+    return REDACTED
+  }
+}

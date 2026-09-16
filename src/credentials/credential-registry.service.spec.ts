@@ -1,0 +1,224 @@
+import { ConfigService } from '@nestjs/config'
+import { Logger } from '@nestjs/common'
+import { CredentialRegistryService } from './credential-registry.service.js'
+import { SECRETS } from './credential-catalog.js'
+import { REDACTED } from './redaction.js'
+import { MissingSecretException } from '../shared/exceptions/app.exceptions.js'
+
+/**
+ * Builds a registry over a fixed set of env values.
+ * @param env - Environment variable names mapped to their values.
+ * @returns A registry reading from exactly that environment.
+ */
+function registryFor(env: Record<string, string>): CredentialRegistryService {
+  const config = {
+    get: (name: string): string | undefined => env[name],
+  } as unknown as ConfigService
+
+  return new CredentialRegistryService(config)
+}
+
+/**
+ * Runs a function with Nest's Logger.log captured rather than printed.
+ * Done by prototype swap because the suite runs as ESM, where the `jest` global
+ * is not available and no other spec in this repo depends on it.
+ * @param run - The function to execute while logging is captured.
+ * @returns Every message the function logged, as strings.
+ */
+function captureLogs(run: () => void): string[] {
+  const emitted: string[] = []
+  const original = Logger.prototype.log
+  Logger.prototype.log = function capture(message: unknown): void {
+    emitted.push(String(message))
+  }
+
+  try {
+    run()
+  } finally {
+    Logger.prototype.log = original
+  }
+
+  return emitted
+}
+
+const LASTFM = SECRETS.lastfm_api_key.envVar
+const ACOUSTID = SECRETS.acoustid_api_key.envVar
+
+describe('CredentialRegistryService', (): void => {
+  describe('has / require', (): void => {
+    it('reports a configured secret and returns its value', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+
+      expect(registry.has('lastfm_api_key')).toBe(true)
+      expect(registry.require('lastfm_api_key')).toBe('lastfm-configured-value')
+    })
+
+    it('treats a blank value as unconfigured', (): void => {
+      const registry = registryFor({ [LASTFM]: '   ' })
+
+      expect(registry.has('lastfm_api_key')).toBe(false)
+    })
+
+    it('throws MissingSecretException for an unconfigured secret', (): void => {
+      const registry = registryFor({})
+
+      expect((): string => registry.require('lastfm_api_key')).toThrow(MissingSecretException)
+    })
+
+    it('names the secret and env var in the exception but carries no value', (): void => {
+      const registry = registryFor({})
+
+      try {
+        registry.require('acoustid_api_key')
+        throw new Error('expected require to throw')
+      } catch (error) {
+        const message = (error as Error).message
+        expect(message).toContain('acoustid_api_key')
+        expect(message).toContain(ACOUSTID)
+      }
+    })
+  })
+
+  describe('redact', (): void => {
+    it('masks a configured secret value appearing as a bare string', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+
+      expect(registry.redact('failed using lastfm-configured-value upstream')).toBe(
+        `failed using ${REDACTED} upstream`,
+      )
+    })
+
+    it('masks a deny-listed query parameter even when its value is not a known secret', (): void => {
+      const registry = registryFor({})
+
+      expect(registry.redact('https://x.test/?api_key=SOMEONE_ELSES_KEY')).toBe(
+        `https://x.test/?api_key=${REDACTED}`,
+      )
+    })
+
+    it('returns an empty string unchanged', (): void => {
+      expect(registryFor({}).redact('')).toBe('')
+    })
+  })
+
+  describe('containsSecret', (): void => {
+    it('detects a configured value and ignores unrelated text', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+
+      expect(registry.containsSecret('body with lastfm-configured-value inside')).toBe(true)
+      expect(registry.containsSecret('body with nothing interesting')).toBe(false)
+    })
+  })
+
+  describe('redactBuffer', (): void => {
+    it('returns the identical buffer object when no secret is present', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+      const body = Buffer.from('{"artist":"radiohead"}', 'utf8')
+
+      // Identity, not equality: the proxy replays stored bytes verbatim, so an
+      // untouched body must never be reallocated or re-encoded on the way through.
+      expect(registry.redactBuffer(body)).toBe(body)
+    })
+
+    it('returns a masked buffer when a secret is present', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+      const body = Buffer.from('{"error":"bad key lastfm-configured-value"}', 'utf8')
+
+      const masked = registry.redactBuffer(body)
+
+      expect(masked).not.toBe(body)
+      expect(masked.toString('utf8')).not.toContain('lastfm-configured-value')
+      expect(masked.toString('utf8')).toContain(REDACTED)
+    })
+
+    it('leaves binary bodies alone', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe])
+
+      expect(registry.redactBuffer(png)).toBe(png)
+    })
+
+    it('R1 (binary corruption): masks a secret inside a non-UTF-8 body without touching the other bytes', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+
+      // Deliberately NOT decodable as UTF-8: a lone 0xff/0xfe, a bare
+      // continuation byte (0x80) and a truncated two-byte sequence (0xc3 0x28).
+      // The previous implementation round-tripped the whole body through
+      // `toString('utf8')`, which turns every one of these into U+FFFD, and that
+      // corrupted copy was what got returned to the client AND cached. The old
+      // "leaves binary bodies alone" case never caught it because a body with no
+      // secret takes the early return and never reaches the decode.
+      const prefix = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x80, 0xc3, 0x28, 0x00])
+      const suffix = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x80, 0x81, 0xfd, 0x0a])
+      const body = Buffer.concat([prefix, Buffer.from('lastfm-configured-value', 'utf8'), suffix])
+
+      const masked = registry.redactBuffer(body)
+
+      expect(masked).not.toBe(body)
+      // The bytes on either side of the match must survive exactly. This is the
+      // assertion the old implementation failed: it rewrote them as ef bf bd.
+      expect(masked.subarray(0, prefix.length).equals(prefix)).toBe(true)
+      expect(masked.subarray(masked.length - suffix.length).equals(suffix)).toBe(true)
+      expect(masked.includes('lastfm-configured-value', 0, 'utf8')).toBe(false)
+      expect(masked.includes(REDACTED, 0, 'utf8')).toBe(true)
+      // Spliced, not padded: the length moves by exactly the difference.
+      expect(masked.length).toBe(body.length - 'lastfm-configured-value'.length + REDACTED.length)
+      // No replacement character anywhere: nothing was decoded.
+      expect(masked.includes(Buffer.from([0xef, 0xbf, 0xbd]))).toBe(false)
+    })
+
+    it('R1 (binary corruption): masks every occurrence in a binary body', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+      const secret = Buffer.from('lastfm-configured-value', 'utf8')
+      const noise = Buffer.from([0xff, 0x80, 0xc3])
+      const body = Buffer.concat([noise, secret, noise, secret, noise])
+
+      const masked = registry.redactBuffer(body)
+
+      expect(masked.includes(secret)).toBe(false)
+      expect(
+        masked.equals(
+          Buffer.concat([
+            noise,
+            Buffer.from(REDACTED, 'utf8'),
+            noise,
+            Buffer.from(REDACTED, 'utf8'),
+            noise,
+          ]),
+        ),
+      ).toBe(true)
+    })
+
+    it('returns an empty buffer unchanged', (): void => {
+      const empty = Buffer.alloc(0)
+
+      expect(registryFor({ [LASTFM]: 'lastfm-configured-value' }).redactBuffer(empty)).toBe(empty)
+    })
+  })
+
+  describe('onModuleInit', (): void => {
+    it('logs the inventory without ever emitting a secret value', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
+
+      const joined = captureLogs((): void => registry.onModuleInit()).join('\n')
+      expect(joined).toContain('lastfm_api_key (configured)')
+      expect(joined).toContain('acoustid_api_key (not configured)')
+      expect(joined).not.toContain('lastfm-configured-value')
+      // Not even a length: that is a meaningful hint about a secret.
+      expect(joined).not.toContain(String('lastfm-configured-value'.length))
+    })
+
+    it('separates injected secrets from held ones', (): void => {
+      const registry = registryFor({})
+      const emitted = captureLogs((): void => registry.onModuleInit())
+
+      const injected = emitted.find((line): boolean => line.includes('injected:')) ?? ''
+      const held = emitted.find((line): boolean => line.includes('held, never injected')) ?? ''
+
+      expect(injected).toContain('lastfm_api_key')
+      expect(injected).not.toContain('deezer_decrypt_key')
+      expect(held).toContain('deezer_decrypt_key')
+      expect(held).toContain('spotify_client_id')
+    })
+  })
+})

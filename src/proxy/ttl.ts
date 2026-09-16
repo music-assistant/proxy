@@ -38,8 +38,8 @@ export function parseCacheControl(value?: string): Record<string, string | boole
 
 /**
  * Compute the TTL (in integer seconds) to store an upstream response under.
- * Honors s-maxage/max-age/Expires, clamps to the provider floor and a hard
- * maximum.
+ * Honors s-maxage/max-age/Expires, treats `no-store`, `no-cache` and `private`
+ * as uncacheable, and clamps to the provider floor and a hard maximum.
  * @param args - The cache-control/expires headers, TTL floor, current time
  *   and optional maximum TTL.
  * @returns The integer TTL in seconds, or 0 when the response is uncacheable.
@@ -54,7 +54,16 @@ export function computeTtl(args: {
   const maxSec = args.maxSec ?? DEFAULT_MAX_SEC
   const directives = parseCacheControl(args.cacheControl)
 
-  if (directives['no-store'] === true || directives['private'] === true) {
+  // `no-cache` is uncacheable here for the same reason as `no-store`: this
+  // proxy has no revalidation path, so an entry it stored would be served
+  // stale for the whole provider floor rather than re-checked. The `=== true`
+  // test is what keeps the qualified form (`no-cache="set-cookie"`, which
+  // restricts named fields rather than the response) cacheable.
+  if (
+    directives['no-store'] === true ||
+    directives['no-cache'] === true ||
+    directives['private'] === true
+  ) {
     return 0
   }
 
