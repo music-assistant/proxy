@@ -4,6 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config'
 import { SentryModule, SentryGlobalFilter } from '@sentry/nestjs/setup'
 import { createRequire } from 'node:module'
 import type { NextFunction, Request, Response } from 'express'
+import { LoggerModule } from 'nestjs-pino'
 import type { Options as PinoHttpOptions } from 'pino-http'
 import { validate } from './config/config-validation.js'
 import { CredentialsModule } from './credentials/credentials.module.js'
@@ -314,25 +315,17 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
       validate, // Validate environment variables using class-validator
     }),
     CredentialsModule,
-    // Imported lazily (rather than as a static top-level import) so its
-    // require() of @nestjs/common's ESM build happens after this module's own
-    // ESM evaluation has settled. Loaded eagerly, Jest's --experimental-vm-modules
-    // ESM loader and nestjs-pino's synchronous CJS require() race to load
-    // @nestjs/common at the same time, which Node refuses as a require(esm)
-    // cycle.
-    import('nestjs-pino').then(({ LoggerModule }) =>
-      LoggerModule.forRootAsync({
-        imports: [ConfigModule],
-        inject: [ConfigService],
-        useFactory: async (configService: ConfigService) => ({
-          pinoHttp: buildPinoHttpOptions({
-            autoLogging: configService.get<string>('NODE_ENV') === 'development',
-            level: configService.get<string>('LOG_LEVEL') || 'error',
-            name: configService.get<string>('LOG_NAME') || 'app',
-          }),
+    LoggerModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: async (configService: ConfigService) => ({
+        pinoHttp: buildPinoHttpOptions({
+          autoLogging: configService.get<string>('NODE_ENV') === 'development',
+          level: configService.get<string>('LOG_LEVEL') || 'error',
+          name: configService.get<string>('LOG_NAME') || 'app',
         }),
       }),
-    ),
+    }),
     RedisModule,
     ProxyModule,
     MetricsModule,

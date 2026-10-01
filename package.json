@@ -82,6 +82,7 @@
     ],
     "rootDir": "src",
     "setupFiles": [
+      "<rootDir>/../test/esm-jest-setup.ts",
       "<rootDir>/../test/setup-env.ts"
     ],
     "testTimeout": 30000,
