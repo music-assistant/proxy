@@ -302,6 +302,12 @@ export function scrubEvent<T extends Event>(event: T): T {
 /** The options `Sentry.init` accepts; `@sentry/nestjs` does not re-export the type. */
 type SentryOptions = NonNullable<Parameters<typeof Sentry.init>[0]>
 
+/** The `beforeSend` hook's own signature, for annotating the implementation. */
+type BeforeSend = NonNullable<SentryOptions['beforeSend']>
+
+/** The `beforeSendTransaction` hook's own signature. */
+type BeforeSendTransaction = NonNullable<SentryOptions['beforeSendTransaction']>
+
 /**
  * Builds the options passed to `Sentry.init`.
  *
@@ -331,10 +337,10 @@ export function buildSentryOptions(): SentryOptions {
     // Defense in depth: the app already builds redacted URLs for anything
     // loggable, but auto-instrumented breadcrumbs and request data are assembled
     // by the SDK from the raw request, so they get scrubbed here as well.
-    beforeBreadcrumb(breadcrumb) {
+    beforeBreadcrumb(breadcrumb: Breadcrumb): Breadcrumb | null {
       return scrubBreadcrumb(breadcrumb)
     },
-    beforeSend(event) {
+    beforeSend(event: Parameters<BeforeSend>[0]): ReturnType<BeforeSend> {
       return scrubEvent(event)
     },
     // `beforeSend` only ever sees error events: the SDK routes transactions
@@ -343,7 +349,9 @@ export function buildSentryOptions(): SentryOptions {
     // upstream URL in `url.full` and `url.query`. Sentry's own key-name filter
     // happens to mask `api_key`, but not AcoustID's `client`, so that key left
     // in clear on every sampled miss.
-    beforeSendTransaction(event) {
+    beforeSendTransaction(
+      event: Parameters<BeforeSendTransaction>[0],
+    ): ReturnType<BeforeSendTransaction> {
       return scrubEvent(event)
     },
   }
