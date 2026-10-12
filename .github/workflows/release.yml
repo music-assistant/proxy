@@ -5,9 +5,12 @@ on:
     types:
       - published
 
+# Queue rather than cancel: a release cancelled after its image was pushed but
+# before its provenance was attested leaves a published version with no
+# attestation, and nothing re-runs it.
 concurrency:
   group: '${{ github.workflow }}'
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish_container:
@@ -24,6 +27,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Get version number
         id: version
@@ -35,12 +40,9 @@ jobs:
 
       - name: Get lowercase owner
         id: owner
-        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
-
-      - name: Populate version.json
-        run: |
-          hash=$(git rev-parse HEAD)
-          echo "{\"version\": {\"hash\": \"$hash\", \"version\": \"${{ steps.version.outputs.version }}\"}}" > ./version.json
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "owner=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       # Sets up the docker-container driver, so `Build and push` reliably emits
       # the containerimage.digest that the attestation below is bound to. The
@@ -63,6 +65,10 @@ jobs:
           context: .
           push: true
           tags: "ghcr.io/${{ steps.owner.outputs.owner }}/music-assistant-proxy:${{ steps.version.outputs.version }}"
+          # Reported by GET /__version__, so a deployed image identifies the
+          # exact commit it was built from.
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
 
       # Records which workflow, commit and runner produced the image, signed
       # through Sigstore, so a consumer can verify the image came from this repo

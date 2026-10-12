@@ -4,4 +4,11 @@ set -e
 cd "$(dirname "$0")/.."
 
 corepack enable
-pnpm install --frozen-lockfile || pnpm install
+# In CI the lockfile is the contract: a stale one must fail the build, not fall
+# back to resolving every range afresh and testing a tree nobody pinned. Locally,
+# the fallback keeps a fresh checkout working after a hand-edited package.json.
+if [ -n "${CI:-}" ]; then
+  pnpm install --frozen-lockfile
+else
+  pnpm install --frozen-lockfile || pnpm install
+fi

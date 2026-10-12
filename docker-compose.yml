@@ -6,8 +6,13 @@ services:
     # keys are derived from client-controlled URLs, so the dataset must not be
     # allowed to grow without limit. Mirror this policy in production.
     command: ['valkey-server', '--maxmemory', '256mb', '--maxmemory-policy', 'allkeys-lru']
+    # Loopback only. `mise dev` reaches it from the host; the app container
+    # reaches it over the compose network and needs no published port at all.
+    # A plain '6379:6379' publishes an unauthenticated cache store on every
+    # host interface, and Docker's published ports bypass host firewall rules
+    # such as ufw - anyone reaching the host could rewrite fleet-wide responses.
     ports:
-      - '6379:6379'
+      - '127.0.0.1:6379:6379'
     restart: unless-stopped
     healthcheck:
       test: ['CMD', 'valkey-cli', 'ping']
@@ -19,13 +24,19 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # Loopback only, for the same reason: reaching the app directly bypasses
+    # every rule the edge enforces in front of it.
     ports:
-      - '3002:3002'
+      - '127.0.0.1:3002:3002'
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: 3002
       REDIS_URL: redis://redis:6379
       PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
+      # Forwarded so the documented settings take effect. The defaults are the
+      # app's own; an empty value would fail LOG_LEVEL's validation at boot.
+      LOG_LEVEL: ${LOG_LEVEL:-error}
+      LOG_NAME: ${LOG_NAME:-app}
       # Opt in to Swagger docs at /api even in production mode (default off).
       SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
       # Reported by GET /__version__; stamp it at build or deploy time.
