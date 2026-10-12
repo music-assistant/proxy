@@ -5,7 +5,7 @@ import { ConfigService } from '@nestjs/config'
 import { Test, TestingModule } from '@nestjs/testing'
 import request from 'supertest'
 import RedisMock from 'ioredis-mock'
-import { AppModule } from '../app.module.js'
+import { AppModule, createHttpAdapter } from '../app.module.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { REDIS_CLIENT } from '../redis/redis.constants.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
@@ -173,7 +173,9 @@ describe('Proxy integration', (): void => {
       .useValue(upstream.fetch)
       .compile()
 
-    app = moduleRef.createNestApplication()
+    // The production adapter, so these specs exercise the routing production
+    // runs (case-sensitive), not Express's default.
+    app = moduleRef.createNestApplication(createHttpAdapter())
     await app.init()
   })
 
@@ -1432,6 +1434,137 @@ describe('Proxy integration', (): void => {
     expect(after).toBe(before + 1)
 
     // Nothing is cached for a failure, so the next request retries the upstream.
+    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+  })
+
+  it.each([
+    ['a second marker in the query', '/V1/archive/x?/v1/archive/download/item/file.iso'],
+    ['a second marker in the path', '/V1/archive/x/v1/archive/download/item/file.iso'],
+    ['an encoded provider and a second marker', '/v1/arch%69ve/x?y=/v1/archive/download/item/f'],
+  ])(
+    'M1 (unanchored marker): never takes the upstream path from %s',
+    async (_label: string, target: string): Promise<void> => {
+      // The marker was found anywhere in the URL, so the fetched path came from
+      // wherever the client planted a second copy, while the edge and the log
+      // saw a different path. Nothing may reach the upstream.
+      upstream.on(
+        (u): boolean => u.hostname === 'archive.org',
+        (): MockReply => json({ smuggled: true }),
+      )
+
+      const res = await rawGet(app, target)
+
+      expect([400, 404]).toContain(res.status)
+      expect(upstream.calls.length).toBe(0)
+    },
+  )
+
+  it.each(['/METRICS', '/Metrics', '/__HEARTBEAT__', '/V1/lrclib/api/search?q=x'])(
+    'M1 (case-insensitive routing): does not route %s',
+    async (target: string): Promise<void> => {
+      // Edge rules that keep /metrics and the health paths off the public
+      // hostname match the documented spelling; a case variant must not route.
+      upstream.on(
+        (u): boolean => u.hostname === 'lrclib.net',
+        (): MockReply => json([]),
+      )
+
+      const res = await rawGet(app, target)
+
+      expect(res.status).toBe(404)
+      expect(upstream.calls.length).toBe(0)
+    },
+  )
+
+  it('M1. still serves the documented spellings and an absolute-form target', async (): Promise<void> => {
+    upstream.on(
+      (u): boolean => u.hostname === 'lrclib.net',
+      (): MockReply => json([]),
+    )
+
+    expect((await rawGet(app, '/metrics')).status).toBe(200)
+    expect((await rawGet(app, '/v1/lrclib/api/search?q=x')).status).toBe(200)
+    expect((await rawGet(app, 'http://proxy.test/v1/lrclib/api/search?q=y')).status).toBe(200)
+    expect(upstream.calls.map((c): string => new URL(c.url).pathname)).toEqual([
+      '/api/search',
+      '/api/search',
+    ])
+  })
+
+  it('Q2 (query order): sends one upstream URL for every spelling that shares a key', async (): Promise<void> => {
+    // The key sorted the pairs and the fetch kept the client's order, so
+    // `limit=100&limit=1` and `limit=1&limit=100` shared an entry while a
+    // last-wins upstream answered them differently.
+    upstream.on(
+      (u): boolean => u.hostname === 'all.api.radio-browser.info',
+      (u): MockReply => json({ limit: u.searchParams.getAll('limit') }),
+    )
+
+    const first = await request(app.getHttpServer()).get(
+      '/v1/radiobrowser/json/stations/search?name=jazz&limit=100&limit=1',
+    )
+    const second = await request(app.getHttpServer()).get(
+      '/v1/radiobrowser/json/stations/search?limit=1&limit=100&name=jazz',
+    )
+
+    expect(first.headers['x-cache']).toBe('MISS')
+    expect(second.headers['x-cache']).toBe('HIT')
+    expect(upstream.calls).toHaveLength(1)
+    expect(new URL(upstream.calls[0].url).search).toBe('?limit=1&limit=100&name=jazz')
+  })
+
+  it('Q3 (injected credential last): puts the injected key first in the upstream query', async (): Promise<void> => {
+    // Appended last, the proxy's key was the first thing a parameter-capping
+    // upstream dropped.
+    upstream.on(
+      (u): boolean => u.hostname === 'ws.audioscrobbler.com',
+      (): MockReply => json({ ok: true }),
+    )
+
+    await request(app.getHttpServer()).get('/v1/lastfm/2.0/?method=artist.getinfo&artist=cher')
+
+    const sent = new URL(upstream.calls[0].url)
+    expect([...sent.searchParams.keys()][0]).toBe('api_key')
+    expect(sent.searchParams.getAll('api_key')).toEqual(['lastfmsecretvalue'])
+  })
+
+  it.each([
+    ['no Location', 302, {}],
+    ['a 300', 300, {}],
+  ])(
+    'R3 (unfollowed redirect cached): does not store a credentialed %s response',
+    async (_label: string, status: number, headers: Record<string, string>): Promise<void> => {
+      // Stored for the full provider floor, with the upstream's own `private`
+      // discarded by the sanitizer before the TTL was computed.
+      upstream.on(
+        (u): boolean => u.hostname === 'webservice.fanart.tv',
+        (): MockReply => ({
+          status,
+          body: '',
+          headers: { 'cache-control': 'private', ...headers },
+        }),
+      )
+
+      await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/some-mbid')
+
+      expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    },
+  )
+
+  it('T1 (v1 allowlist): refuses a TheAudioDB v1 shape the segment check does not cover', async (): Promise<void> => {
+    // `/api/v1/xml/<key>/` passed the json-only credential check, was fetched
+    // with the caller's key in the path and stored it in the audit fields.
+    upstream.on(
+      (u): boolean => u.hostname === 'www.theaudiodb.com',
+      (): MockReply => json({ ok: true }),
+    )
+
+    const res = await request(app.getHttpServer()).get(
+      '/v1/theaudiodb/api/v1/xml/CALLERKEY789/search.php?s=x',
+    )
+
+    expect(res.status).toBe(404)
+    expect(upstream.calls.length).toBe(0)
     expect((await redis.keys('mapx:v2:*')).length).toBe(0)
   })
 })

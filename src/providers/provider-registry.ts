@@ -21,10 +21,14 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     defaultTtlFloorSec: 2592000,
     errorTtlSec: 60,
     credentials: [{ kind: 'header', name: 'X-API-KEY', secret: 'theaudiodb_api_key' }],
-    // The two API surfaces this host serves. v1 embeds the key in the path and
-    // v2 needs the injected header; everything else on www.theaudiodb.com is
-    // the web site, which our key has no business being attached to.
-    allowedPathPrefixes: ['/api/v1/', '/api/v2/'],
+    // v2 only: it is the surface the injected header is for. v1 spells the key
+    // in the path, so no caller can use it through the proxy (see
+    // credentialPathPrefixes), and allowing all of `/api/v1/` admitted shapes
+    // like `/api/v1/xml/<key>/...` that the credential-segment check does not
+    // cover: the caller's key was forwarded, hashed into the shared cache key and
+    // stored in the audit fields. Everything else on www.theaudiodb.com is the
+    // web site, which our key has no business being attached to.
+    allowedPathPrefixes: ['/api/v2/'],
     // v1's shape is `/api/v1/json/<key>/<endpoint>`, so the segment after this
     // prefix is the caller's API key. The proxy supplies this provider's
     // credential itself (as the X-API-KEY header) and has no path injection, so
@@ -122,12 +126,21 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     // user/login carries a plaintext password in the query string, which must
     // never reach our logs or cache keys, and track/getFileUrl needs the
     // app_secret signature plus a per-user token and is never cacheable.
+    // Every mutation Music Assistant's own Qobuz client issues over GET is listed
+    // by name: playlist/deleteTracks used to be refused only because it happens
+    // to start with playlist/delete, and playlist/addTracks was not refused at
+    // all.
     deniedPathPrefixes: [
       '/api.json/0.2/user/login',
+      '/api.json/0.2/user/logout',
       '/api.json/0.2/favorite/create',
       '/api.json/0.2/favorite/delete',
+      '/api.json/0.2/favorite/toggle',
       '/api.json/0.2/playlist/create',
       '/api.json/0.2/playlist/delete',
+      '/api.json/0.2/playlist/deleteTracks',
+      '/api.json/0.2/playlist/addTracks',
+      '/api.json/0.2/playlist/update',
       '/api.json/0.2/playlist/subscribe',
       '/api.json/0.2/playlist/unsubscribe',
       '/api.json/0.2/track/getFileUrl',

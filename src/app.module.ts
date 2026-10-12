@@ -3,7 +3,8 @@ import { APP_FILTER } from '@nestjs/core'
 import { ConfigModule, ConfigService } from '@nestjs/config'
 import { SentryModule, SentryGlobalFilter } from '@sentry/nestjs/setup'
 import { createRequire } from 'node:module'
-import type { NextFunction, Request, Response } from 'express'
+import type { Express, NextFunction, Request, Response } from 'express'
+import { ExpressAdapter } from '@nestjs/platform-express'
 import { LoggerModule } from 'nestjs-pino'
 import type { Options as PinoHttpOptions } from 'pino-http'
 import { validate } from './config/config-validation.js'
@@ -321,6 +322,33 @@ export function buildVersionInfo(commit?: string): Version {
     version: readPackageVersion(),
     commit: revision !== undefined && revision !== '' ? revision : UNKNOWN_COMMIT,
   }
+}
+
+/**
+ * Builds the HTTP adapter the app runs on, with case-sensitive routing.
+ *
+ * Express matches routes case-insensitively by default, so `/METRICS` served
+ * the metrics endpoint and `/V1/archive/...` reached the proxy. Every rule the
+ * edge is responsible for - keeping `/metrics`, `/api` and the health paths off
+ * the public hostname, any path-scoped rate limit - is written against the
+ * spelling the app documents, and a case variant walked straight past it.
+ *
+ * The setting has to be on the Express instance BEFORE `ExpressAdapter` wraps
+ * it: the adapter's constructor registers middleware, which builds the router,
+ * and the router reads `case sensitive routing` once, at that moment. Express is
+ * not a direct dependency, so it is loaded from where `@nestjs/platform-express`
+ * resolves it - the exact copy Nest itself runs on.
+ *
+ * Shared by `bootstrap()` and the integration spec, so the routing every test
+ * exercises is the routing production runs.
+ * @returns A configured Express adapter.
+ */
+export function createHttpAdapter(): ExpressAdapter {
+  const fromNest = createRequire(resolveFromHere.resolve('@nestjs/platform-express'))
+  const express = fromNest('express') as () => Express
+  const instance = express()
+  instance.set('case sensitive routing', true)
+  return new ExpressAdapter(instance)
 }
 
 /**
