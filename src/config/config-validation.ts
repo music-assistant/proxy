@@ -41,9 +41,10 @@ export function isSecretProperty(property: string): boolean {
  *
  * A secret gets presence only - no length, no prefix, no masked sample, since
  * each of those narrows the value for whoever reads the output. That matters
- * because main.ts calls `void bootstrap()`, so a validation throw becomes an
- * unhandled rejection and Sentry captures this message verbatim; whatever is
- * printed here is also filed in an issue tracker.
+ * because the validation error is printed verbatim: ConfigModule throws it
+ * while Nest is building the module graph, and Nest's exception zone logs it to
+ * stderr before exiting the process, so whatever is printed here lands in the
+ * container log and whatever collects it.
  * @param property - The environment variable name.
  * @param value - The raw value supplied for that variable.
  * @returns A display string that is safe to print.

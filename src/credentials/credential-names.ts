@@ -142,6 +142,46 @@ function decodePercentOnce(name: string): string {
 }
 
 /**
+ * Percent-decodes a name up to `MAX_DECODE_PASSES` times, stopping early at a
+ * fixed point. The shared first step of the fold and of the control-character
+ * check, so the two can never decode a name differently.
+ * @param name - The parameter name as supplied, encoded or not.
+ * @returns The decoded name, control characters still in place.
+ */
+function decodeParamName(name: string): string {
+  let decoded = name
+  for (let pass = 0; pass < MAX_DECODE_PASSES; pass += 1) {
+    const next = decodePercentOnce(decoded)
+    if (next === decoded) {
+      break
+    }
+    decoded = next
+  }
+  return decoded
+}
+
+/** A C0 control character or DEL. */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/
+
+/**
+ * Decodes one query-string name exactly the way `URLSearchParams` does: `+` as a
+ * space, percent escapes as UTF-8, a malformed escape left as written.
+ *
+ * The inbound guard iterates `URLSearchParams`, so it sees every name after this
+ * decode and THEN folds it. A matcher that is handed the raw, still-encoded name
+ * (the log redactor reads names straight out of a URL) has to take the same
+ * first step, or the two disagree: `api_key%C2%A0` is `api_key` + a no-break
+ * space to the guard and was `api_key` + two Latin-1 characters to a bytewise
+ * decode, so the guard refused it while the redactor logged its value.
+ * @param raw - A name as it appears in a raw query string.
+ * @returns The name as `URLSearchParams` would yield it.
+ */
+export function decodeQueryNameLikeParser(raw: string): string {
+  const first = new URLSearchParams(`${raw}=`).keys().next()
+  return first.done === true ? raw : first.value
+}
+
+/**
  * Folds a parameter name to the token the deny-list is compared against.
  *
  * The deny-list is an exact-match set, so every trivial disguise of a name has
@@ -166,17 +206,8 @@ function decodePercentOnce(name: string): string {
  * @returns The comparable, lower-cased token.
  */
 export function normalizeQueryParamName(name: string): string {
-  let decoded = name
-  for (let pass = 0; pass < MAX_DECODE_PASSES; pass += 1) {
-    const next = decodePercentOnce(decoded)
-    if (next === decoded) {
-      break
-    }
-    decoded = next
-  }
-
   return (
-    decoded
+    decodeParamName(name)
       // `+` is a space in a query string, and the raw text the redactor reads
       // has not been through a parser that knows that.
       .replace(/\+/g, ' ')
@@ -223,6 +254,14 @@ const deniedHeaderSet = new Set(DENIED_CLIENT_HEADERS.map(normalizeQueryParamNam
  * @returns True if the parameter must be refused.
  */
 export function isDeniedQueryParam(name: string): boolean {
+  // A control character anywhere in the decoded name is refused outright rather
+  // than folded away. Folding deleted it and kept what followed, so `api_key%00x`
+  // became `apikeyx` and passed - while PHP's `$_GET` truncates a name at NUL
+  // and would read that very parameter as `api_key`. No legitimate client sends
+  // a control character in a parameter name, so there is nothing to keep.
+  if (CONTROL_CHARACTER.test(decodeParamName(name))) {
+    return true
+  }
   return deniedQuerySet.has(normalizeQueryParamName(name))
 }
 

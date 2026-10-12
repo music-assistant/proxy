@@ -1,7 +1,7 @@
 import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
-import { AppModule } from './app.module.js'
+import { AppModule, createHttpAdapter, readPackageVersion } from './app.module.js'
 import { Logger } from '@nestjs/common'
 import contextHolder from './shared/context-holder.js'
 
@@ -22,7 +22,7 @@ async function bootstrap(): Promise<void> {
   // Docs are served in dev/test by default; SWAGGER_ENABLED=true forces them
   // on anywhere (e.g. a production-mode container) without changing NODE_ENV.
   const swaggerEnabled = isDevelopment || process.env.SWAGGER_ENABLED === 'true'
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, createHttpAdapter(), {
     logger: isDevelopment ? ['debug', 'verbose', 'log', 'warn', 'error'] : ['error'],
   })
 
@@ -40,7 +40,7 @@ async function bootstrap(): Promise<void> {
     const config = new DocumentBuilder()
       .setTitle('Music Assistant Proxy')
       .setDescription('Caching reverse proxy for Music Assistant metadata providers')
-      .setVersion('0.1')
+      .setVersion(readPackageVersion())
       .build()
     const document = SwaggerModule.createDocument(app, config)
     SwaggerModule.setup('api', app, document)
@@ -58,4 +58,16 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap()
+// A rejection here must end the process with a failure code. With Sentry
+// enabled, its unhandled-rejection integration runs in 'warn' mode: it reports
+// the error and does NOT exit, and the open Redis connection then keeps a
+// process with no HTTP listener alive indefinitely - healthy-looking to Docker's
+// restart policy, down to every caller.
+bootstrap().catch((error: unknown): void => {
+  Logger.error(
+    'Failed to start the application',
+    error instanceof Error ? error.stack : String(error),
+    'Bootstrap',
+  )
+  process.exit(1)
+})

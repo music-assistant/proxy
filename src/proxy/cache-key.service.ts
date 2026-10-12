@@ -272,6 +272,47 @@ export function normalizeAcceptLanguage(value?: string): string | undefined {
   return LANGUAGE_SUBTAG.test(primary) ? primary : undefined
 }
 
+/**
+ * Orders two decoded query pairs by name, then by value.
+ * @param a - The first pair.
+ * @param b - The second pair.
+ * @returns Negative, zero or positive, as for `Array.prototype.sort`.
+ */
+function compareQueryPairs(a: [string, string], b: [string, string]): number {
+  if (a[0] < b[0]) {
+    return -1
+  }
+  if (a[0] > b[0]) {
+    return 1
+  }
+  if (a[1] < b[1]) {
+    return -1
+  }
+  if (a[1] > b[1]) {
+    return 1
+  }
+  return 0
+}
+
+/**
+ * Re-serializes a query string with its pairs in the one order the cache key
+ * is hashed in.
+ *
+ * The key always sorted its pairs; the forwarded query kept the client's order.
+ * For distinct names that is harmless, but for a repeated name it is not:
+ * `limit=100&limit=1` and `limit=1&limit=100` hashed to one key and fetched two
+ * different URLs, and a last-wins upstream (radio-browser) answers those two
+ * differently - so whichever ordering arrived first was served to callers who
+ * sent the other. Forwarding this spelling makes one key mean one upstream URL
+ * for the query, as it already did for the path.
+ * @param query - A query string without a leading `?`.
+ * @returns The same pairs, sorted, in `URLSearchParams` spelling.
+ */
+export function canonicalQueryOrder(query: string): string {
+  const pairs = [...new URLSearchParams(query).entries()].sort(compareQueryPairs)
+  return new URLSearchParams(pairs).toString()
+}
+
 function buildSortedQuery(query: string, ignoreParams: string[]): string {
   const ignore = new Set(ignoreParams.map((name) => name.toLowerCase()))
   const params = new URLSearchParams(query)
@@ -284,21 +325,7 @@ function buildSortedQuery(query: string, ignoreParams: string[]): string {
     pairs.push([name, value])
   }
 
-  pairs.sort((a, b) => {
-    if (a[0] < b[0]) {
-      return -1
-    }
-    if (a[0] > b[0]) {
-      return 1
-    }
-    if (a[1] < b[1]) {
-      return -1
-    }
-    if (a[1] > b[1]) {
-      return 1
-    }
-    return 0
-  })
+  pairs.sort(compareQueryPairs)
 
   return pairs
     .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)

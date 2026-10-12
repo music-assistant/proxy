@@ -1,6 +1,7 @@
 # Dependencies
+# pnpm-lock.yaml must NOT be listed here: the image installs from it with
+# --frozen-lockfile, so leaving it out would resolve every range afresh.
 node_modules
-pnpm-lock.yaml
 
 # Build output
 dist
@@ -60,3 +61,7 @@ docker-compose*.yml
 
 # Devcontainer
 .devcontainer
+
+# Local-only working directories (gitignored; never part of a build)
+.local
+.claude

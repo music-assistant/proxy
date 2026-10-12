@@ -2,6 +2,9 @@ import { BadRequestException, Controller, Get, Head, Logger, Param, Req, Res } f
 import type { Request, Response } from 'express'
 import { ProxyService } from './proxy.service.js'
 
+/** The scheme and authority of an absolute-form request target, if present. */
+const ABSOLUTE_FORM_PREFIX = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
+
 /**
  * Catch-all reverse-proxy controller mounted under /v1/:provider/*.
  * The upstream path and query are derived from the raw request URL rather than
@@ -145,20 +148,29 @@ export class ProxyController {
    * segment (`/v1/lrc%6cib/...`) makes the marker unfindable. Failing open
    * there dropped both the path AND the query and fetched the provider's bare
    * base URL, which is exactly the request nobody asked for.
+   *
+   * The marker must OPEN the path, exactly as written. It used to be searched
+   * for anywhere in the URL, query string included, so with a route matched on
+   * a differently spelled prefix the remainder came from wherever the client
+   * planted a second copy: `/V1/archive/x?/v1/archive/download/...` fetched a
+   * path that appeared only in the query, while every path-keyed rule at the
+   * edge and the log's path both saw `/V1/archive/x`. An absolute-form request
+   * target (`http://host/v1/...`) is still accepted: its scheme and authority
+   * are set aside before the check.
    * @param originalUrl - The raw request URL (req.originalUrl).
    * @param provider - The provider key used to locate the split marker.
    * @returns The upstream `path` and `query` (query empty if absent).
-   * @throws BadRequestException when the marker is not present in the raw URL.
+   * @throws BadRequestException when the raw URL does not begin with the marker.
    */
   private splitRemainder(originalUrl: string, provider: string): { path: string; query: string } {
     const marker = `/v1/${provider}/`
-    const markerIndex = originalUrl.indexOf(marker)
-    if (markerIndex === -1) {
+    const target = originalUrl.replace(ABSOLUTE_FORM_PREFIX, '')
+    if (!target.startsWith(marker)) {
       // The raw URL is client-controlled, so it is deliberately not logged.
-      this.logger.warn('Could not locate the /v1/:provider/ marker in the raw request URL')
+      this.logger.warn('The raw request URL does not begin with the /v1/:provider/ marker')
       throw new BadRequestException('Malformed request URL')
     }
-    const remainder = originalUrl.slice(markerIndex + marker.length)
+    const remainder = target.slice(marker.length)
 
     const queryIndex = remainder.indexOf('?')
     if (queryIndex === -1) {

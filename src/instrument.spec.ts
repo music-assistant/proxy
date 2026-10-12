@@ -1,5 +1,11 @@
 import type { Breadcrumb, Event } from '@sentry/nestjs'
-import { readSetting, scrubEvent, scrubBreadcrumb, scrubSecrets } from './instrument.js'
+import {
+  buildSentryOptions,
+  readSetting,
+  scrubEvent,
+  scrubBreadcrumb,
+  scrubSecrets,
+} from './instrument.js'
 import { SECRETS } from './credentials/credential-catalog.js'
 
 // test/setup-env.ts seeds every catalogued secret into process.env before any
@@ -166,6 +172,65 @@ describe('scrubBreadcrumb', (): void => {
     })
 
     expect(scrubBreadcrumb({ message: 'GET upstream', data })).toBeNull()
+  })
+})
+
+describe('buildSentryOptions', (): void => {
+  /**
+   * A transaction as the SDK's undici instrumentation builds it for one
+   * outbound AcoustID lookup: the REAL upstream URL in the span attributes.
+   * Sentry's own key-name filter masks `api_key` but not `client`, so this is
+   * the shape that reached Sentry in clear.
+   * @returns A synthetic transaction event.
+   */
+  function acoustidTransaction(): Event {
+    const url = `https://api.acoustid.org/v2/lookup?meta=recordings&client=${SECRET}`
+    return {
+      type: 'transaction',
+      transaction: 'GET /v1/:provider/*path',
+      spans: [
+        {
+          span_id: 'cccccccccccccccc',
+          trace_id: 'dddddddddddddddddddddddddddddddd',
+          start_timestamp: 0,
+          description: `GET ${url}`,
+          data: {
+            'url.full': url,
+            'url.query': `?meta=recordings&client=${SECRET}`,
+            'http.query': `meta=recordings&client=${SECRET}`,
+          },
+        },
+      ],
+    }
+  }
+
+  it('S1 (transactions skipped the scrubber): scrubs a transaction event', (): void => {
+    // `beforeSend` only ever sees error events; the SDK hands transactions to
+    // `beforeSendTransaction`. Wiring the scrubber to the first alone left every
+    // sampled outbound span carrying the live AcoustID key.
+    const options = buildSentryOptions()
+    expect(options.beforeSendTransaction).toBeInstanceOf(Function)
+
+    const sent = options.beforeSendTransaction?.(acoustidTransaction() as never, {})
+
+    expect(JSON.stringify(sent)).not.toContain(SECRET)
+    expect(sent).not.toBeNull()
+  })
+
+  it('S1 (transactions skipped the scrubber): still scrubs error events', (): void => {
+    const sent = buildSentryOptions().beforeSend?.(eventWithSecretEverywhere() as never, {})
+
+    expect(JSON.stringify(sent)).not.toContain(SECRET)
+  })
+
+  it('S2 (DSN key sent upstream): propagates trace headers to no host', (): void => {
+    // Left unset, the SDK adds `sentry-trace` and `baggage` (DSN public key, org
+    // id) to every outbound fetch. An empty list matches no URL.
+    expect(buildSentryOptions().tracePropagationTargets).toEqual([])
+  })
+
+  it('never reports from the test suite', (): void => {
+    expect(buildSentryOptions().enabled).toBe(false)
   })
 })
 

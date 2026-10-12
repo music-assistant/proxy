@@ -1,5 +1,5 @@
 import { SECRETS } from './credential-catalog.js'
-import { isDeniedQueryParam } from './credential-names.js'
+import { decodeQueryNameLikeParser, isDeniedQueryParam } from './credential-names.js'
 
 /** Placeholder written wherever credential material is removed. */
 export const REDACTED = 'REDACTED'
@@ -175,8 +175,14 @@ export function redactQueryParams(text: string): string {
     return text
   }
 
+  // The captured name is still percent-encoded, while the guard only ever sees a
+  // name after `URLSearchParams` decoded it. Checking the parser's view as well
+  // is what keeps the two matchers in agreement (see decodeQueryNameLikeParser);
+  // the raw spelling is still checked, so this can only redact more.
   return text.replace(QUERY_PARAM_PAIR, (match: string, prefix: string, name: string): string =>
-    isDeniedQueryParam(name) ? `${prefix}${name}=${REDACTED}` : match,
+    isDeniedQueryParam(name) || isDeniedQueryParam(decodeQueryNameLikeParser(name))
+      ? `${prefix}${name}=${REDACTED}`
+      : match,
   )
 }
 

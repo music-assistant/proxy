@@ -10,10 +10,12 @@ import {
   PROVIDERS,
 } from '../providers/provider-registry.js'
 import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
+import { normalizeQueryParamName } from '../credentials/credential-names.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import {
   CacheKeyService,
   canonicalizePath,
+  canonicalQueryOrder,
   normalizeAccept,
   normalizeAcceptLanguage,
 } from './cache-key.service.js'
@@ -249,7 +251,9 @@ export class ProxyService {
       headers: this.withBoundedNegotiation(input.headers, accept, acceptLanguage),
       normPath,
       safePath: this.safePath(normPath, credentialPathPrefixes),
-      query: stripCredentialParams(input.query, injectedNames.query),
+      // Stripped, then put in the one order the cache key is hashed in, so the
+      // query that is fetched and the key it is stored under always agree.
+      query: canonicalQueryOrder(stripCredentialParams(input.query, injectedNames.query)),
     }
 
     if (!isPathAllowed(resolved, request.normPath)) {
@@ -471,7 +475,12 @@ export class ProxyService {
     const safeCanon = this.secrets.redact(canon)
     let storedTtl = 0
 
-    if (status >= 200 && status <= 399 && !upstreamResponse.tooLarge) {
+    // 2xx only. Redirects are followed, so a 3xx that reaches this point is one
+    // fetch could not follow (no Location, a 300, a 304), and it would be replayed
+    // without its Location anyway. For a credentialed provider it was also stored
+    // with the upstream's own `private`/`no-store` already discarded by the
+    // sanitizer, so it sat in the cache for the full provider floor.
+    if (status >= 200 && status <= 299 && !upstreamResponse.tooLarge) {
       const ttl = computeTtl({
         cacheControl: upstreamResponse.headers['cache-control'],
         expires: upstreamResponse.headers['expires'],
@@ -800,14 +809,25 @@ export class ProxyService {
     const baseAndPath = `${base}/${request.normPath}`
 
     const injections = this.injections(resolved)
-    const params = new URLSearchParams(request.query)
+    // Our credentials go FIRST. Placed last, they were the first thing an
+    // upstream that caps the number of parameters it reads (Last.fm stops near
+    // 1000) dropped, and a first-wins parser would prefer any earlier spelling
+    // of the same name. First is the position every parser reads.
+    const params = new URLSearchParams()
     for (const injected of injections.query) {
-      // Applied AFTER the client's parameters, and with set() rather than
-      // append(), so our value always wins. This ordering is load-bearing: the
-      // inbound guards should have removed every credential-shaped parameter
-      // already, and this is the backstop that makes a survivor harmless rather
-      // than authoritative.
-      params.set(injected.name, injected.value)
+      params.append(injected.name, injected.value)
+    }
+    // Backstop, not the primary control: the inbound guards already refused or
+    // removed every credential-shaped parameter. A client pair that still folds
+    // to one of our names is dropped rather than forwarded behind ours, where a
+    // last-wins parser would read it instead.
+    const ours = new Set(
+      injections.query.map((injected): string => normalizeQueryParamName(injected.name)),
+    )
+    for (const [name, value] of new URLSearchParams(request.query)) {
+      if (!ours.has(normalizeQueryParamName(name))) {
+        params.append(name, value)
+      }
     }
     const serialized = params.toString()
 

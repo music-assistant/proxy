@@ -299,22 +299,62 @@ export function scrubEvent<T extends Event>(event: T): T {
   return event
 }
 
-Sentry.init({
-  // Every one of these goes through readSetting, not process.env: this module
-  // is preloaded ahead of ConfigModule, so process.env alone cannot see a value
-  // that is configured in `.env`. When the DSN is set nowhere the SDK stays
-  // disabled, as before.
-  dsn: readSetting('SENTRY_DSN'),
-  environment: readSetting('SENTRY_ENVIRONMENT') ?? readSetting('NODE_ENV') ?? 'development',
-  // Errors only by default; enable tracing deliberately if ever needed.
-  tracesSampleRate: Number(readSetting('SENTRY_TRACES_SAMPLE_RATE') ?? 0),
-  // Defense in depth: the app already builds redacted URLs for anything
-  // loggable, but auto-instrumented breadcrumbs and request data are assembled
-  // by the SDK from the raw request, so they get scrubbed here as well.
-  beforeBreadcrumb(breadcrumb) {
-    return scrubBreadcrumb(breadcrumb)
-  },
-  beforeSend(event) {
-    return scrubEvent(event)
-  },
-})
+/** The options `Sentry.init` accepts; `@sentry/nestjs` does not re-export the type. */
+type SentryOptions = NonNullable<Parameters<typeof Sentry.init>[0]>
+
+/** The `beforeSend` hook's own signature, for annotating the implementation. */
+type BeforeSend = NonNullable<SentryOptions['beforeSend']>
+
+/** The `beforeSendTransaction` hook's own signature. */
+type BeforeSendTransaction = NonNullable<SentryOptions['beforeSendTransaction']>
+
+/**
+ * Builds the options passed to `Sentry.init`.
+ *
+ * Exported so the wiring itself is under test, not only the scrubbers: a
+ * scrubber that exists but is attached to the wrong hook is exactly how
+ * transaction events used to leave unredacted.
+ * @returns The Sentry init options.
+ */
+export function buildSentryOptions(): SentryOptions {
+  return {
+    // Every one of these goes through readSetting, not process.env: this module
+    // is preloaded ahead of ConfigModule, so process.env alone cannot see a value
+    // that is configured in `.env`. When the DSN is set nowhere the SDK stays
+    // disabled, as before.
+    dsn: readSetting('SENTRY_DSN'),
+    // Never report from the test suite, even when a developer's `.env` has a DSN.
+    enabled: process.env.NODE_ENV !== 'test',
+    environment: readSetting('SENTRY_ENVIRONMENT') ?? readSetting('NODE_ENV') ?? 'development',
+    // Errors only by default; enable tracing deliberately if ever needed.
+    tracesSampleRate: Number(readSetting('SENTRY_TRACES_SAMPLE_RATE') ?? 0),
+    // Propagate no trace headers to anyone. With the default (unset) the SDK
+    // adds `sentry-trace` and `baggage` to every outbound fetch, and `baggage`
+    // carries the DSN public key and org id - sent to all thirteen providers and
+    // to any redirect target. No upstream here is a Sentry-instrumented peer, so
+    // there is nothing to continue a trace into.
+    tracePropagationTargets: [],
+    // Defense in depth: the app already builds redacted URLs for anything
+    // loggable, but auto-instrumented breadcrumbs and request data are assembled
+    // by the SDK from the raw request, so they get scrubbed here as well.
+    beforeBreadcrumb(breadcrumb: Breadcrumb): Breadcrumb | null {
+      return scrubBreadcrumb(breadcrumb)
+    },
+    beforeSend(event: Parameters<BeforeSend>[0]): ReturnType<BeforeSend> {
+      return scrubEvent(event)
+    },
+    // `beforeSend` only ever sees error events: the SDK routes transactions
+    // through this hook instead. Without it, any non-zero
+    // SENTRY_TRACES_SAMPLE_RATE shipped every outbound fetch span with the REAL
+    // upstream URL in `url.full` and `url.query`. Sentry's own key-name filter
+    // happens to mask `api_key`, but not AcoustID's `client`, so that key left
+    // in clear on every sampled miss.
+    beforeSendTransaction(
+      event: Parameters<BeforeSendTransaction>[0],
+    ): ReturnType<BeforeSendTransaction> {
+      return scrubEvent(event)
+    },
+  }
+}
+
+Sentry.init(buildSentryOptions())

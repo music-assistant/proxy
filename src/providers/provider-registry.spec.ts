@@ -62,7 +62,7 @@ describe('PROVIDERS', (): void => {
   })
 
   it('C4 (allowlist oracle): scopes theaudiodb and fanarttv to their API surfaces', (): void => {
-    expect(PROVIDERS.theaudiodb.allowedPathPrefixes).toEqual(['/api/v1/', '/api/v2/'])
+    expect(PROVIDERS.theaudiodb.allowedPathPrefixes).toEqual(['/api/v2/'])
     expect(PROVIDERS.fanarttv.allowedPathPrefixes).toEqual(['/v3/'])
   })
 
@@ -176,14 +176,30 @@ describe('isPathAllowed', (): void => {
     }
   })
 
+  it.each([
+    'playlist/addTracks',
+    'playlist/deleteTracks',
+    'playlist/update',
+    'favorite/toggle',
+    'user/logout',
+  ])('Q1 (incomplete deny list): refuses the qobuz GET mutation %s', (endpoint: string): void => {
+    // Music Assistant's own Qobuz client issues these over GET. addTracks was
+    // not denied at all; deleteTracks only by prefix accident.
+    expect(isPathAllowed(PROVIDERS.qobuz, `/api.json/0.2/${endpoint}`)).toBe(false)
+  })
+
   it('allows a qobuz read that is not denied', (): void => {
     expect(isPathAllowed(PROVIDERS.qobuz, '/api.json/0.2/album/get')).toBe(true)
     expect(isPathAllowed(PROVIDERS.qobuz, '/api.json/0.2/track/get')).toBe(true)
   })
 
   it('C4 (allowlist oracle): serves the real theaudiodb and fanarttv paths and nothing else', (): void => {
-    expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v1/json/KEY/search.php')).toBe(true)
     expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v2/json/artist/1')).toBe(true)
+    // v1 spells the key in the path. The json shape is refused earlier by the
+    // credential-segment check; every other v1 shape (xml, and spellings that
+    // check does not cover) carried the caller's key into the shared cache key.
+    expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v1/json/KEY/search.php')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v1/xml/KEY/search.php')).toBe(false)
     expect(isPathAllowed(PROVIDERS.theaudiodb, '/nope/here')).toBe(false)
     expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v3/json/artist/1')).toBe(false)
     expect(isPathAllowed(PROVIDERS.fanarttv, '/v3/music/mbid')).toBe(true)
