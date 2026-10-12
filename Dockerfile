@@ -7,21 +7,21 @@ ENV PATH=$PNPM_HOME:$PATH
 # Disable third-party install analytics (Scarf etc.) as defense-in-depth.
 ENV DO_NOT_TRACK=1
 ENV SCARF_ANALYTICS=false
-# Pin pnpm via the package.json "packageManager" field (corepack verifies its integrity)
-# instead of pulling pnpm@latest at build time.
+# Pin pnpm via the package.json "packageManager" field. Its "+sha512." suffix
+# is what lets corepack verify the download; without it corepack trusts TLS only.
 RUN corepack enable
 
-# Copy manifests early for caching
-COPY package.json pnpm-lock.yaml* ./
+# Copy manifests early for caching. No glob on the lockfile: a missing lockfile
+# must fail the build here, not degrade into a fresh resolution further down.
+# pnpm-workspace.yaml carries the build-script approvals.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 
 # ---------- Deps ----------
+# Frozen, with no fallback. The image is what holds the provider secrets in
+# production, so it must run exactly the dependency tree CI tested and Renovate's
+# release-age cooldown vetted. A stale lockfile fails the build instead.
 FROM base AS deps
-RUN if [ -f pnpm-lock.yaml ]; then \
-      pnpm install --frozen-lockfile --ignore-scripts; \
-    else \
-      echo "⚠️  pnpm-lock.yaml not found; doing non-frozen install"; \
-      pnpm install --ignore-scripts; \
-    fi
+RUN pnpm install --frozen-lockfile --ignore-scripts
 
 # ---------- Build ----------
 FROM deps AS builder
@@ -36,6 +36,11 @@ RUN pnpm prune --prod --ignore-scripts
 FROM node:24-alpine@sha256:50c8e8ca1d27439048670df5883f32d57cf81cff6233222c893fd0d9884cbd81 AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+
+# Reported by GET /__version__. The release workflow passes the built commit;
+# a local build without it reports "dev", as before.
+ARG GIT_COMMIT=""
+ENV GIT_COMMIT=$GIT_COMMIT
 
 # Non-root user
 RUN addgroup -g 1001 -S nodejs && \
