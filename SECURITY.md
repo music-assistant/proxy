@@ -23,7 +23,7 @@ This repository contains a shared caching reverse proxy that fronts public music
 - Cache poisoning — causing the shared cache to serve the wrong bytes for a request
 - Denial of service against the shared proxy or its cache store
 
-Note that the injected provider keys (TheAudioDB, Fanart.tv) are shared **app-level** keys for public APIs, not user credentials — the proxy never handles per-user secrets.
+The proxy injects six shared **app-level** keys (TheAudioDB, Fanart.tv, Apple Music, Last.fm, AcoustID and Qobuz) and holds eight more that it never sends anywhere. None of them is a user credential, and the proxy never handles per-user secrets. See "Secret Custody" in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Supported Versions
 

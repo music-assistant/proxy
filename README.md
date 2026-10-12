@@ -54,12 +54,12 @@ Injected keys are shared **app-level** keys, never per-user credentials. Six of 
 
 Each of the six credentialed providers is limited to part of its host; anything else returns `404`:
 
-- `theaudiodb`: **`/api/v2/` in practice** (`/api/v1/` is inside the allowlist but its key-in-path is refused - see the caveat below; the rest of the host is the web site)
+- `theaudiodb`: `/api/v2/` only (v1 spells the key in the path and is refused - see the caveat below; the rest of the host is the web site)
 - `fanarttv`: `/v3/` only
 - `applemusic`: `/v1/catalog/` only (`/v1/me/` needs a per-user token this proxy does not hold)
 - `lastfm`: `/2.0/` only
 - `acoustid`: `/v2/lookup` only
-- `qobuz`: `/api.json/0.2/` only, minus `user/login`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
+- `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
 
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
@@ -119,12 +119,14 @@ Error reporting is off unless `SENTRY_DSN` is set. Setting it **in `.env` now wo
 ## Security & Operational Notes
 
 - The proxy only ever talks to the allowlisted provider hosts; the client controls the path and query, never the host.
+- Routes are case-sensitive and the upstream path is read only from directly after `/v1/<provider>/`, so `/METRICS` or `/V1/...` do not route. Edge rules can match the documented spellings exactly.
 - All 14 configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key.
 - A request that carries credential material of its own is refused with `400`: a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
 - For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and `Retry-After` is dropped from `429`, so callers cannot use the proxy to probe the state of a shared key.
 - Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB); `MAX_CACHEABLE_BYTES` separately caps what gets stored.
 - The app has **no built-in rate limiting** - run it behind an edge that enforces per-IP limits (in the OHF deployment: Cloudflare rate-limiting rules in front of a `cloudflared` tunnel).
 - Run the cache store with a memory bound and eviction (`maxmemory` + `allkeys-lru`, see `docker-compose.yml`) since cache keys derive from client-controlled URLs.
+- Never publish the Valkey or app port on a public interface: Docker's published ports bypass host firewalls. The dev compose binds both to `127.0.0.1`.
 
 See the "Security Hardening" section of [docs/DESIGN.md](docs/DESIGN.md) for details, and [SECURITY.md](SECURITY.md) for how to report vulnerabilities.
 
