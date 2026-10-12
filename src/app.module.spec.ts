@@ -12,6 +12,7 @@ import {
   isRedactedLogHeader,
   readPackageVersion,
   removePoweredByHeader,
+  redactLoggedPathCredentials,
   scrubSerializedRequest,
 } from './app.module.js'
 import { SECRETS } from './credentials/credential-catalog.js'
@@ -103,6 +104,42 @@ describe('scrubSerializedRequest', (): void => {
 
   it('tolerates a request with no url and no query', (): void => {
     expect(scrubSerializedRequest({})).toEqual({})
+  })
+})
+
+describe('redactLoggedPathCredentials', (): void => {
+  it('L1 (path key in request log): masks a TheAudioDB v1 key segment', (): void => {
+    // Music Assistant still sends its TheAudioDB key here. The guard refuses it
+    // with a 400 and masks it in its own log line, but the request log wrote it.
+    expect(
+      redactLoggedPathCredentials(`/v1/theaudiodb/api/v1/json/${CALLER_SECRET}/search.php?s=cher`),
+    ).toBe(`/v1/theaudiodb/api/v1/json/${REDACTED}/search.php?s=cher`)
+  })
+
+  it('L1 (path key in request log): masks the key in a spelling only the canonical form reveals', (): void => {
+    const logged = redactLoggedPathCredentials(
+      `/v1/theaudiodb/api%2Fv1%2FJSON/./${CALLER_SECRET}/search.php`,
+    )
+
+    expect(logged).not.toContain(CALLER_SECRET)
+  })
+
+  it('L1 (path key in request log): masks a refused provider spelling too', (): void => {
+    // Routing answers this with a 404, but the request is still logged.
+    expect(
+      redactLoggedPathCredentials(`/v1/TheAudioDB/api/v1/json/${CALLER_SECRET}/x.php`),
+    ).not.toContain(CALLER_SECRET)
+  })
+
+  it('leaves every other path alone', (): void => {
+    for (const url of [
+      '/v1/theaudiodb/api/v2/json/search/artist/cher',
+      '/v1/lrclib/api/v1/json/abc/def',
+      '/v1/nope/api/v1/json/abc/def',
+      '/__heartbeat__',
+    ]) {
+      expect(redactLoggedPathCredentials(url)).toBe(url)
+    }
   })
 })
 
@@ -204,6 +241,47 @@ describe('pino request logging', (): void => {
     expect(entry.req.headers['user-agent']).toBe('MusicAssistant/2.0')
     // pino restores what it censored, so the live request is unchanged.
     expect(headers.authorization).toBe(`Bearer ${CALLER_SECRET}`)
+  })
+
+  it('L1 (path key in request log): writes neither the URL nor the route params with the key', (): void => {
+    const lines: string[] = []
+    const destination = {
+      /**
+       * Collects one serialized log line.
+       * @param message - The JSON line pino emitted.
+       * @returns Nothing.
+       */
+      write(message: string): void {
+        lines.push(message)
+      },
+    }
+    const logger = pinoHttp(
+      buildPinoHttpOptions({ autoLogging: true, level: 'info', name: 'app' }),
+      destination,
+    ).logger
+
+    const path = `api/v1/json/${CALLER_SECRET}/search.php`
+    const params = { provider: 'theaudiodb', path: path.split('/') }
+    logger.info(
+      {
+        req: {
+          id: 1,
+          method: 'GET',
+          originalUrl: `/v1/theaudiodb/${path}?s=cher`,
+          params,
+          headers: {},
+        },
+      },
+      'request completed',
+    )
+
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain(CALLER_SECRET)
+    const entry = JSON.parse(lines[0]) as LoggedRequest & { req: { params?: unknown } }
+    expect(entry.req.url).toBe(`/v1/theaudiodb/api/v1/json/${REDACTED}/search.php?s=cher`)
+    expect(entry.req.params).toBeUndefined()
+    // The live request's params are not the logger's to change.
+    expect(params.path).toContain(CALLER_SECRET)
   })
 
   it('R4 (header folding): writes no credential value for a header spelled with an underscore', (): void => {

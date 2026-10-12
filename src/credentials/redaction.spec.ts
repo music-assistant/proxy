@@ -7,7 +7,9 @@ import {
   scrubText,
 } from './redaction.js'
 import { SECRETS } from './credential-catalog.js'
+import { BadRequestException } from '@nestjs/common'
 import { isDeniedQueryParam } from './credential-names.js'
+import { assertNoClientCredentials } from '../proxy/credential-guard.js'
 
 describe('collectSecretValues', (): void => {
   it('reads configured values and skips blank, absent and too-short ones', (): void => {
@@ -177,6 +179,24 @@ describe('redactQueryParams', (): void => {
       expect(redactQueryParams(text)).not.toContain('FINALTOKEN_DOT')
     }
   })
+
+  it.each([
+    ['no-break space suffix', 'api_key%C2%A0'],
+    ['ideographic space suffix', 'api_key%E3%80%80'],
+    ['no-break space prefix', '%C2%A0api_key'],
+    ['four-times-encoded name', '%25252561pi_key'],
+    ['NUL-terminated name', 'api_key%00x'],
+  ])(
+    'C3 (redaction drift): masks what the guard refuses after its own decode: %s',
+    (_label: string, name: string): void => {
+      // The guard sees a name only after URLSearchParams decoded it as UTF-8;
+      // the redactor reads it raw out of the URL and decoded it bytewise. Each
+      // of these was refused with a 400 and then logged, value and all.
+      const query = `artist=cher&${name}=DRIFTTOKEN_X`
+      expect((): void => assertNoClientCredentials({}, query)).toThrow(BadRequestException)
+      expect(redactQueryParams(`/v1/lastfm/2.0/?${query}`)).not.toContain('DRIFTTOKEN_X')
+    },
+  )
 
   it('C3 (redaction drift): leaves the parameter names the guard serves alone', (): void => {
     const text = '?track_name=a&artist_name=b&album=c&q=d&format=json&public_key_id=e'

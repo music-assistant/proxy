@@ -52,6 +52,11 @@ describe('assertNoClientCredentials', (): void => {
     ['plus as a space (api+key=)', 'api+key=BYPASS'],
     ['indexed subscript (api_key[0]=)', 'api_key[0]=BYPASS'],
     ['embedded newline (api_key%0a=)', 'api_key%0a=BYPASS'],
+    // PHP's $_GET truncates a name at NUL, so this IS api_key to such an
+    // upstream. The fold used to delete the NUL and keep the tail: apikeyx.
+    ['NUL-terminated (api_key%00x=)', 'api_key%00x=BYPASS'],
+    ['NUL-terminated per-user key (client_key%00x=)', 'client_key%00x=BYPASS'],
+    ['any control character (foo%01bar=)', 'foo%01bar=BYPASS'],
   ])(
     'D3: refuses a near miss of a deny-listed parameter: %s',
     (_label: string, query: string): void => {

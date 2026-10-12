@@ -15,6 +15,9 @@ import {
   normalizeQueryParamName,
 } from './credentials/credential-names.js'
 import { REDACTED, scrubText } from './credentials/redaction.js'
+import { isProviderKey, PROVIDERS } from './providers/provider-registry.js'
+import { canonicalizePath } from './proxy/cache-key.service.js'
+import { findPathCredentials, redactPathCredentials } from './proxy/credential-guard.js'
 import { RedisModule } from './redis/redis.module.js'
 import { RedisCacheService } from './redis/redis-cache.service.js'
 import { ProxyModule } from './proxy/proxy.module.js'
@@ -77,6 +80,61 @@ interface SerializedRequest {
   url?: string
   query?: unknown
   headers?: unknown
+  params?: unknown
+}
+
+/**
+ * A proxied request URL split around its provider segment. The scheme and host
+ * are optional because an absolute-form request target arrives with them.
+ */
+const PROXIED_URL =
+  /^(?<head>(?:[a-z][a-z0-9+.-]*:\/\/[^/?#]*)?\/v1\/)(?<provider>[^/?#]+)\/(?<rest>[^?#]*)(?<tail>.*)$/is
+
+/**
+ * Masks a credential the CALLER put in the path, for a provider that declares
+ * one (`credentialPathPrefixes`: today TheAudioDB v1, `/api/v1/json/<key>/`).
+ *
+ * `scrubText` only knows deny-listed query names and our own configured values,
+ * so the caller's key in that segment went into the request log verbatim. The
+ * guard's own refusal line already masks it; this is the request log's half.
+ *
+ * Deliberately lenient about which provider it is: the provider segment is
+ * lower-cased and decoded here even though routing would answer an odd spelling
+ * with a 404, because a request that is refused is still logged. Masking too
+ * much in a log costs nothing; masking too little is the leak.
+ * @param url - The raw request URL as logged.
+ * @returns The URL with any declared credential segment replaced by `REDACTED`.
+ */
+export function redactLoggedPathCredentials(url: string): string {
+  const groups = PROXIED_URL.exec(url)?.groups
+  if (groups === undefined) {
+    return url
+  }
+
+  let provider: string
+  try {
+    provider = decodeURIComponent(groups.provider).toLowerCase()
+  } catch {
+    return url
+  }
+  if (!isProviderKey(provider)) {
+    return url
+  }
+
+  const prefixes = PROVIDERS[provider].credentialPathPrefixes ?? []
+  if (prefixes.length === 0) {
+    return url
+  }
+
+  // The guard matches on the canonical path, so look there first; a path that
+  // will not canonicalize is still logged, so fall back to the raw spelling.
+  const canonical = canonicalizePath(groups.rest)
+  const path = canonical.ok ? canonical.path : groups.rest
+  if (findPathCredentials(path, prefixes).length === 0) {
+    return url
+  }
+
+  return `${groups.head}${groups.provider}/${redactPathCredentials(path, prefixes)}${groups.tail}`
 }
 
 /**
@@ -140,8 +198,13 @@ function scrubQueryValue(value: unknown, depth: number): unknown {
  */
 export function scrubSerializedRequest(req: SerializedRequest): SerializedRequest {
   if (typeof req.url === 'string') {
-    req.url = scrubText(req.url)
+    req.url = scrubText(redactLoggedPathCredentials(req.url))
   }
+  // The route params repeat the path (`params.path`, `params.splat`) and nothing
+  // here knows how to scrub them. The URL above already says everything they do,
+  // so they are dropped from the log line rather than scrubbed. Deleting the
+  // property on this per-line copy leaves the live request's params untouched.
+  delete req.params
   if (typeof req.query === 'string') {
     req.query = scrubText(req.query)
   } else if (typeof req.query === 'object' && req.query !== null) {
