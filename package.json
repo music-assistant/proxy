@@ -83,7 +83,8 @@
     "rootDir": "src",
     "setupFiles": [
       "<rootDir>/../test/esm-jest-setup.ts",
-      "<rootDir>/../test/setup-env.ts"
+      "<rootDir>/../test/setup-env.ts",
+      "<rootDir>/../test/block-network.ts"
     ],
     "testTimeout": 30000,
     "testRegex": ".*\\.spec\\.ts$",

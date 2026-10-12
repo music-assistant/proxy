@@ -305,6 +305,8 @@ Sentry.init({
   // that is configured in `.env`. When the DSN is set nowhere the SDK stays
   // disabled, as before.
   dsn: readSetting('SENTRY_DSN'),
+  // Never report from the test suite, even when a developer's `.env` has a DSN.
+  enabled: process.env.NODE_ENV !== 'test',
   environment: readSetting('SENTRY_ENVIRONMENT') ?? readSetting('NODE_ENV') ?? 'development',
   // Errors only by default; enable tracing deliberately if ever needed.
   tracesSampleRate: Number(readSetting('SENTRY_TRACES_SAMPLE_RATE') ?? 0),
