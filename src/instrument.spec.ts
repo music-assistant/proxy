@@ -67,6 +67,7 @@ function eventWithSecretEverywhere(): Event {
         span_id: 'aaaaaaaaaaaaaaaa',
         trace_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
         start_timestamp: 0,
+        status: 'ok',
         description: `GET /2.0/?api_key=${SECRET}`,
         data: { 'http.url': `https://ws.audioscrobbler.com/2.0/?api_key=${SECRET}` },
       },
@@ -227,6 +228,7 @@ describe('buildSentryOptions', (): void => {
           span_id: 'cccccccccccccccc',
           trace_id: 'dddddddddddddddddddddddddddddddd',
           start_timestamp: 0,
+          status: 'ok',
           description: `GET ${url}`,
           data: {
             'url.full': url,
@@ -255,6 +257,12 @@ describe('buildSentryOptions', (): void => {
     const sent = buildSentryOptions().beforeSend?.(eventWithSecretEverywhere() as never, {})
 
     expect(JSON.stringify(sent)).not.toContain(SECRET)
+  })
+
+  it('S4 (v11 span streaming): keeps spans inside transaction events', (): void => {
+    // Under v11's default 'stream' lifecycle the SDK ignores
+    // beforeSendTransaction, so the scrubber above would never see a span.
+    expect(buildSentryOptions().traceLifecycle).toBe('static')
   })
 
   it('S2 (DSN key sent upstream): propagates trace headers to no host', (): void => {
