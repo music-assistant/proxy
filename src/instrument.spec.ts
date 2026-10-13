@@ -1,5 +1,6 @@
 import type { Breadcrumb, Event } from '@sentry/nestjs'
 import {
+  SENTRY_DATA_COLLECTION,
   buildSentryOptions,
   readSetting,
   scrubEvent,
@@ -138,6 +139,39 @@ describe('scrubEvent', (): void => {
     expect(scrubbed.request?.url).not.toContain(SECRET)
   })
 
+  it('S3: scrubs captured local variables in stack frames', (): void => {
+    // A local at the throw site is where the real upstream URL and the injected
+    // headers live. Collection is off, and this is the backstop.
+    const event: Event = {
+      exception: {
+        values: [
+          {
+            type: 'TypeError',
+            value: 'boom',
+            stacktrace: {
+              frames: [
+                {
+                  function: 'UpstreamClient.fetch',
+                  vars: {
+                    url: `https://api.acoustid.org/v2/lookup?client=${SECRET}`,
+                    headers: { 'x-api-key': SECRET },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    }
+
+    const scrubbed = scrubEvent(event)
+
+    expect(JSON.stringify(scrubbed)).not.toContain(SECRET)
+    expect(scrubbed.exception?.values?.[0].stacktrace?.frames?.[0].function).toBe(
+      'UpstreamClient.fetch',
+    )
+  })
+
   it('handles an event with no optional fields at all', (): void => {
     const event: Event = {}
 
@@ -227,6 +261,33 @@ describe('buildSentryOptions', (): void => {
     // Left unset, the SDK adds `sentry-trace` and `baggage` (DSN public key, org
     // id) to every outbound fetch. An empty list matches no URL.
     expect(buildSentryOptions().tracePropagationTargets).toEqual([])
+  })
+
+  it('S3 (IP addresses under v11): pins data collection instead of inheriting the SDK default', (): void => {
+    // v10 derived the default from sendDefaultPii (off); v11 defaults to
+    // collecting everything, which sent every caller's IP with each error.
+    expect(buildSentryOptions().dataCollection).toBe(SENTRY_DATA_COLLECTION)
+  })
+
+  it('S3 (IP addresses under v11): collects no user info, bodies or frame variables', (): void => {
+    expect(SENTRY_DATA_COLLECTION.userInfo).toBe(false)
+    expect(SENTRY_DATA_COLLECTION.cookies).toBe(false)
+    expect(SENTRY_DATA_COLLECTION.httpBodies).toEqual([])
+    expect(SENTRY_DATA_COLLECTION.httpHeaders.response).toBe(false)
+    expect(SENTRY_DATA_COLLECTION.stackFrameVariables).toBe(false)
+  })
+
+  it.each([
+    'cf-connecting-ip',
+    'x-forwarded-for',
+    'x-real-ip',
+    'true-client-ip',
+    'forwarded',
+    'x-app-id',
+  ])('S3 (IP addresses under v11): denies the request header %s', (header: string): void => {
+    // Sentry matches deny terms as substrings of the lower-cased name.
+    const { deny } = SENTRY_DATA_COLLECTION.httpHeaders.request
+    expect(deny.some((term: string): boolean => header.includes(term))).toBe(true)
   })
 
   it('never reports from the test suite', (): void => {
