@@ -386,6 +386,13 @@ export function buildSentryOptions(): SentryOptions {
     beforeSend(event: Parameters<BeforeSend>[0]): ReturnType<BeforeSend> {
       return scrubEvent(event)
     },
+    // Spans travel inside transaction events, where `beforeSendTransaction`
+    // below scrubs them. Sentry v11 defaults to 'stream', which sends each span
+    // on its own and SKIPS `beforeSendTransaction` entirely: with tracing on, the
+    // outbound fetch span then left with the real upstream URL, and only the
+    // `client` deny in SENTRY_DATA_COLLECTION stood between AcoustID's key and
+    // Sentry. Static keeps the value-based scrubber in the path.
+    traceLifecycle: 'static',
     // `beforeSend` only ever sees error events: the SDK routes transactions
     // through this hook instead. Without it, any non-zero
     // SENTRY_TRACES_SAMPLE_RATE shipped every outbound fetch span with the REAL
