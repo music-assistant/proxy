@@ -266,6 +266,13 @@ export function scrubEvent<T extends Event>(event: T): T {
       if (typeof exception.type === 'string') {
         exception.type = scrubText(exception.type)
       }
+      // Stack frames can carry captured local variables, and a local at the
+      // throw site is exactly where the real upstream URL and the injected
+      // headers live. `stackFrameVariables: false` stops the SDK collecting them;
+      // this walk is the backstop if that ever changes.
+      if (exception.stacktrace !== undefined) {
+        scrubDeep(exception.stacktrace, 0, seen)
+      }
     }
   })
 
@@ -309,6 +316,35 @@ type BeforeSend = NonNullable<SentryOptions['beforeSend']>
 type BeforeSendTransaction = NonNullable<SentryOptions['beforeSendTransaction']>
 
 /**
+ * What the SDK may collect about a request, pinned so a major version cannot
+ * widen it silently.
+ *
+ * - No user info: behind Cloudflare that is each Music Assistant user's real IP.
+ * - Request headers minus the IP-carrying ones Sentry's own privacy profile
+ *   denies (`forwarded`, `-ip`, `remote-`, `via`, `-user`), plus `x-app-id`,
+ *   the Qobuz credential header, which Sentry's built-in key filter misses.
+ *   Response headers and all bodies are not collected.
+ * - Query parameters minus `client`, AcoustID's key name, likewise missed by the
+ *   built-in filter. The scrubbers redact it by value too; this keeps it out at
+ *   collection time.
+ * - No stack-frame variables: locals at a throw site can hold the real upstream
+ *   URL and the injected headers.
+ */
+export const SENTRY_DATA_COLLECTION = {
+  userInfo: false,
+  cookies: false,
+  httpHeaders: {
+    request: { deny: ['forwarded', '-ip', 'remote-', 'via', '-user', 'x-app-id'] },
+    response: false,
+  },
+  httpBodies: [],
+  urlQueryParams: { deny: ['client'] },
+  genAI: { inputs: false, outputs: false },
+  databaseQueryData: false,
+  stackFrameVariables: false,
+} satisfies NonNullable<SentryOptions['dataCollection']>
+
+/**
  * Builds the options passed to `Sentry.init`.
  *
  * Exported so the wiring itself is under test, not only the scrubbers: a
@@ -334,6 +370,13 @@ export function buildSentryOptions(): SentryOptions {
     // to any redirect target. No upstream here is a Sentry-instrumented peer, so
     // there is nothing to continue a trace into.
     tracePropagationTargets: [],
+    // Stated explicitly, field by field, rather than left to the SDK default.
+    // Sentry v10 derived the default from `sendDefaultPii` (off), which collected
+    // no user info, no bodies and denied IP-carrying headers. Sentry v11 drops
+    // that and defaults everything ON, so the same config started sending every
+    // caller's IP - `user.ip_address`, `cf-connecting-ip`, `x-forwarded-for` -
+    // with each error. This proxy needs none of it to debug a failure.
+    dataCollection: SENTRY_DATA_COLLECTION,
     // Defense in depth: the app already builds redacted URLs for anything
     // loggable, but auto-instrumented breadcrumbs and request data are assembled
     // by the SDK from the raw request, so they get scrubbed here as well.
