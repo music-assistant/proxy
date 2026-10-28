@@ -9,3 +9,8 @@ allowBuilds:
   '@parcel/watcher': true
   '@scarf/scarf': false
   unrs-resolver: true
+
+# @nestjs/platform-express pins multer to exactly 2.4.0, which is affected by
+# GHSA-q7qp-rjg7-q26m (high). Drop this once Nest ships a release on >=2.5.0.
+overrides:
+  multer: '>=2.5.0'
