@@ -9,7 +9,8 @@ ENV DO_NOT_TRACK=1
 ENV SCARF_ANALYTICS=false
 # Pin pnpm via the package.json "packageManager" field. Its "+sha512." suffix
 # is what lets corepack verify the download; without it corepack trusts TLS only.
-RUN corepack enable
+# Node 25+ images no longer bundle corepack, so install it from npm.
+RUN npm install -g corepack@0.36.0 && corepack enable
 
 # Copy manifests early for caching. No glob on the lockfile: a missing lockfile
 # must fail the build here, not degrade into a fresh resolution further down.
