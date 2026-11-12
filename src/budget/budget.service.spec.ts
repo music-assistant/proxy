@@ -1,0 +1,303 @@
+import RedisMock from 'ioredis-mock'
+import type { Redis } from 'ioredis'
+import { ConfigService } from '@nestjs/config'
+import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible'
+import type { ProxyClient } from '../auth/auth.types.js'
+import { MetricsService } from '../metrics/metrics.service.js'
+import { BUDGET_EXHAUSTED_MESSAGE, BudgetExhaustedException } from './budget-exhausted.exception.js'
+import {
+  type BudgetLimiters,
+  type BudgetSettings,
+  buildMemoryBudgetLimiters,
+  buildRedisBudgetLimiters,
+  budgetLimitersProvider,
+} from './budget-limiters.js'
+import { BudgetService, DEFAULT_MISS_COST, MAX_REMEMBERED_REFUSALS } from './budget.service.js'
+
+const SETTINGS: BudgetSettings = {
+  pointsPerMinute: 60,
+  burstPoints: 300,
+  burstWindowSeconds: 600,
+  blockSeconds: 600,
+}
+
+const NOW_MS = 1_800_000_000_000
+const DAY = 86_400
+
+/** A client whose key registered `ageSec` seconds before NOW_MS. */
+const clientAged = (clientId: string, ageSec: number): ProxyClient => ({
+  clientId,
+  createdAt: NOW_MS / 1000 - ageSec,
+})
+
+/** The budget snapshot section and one provider's counters. */
+interface Snapshot {
+  providers: Record<string, { budgetPointsCharged: number; budgetRejected: number }>
+  budget: { insurance: number }
+}
+
+describe('BudgetService', (): void => {
+  let limiters: BudgetLimiters
+  let metrics: MetricsService
+  let budget: BudgetService
+
+  beforeEach((): void => {
+    limiters = buildMemoryBudgetLimiters(SETTINGS)
+    metrics = new MetricsService()
+    budget = new BudgetService(limiters, metrics)
+    budget.now = (): number => NOW_MS
+  })
+
+  const snapshot = (): Snapshot => metrics.snapshot() as unknown as Snapshot
+
+  /**
+   * Charges until refused.
+   * @param client - The client.
+   * @returns How many charges succeeded, and the refusal.
+   */
+  const chargeUntilRefused = async (
+    client: ProxyClient,
+  ): Promise<{ accepted: number; refusal: BudgetExhaustedException }> => {
+    for (let accepted = 0; accepted < 1000; accepted += 1) {
+      try {
+        await budget.charge(client, DEFAULT_MISS_COST, 'lrclib')
+      } catch (error) {
+        expect(error).toBeInstanceOf(BudgetExhaustedException)
+        return { accepted, refusal: error as BudgetExhaustedException }
+      }
+    }
+    throw new Error('never refused')
+  }
+
+  it.each([
+    ['a key registered this hour', 3600, 8],
+    ['a two-day-old key', 2 * DAY, 4],
+    ['a month-old key', 30 * DAY, 2],
+  ])('charges %s the cost times its ramp', async (_label, ageSec, expected): Promise<void> => {
+    const client = clientAged('client-a', ageSec)
+
+    await expect(budget.charge(client, DEFAULT_MISS_COST, 'lrclib')).resolves.toBe(expected)
+
+    expect((await limiters.sustained.get('client-a'))?.consumedPoints).toBe(expected)
+    expect(snapshot().providers['lrclib'].budgetPointsCharged).toBe(expected)
+  })
+
+  it('charges a token without created_at as a brand-new key', async (): Promise<void> => {
+    await expect(
+      budget.charge({ clientId: 'client-a', createdAt: undefined }, DEFAULT_MISS_COST, 'lrclib'),
+    ).resolves.toBe(8)
+  })
+
+  it('lets a fresh key lead 7 misses in the sustained minute before spilling into burst', async (): Promise<void> => {
+    const client = clientAged('fresh', 60)
+    for (let miss = 0; miss < 7; miss += 1) {
+      await budget.charge(client, DEFAULT_MISS_COST, 'lrclib')
+    }
+    expect((await limiters.sustained.get('fresh'))?.consumedPoints).toBe(56)
+    expect(await limiters.burst.get('fresh')).toBeNull()
+
+    await budget.charge(client, DEFAULT_MISS_COST, 'lrclib')
+
+    expect((await limiters.burst.get('fresh'))?.consumedPoints).toBe(8)
+  })
+
+  it('spends the sustained window, then the burst window, then refuses', async (): Promise<void> => {
+    // A full-budget key: 2 points a miss. 30 misses fill the sustained 60,
+    // the 31st spills into burst, which takes 150 more before it is over 300.
+    const { accepted } = await chargeUntilRefused(clientAged('old', 30 * DAY))
+
+    expect(accepted).toBe(30 + 150)
+    expect(snapshot().providers['lrclib'].budgetRejected).toBe(1)
+  })
+
+  it('answers the remaining burst block as Retry-After, not the sustained minute', async (): Promise<void> => {
+    const { refusal } = await chargeUntilRefused(clientAged('old', 30 * DAY))
+
+    expect(refusal.getStatus()).toBe(429)
+    expect(refusal.retryAfterSec).toBeGreaterThan(SETTINGS.blockSeconds - 5)
+    expect(refusal.retryAfterSec).toBeLessThanOrEqual(SETTINGS.blockSeconds)
+    expect(refusal.getResponse()).toEqual({
+      statusCode: 429,
+      error: 'Too Many Requests',
+      message: BUDGET_EXHAUSTED_MESSAGE,
+    })
+  })
+
+  it('blocks the sustained window for the burst block, so a new minute does not reopen it', async (): Promise<void> => {
+    await chargeUntilRefused(clientAged('old', 30 * DAY))
+
+    // Without the sustained block, its window would reset within 60 s and
+    // the client could spend again while the burst window is blocked.
+    const sustained = await limiters.sustained.get('old')
+    expect(sustained?.msBeforeNext).toBeGreaterThan((SETTINGS.blockSeconds - 5) * 1000)
+    expect(sustained?.consumedPoints).toBeGreaterThan(SETTINGS.pointsPerMinute)
+  })
+
+  it('keeps refusing during the block, with the same truthful wait', async (): Promise<void> => {
+    const client = clientAged('old', 30 * DAY)
+    const { refusal: first } = await chargeUntilRefused(client)
+
+    const second: unknown = await budget
+      .charge(client, DEFAULT_MISS_COST, 'lrclib')
+      .catch((error: unknown) => error)
+
+    expect(second).toBeInstanceOf(BudgetExhaustedException)
+    const wait = (second as BudgetExhaustedException).retryAfterSec
+    expect(Math.abs(wait - first.retryAfterSec)).toBeLessThanOrEqual(1)
+  })
+
+  it('keeps budgets per client', async (): Promise<void> => {
+    await chargeUntilRefused(clientAged('spender', 30 * DAY))
+
+    await expect(
+      budget.charge(clientAged('bystander', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
+    ).resolves.toBe(2)
+  })
+
+  it('falls back to the combined wait when the windows cannot be read', async (): Promise<void> => {
+    // One point each, so a cost-2 miss is refused at once by both windows.
+    const tiny = buildMemoryBudgetLimiters({ ...SETTINGS, pointsPerMinute: 1, burstPoints: 1 })
+    const unreadable = (): Promise<never> => Promise.reject(new Error('store down'))
+    tiny.sustained.get = unreadable
+    tiny.burst.get = unreadable
+    const service = new BudgetService(tiny, metrics)
+    service.now = (): number => NOW_MS
+
+    const refusal: unknown = await service
+      .charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib')
+      .catch((error: unknown) => error)
+
+    // The combined value is the sooner reset: the sustained minute, not the
+    // ten-minute burst block, which could not be read.
+    expect(refusal).toBeInstanceOf(BudgetExhaustedException)
+    expect((refusal as BudgetExhaustedException).retryAfterSec).toBeLessThanOrEqual(60)
+  })
+
+  it('lets the miss through, uncharged, when no limiter answers at all', async (): Promise<void> => {
+    const failing = new RateLimiterMemory({ points: 1, duration: 1 })
+    failing.consume = (): Promise<never> => Promise.reject(new Error('store down'))
+    const service = new BudgetService({ sustained: failing, burst: failing }, metrics)
+
+    await expect(
+      service.charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
+    ).resolves.toBe(0)
+    expect(snapshot().providers['lrclib']).toBeUndefined()
+  })
+
+  describe('remembered refusals', (): void => {
+    /**
+     * Limiters that refuse everything for `waitMs` and count consumes.
+     * @param waitMs - The wait every refusal reports.
+     * @returns The limiters and the consume count.
+     */
+    const alwaysRefusing = (
+      waitMs: number,
+    ): { limiters: BudgetLimiters; consumes: () => number } => {
+      let consumes = 0
+      const refusing = new RateLimiterMemory({ points: 1, duration: 600 })
+      refusing.consume = (): Promise<never> => {
+        consumes += 1
+        return Promise.reject(new RateLimiterRes(0, waitMs, 2, false))
+      }
+      refusing.get = (): Promise<null> => Promise.resolve(null)
+      return { limiters: { sustained: refusing, burst: refusing }, consumes: () => consumes }
+    }
+
+    it('answers a refused client again from memory, with the remaining wait', async (): Promise<void> => {
+      await chargeUntilRefused(clientAged('old', 30 * DAY))
+      let consults = 0
+      const consume = limiters.sustained.consume.bind(limiters.sustained)
+      limiters.sustained.consume = (...args): ReturnType<typeof consume> => {
+        consults += 1
+        return consume(...args)
+      }
+      budget.now = (): number => NOW_MS + 100_000
+
+      const again: unknown = await budget
+        .charge(clientAged('old', 30 * DAY), DEFAULT_MISS_COST, 'lrclib')
+        .catch((error: unknown) => error)
+
+      expect(again).toBeInstanceOf(BudgetExhaustedException)
+      expect(consults).toBe(0)
+      const wait = (again as BudgetExhaustedException).retryAfterSec
+      expect(wait).toBeGreaterThan(SETTINGS.blockSeconds - 100 - 5)
+      expect(wait).toBeLessThanOrEqual(SETTINGS.blockSeconds - 100)
+    })
+
+    it('asks the limiters again once the remembered refusal has ended', async (): Promise<void> => {
+      const { limiters: refusing, consumes } = alwaysRefusing(5000)
+      const service = new BudgetService(refusing, metrics)
+      service.now = (): number => NOW_MS
+      const client = clientAged('client-a', 30 * DAY)
+      await service.charge(client, DEFAULT_MISS_COST, 'lrclib').catch((): undefined => undefined)
+      const afterFirst = consumes()
+
+      service.now = (): number => NOW_MS + 5001
+      await service.charge(client, DEFAULT_MISS_COST, 'lrclib').catch((): undefined => undefined)
+
+      expect(consumes()).toBeGreaterThan(afterFirst)
+    })
+
+    it('remembers a bounded number of clients', async (): Promise<void> => {
+      const { limiters: refusing } = alwaysRefusing(60_000)
+      const service = new BudgetService(refusing, metrics)
+      service.now = (): number => NOW_MS
+
+      for (let n = 0; n <= MAX_REMEMBERED_REFUSALS; n += 1) {
+        await service
+          .charge(clientAged(`client-${n}`, 30 * DAY), DEFAULT_MISS_COST, 'lrclib')
+          .catch((): undefined => undefined)
+      }
+
+      expect(service.rememberedRefusals()).toBe(MAX_REMEMBERED_REFUSALS)
+    })
+  })
+})
+
+describe('budget insurance limiters', (): void => {
+  /** A port no other spec's ioredis-mock uses. */
+  const NOT_READY_MOCK_PORT = 15_990
+  let redis: Redis
+
+  beforeEach((): void => {
+    redis = new RedisMock({ port: NOT_READY_MOCK_PORT }) as unknown as Redis
+    // What ioredis reports while it reconnects; the limiter reads only this.
+    Object.defineProperty(redis, 'status', { value: 'reconnecting' })
+  })
+
+  afterEach((): void => {
+    redis.disconnect()
+  })
+
+  it('answers from the insurance limiter, and reports it, while the store is not ready', async (): Promise<void> => {
+    let insurance = 0
+    const limiters = buildRedisBudgetLimiters(redis, SETTINGS, (): void => {
+      insurance += 1
+    })
+    const budget = new BudgetService(limiters, new MetricsService())
+    budget.now = (): number => NOW_MS
+
+    await expect(budget.charge(clientAged('client-a', 30 * DAY), 2, 'lrclib')).resolves.toBe(2)
+
+    expect(insurance).toBe(1)
+  })
+
+  it('counts insurance use in the metrics snapshot when built by the provider', async (): Promise<void> => {
+    const metrics = new MetricsService()
+    const config = {
+      getOrThrow: (name: string): string =>
+        ({
+          BUDGET_POINTS_PER_MINUTE: '60',
+          BUDGET_BURST_POINTS: '300',
+          BUDGET_BURST_WINDOW_SECONDS: '600',
+          BUDGET_BLOCK_SECONDS: '600',
+        })[name] ?? '',
+    } as unknown as ConfigService
+    const limiters = budgetLimitersProvider.useFactory(redis, config, metrics) as BudgetLimiters
+    const budget = new BudgetService(limiters, metrics)
+
+    await budget.charge(clientAged('client-a', 30 * DAY), 2, 'lrclib')
+
+    expect((metrics.snapshot() as unknown as Snapshot).budget.insurance).toBe(1)
+  })
+})

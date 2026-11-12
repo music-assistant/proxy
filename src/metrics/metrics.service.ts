@@ -12,6 +12,8 @@ interface ProviderCounters {
   bypassRefused: number
   upstreamAuthFailure: number
   secretEcho: number
+  budgetPointsCharged: number
+  budgetRejected: number
 }
 
 type CounterName = keyof ProviderCounters
@@ -25,15 +27,17 @@ export class MetricsService {
   private readonly counters = new Map<string, ProviderCounters>()
   private readonly authCounters = { failOpenTokens: 0 }
   private readonly authGauges = new Map<string, () => number>()
+  private readonly budgetCounters = { insurance: 0 }
 
   /**
    * Increments the named counter for a provider, creating its entry if absent.
    * @param provider - The provider key whose counter to increment.
    * @param name - The counter to increment.
+   * @param by - How much to add; 1 unless the counter sums points.
    */
-  private bump(provider: string, name: CounterName): void {
+  private bump(provider: string, name: CounterName, by = 1): void {
     const current = this.counters.get(provider) ?? this.empty()
-    current[name] += 1
+    current[name] += by
     this.counters.set(provider, current)
   }
 
@@ -54,6 +58,8 @@ export class MetricsService {
       bypassRefused: 0,
       upstreamAuthFailure: 0,
       secretEcho: 0,
+      budgetPointsCharged: 0,
+      budgetRejected: 0,
     }
   }
 
@@ -154,6 +160,33 @@ export class MetricsService {
   }
 
   /**
+   * Records budget points charged for a miss, after the reputation ramp.
+   * Summed per provider; never labelled by client.
+   * @param provider - The provider key.
+   * @param points - The points charged.
+   */
+  budgetCharged(provider: string, points: number): void {
+    this.bump(provider, 'budgetPointsCharged', points)
+  }
+
+  /**
+   * Records a miss refused because the caller's budget could not cover it.
+   * @param provider - The provider key.
+   */
+  budgetRejected(provider: string): void {
+    this.bump(provider, 'budgetRejected')
+  }
+
+  /**
+   * Records one limiter call answered by an in-memory insurance limiter,
+   * because the state store could not be reached. A miss that spills into
+   * the burst window makes two such calls.
+   */
+  budgetInsurance(): void {
+    this.budgetCounters.insurance += 1
+  }
+
+  /**
    * Records a token issued without a registration lookup because Postgres
    * could not be reached (the fail-open path).
    */
@@ -173,7 +206,7 @@ export class MetricsService {
   /**
    * Aggregates all counters for the metrics endpoint.
    * @returns A JSON snapshot of per-provider counters plus aggregated totals, and the
-   *   auth counters and gauges.
+   *   auth counters and gauges, and the budget counters.
    */
   snapshot(): Record<string, unknown> {
     const totals = this.empty()
@@ -194,6 +227,6 @@ export class MetricsService {
       auth[name] = read()
     }
 
-    return { totals, providers, auth }
+    return { totals, providers, auth, budget: { ...this.budgetCounters } }
   }
 }

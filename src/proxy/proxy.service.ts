@@ -1,4 +1,13 @@
-import { BadGatewayException, Injectable, Logger, NotFoundException } from '@nestjs/common'
+import {
+  BadGatewayException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common'
+import type { ProxyClient } from '../auth/auth.types.js'
+import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
+import { BudgetService, DEFAULT_MISS_COST } from '../budget/budget.service.js'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
@@ -39,6 +48,14 @@ import { computeTtl } from './ttl.js'
 import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
+
+/**
+ * How many flights a caller may join in turn whose leaders were refused by the
+ * budget before it gives up. Each refused flight ends after one state-store
+ * round trip and the retry runs before any new request can claim the slot, so
+ * the second attempt practically always leads.
+ */
+const MAX_FLIGHT_ATTEMPTS = 3
 
 /** Characters of an upstream error body rendered into the debug log. */
 const UPSTREAM_EXCERPT_CHARS = 300
@@ -105,6 +122,8 @@ export interface ProxyRequest {
   query: string
   method: 'GET' | 'HEAD'
   headers: Record<string, string | string[] | undefined>
+  /** The caller, as its proxy token identified it; charged for each miss it leads. */
+  client: ProxyClient
 }
 
 /**
@@ -114,6 +133,7 @@ export interface ProxyRequest {
  */
 interface GuardedRequest {
   provider: string
+  client: ProxyClient
   method: 'GET' | 'HEAD'
   headers: Record<string, string | string[] | undefined>
   /** Canonical upstream path, exactly as the cache key and the URL builder use it. */
@@ -145,6 +165,7 @@ export class ProxyService {
     private readonly metrics: MetricsService,
     private readonly secrets: CredentialRegistryService,
     private readonly config: ConfigService,
+    private readonly budget: BudgetService,
   ) {}
 
   /**
@@ -166,7 +187,8 @@ export class ProxyService {
    * one shared 404, because each of those is only reachable once a working key
    * exists. Only after all of it does any code path attach one of our secrets or
    * touch the cache.
-   * @param input - The provider key, request path/query, method and headers.
+   * @param input - The provider key, request path/query, method, headers and
+   * the calling client.
    * @returns The proxied response with status, headers, body and cache metadata.
    * @throws NotFoundException, with an identical status and body in each case,
    * if the provider is unknown, its credentials are unconfigured, its path
@@ -174,6 +196,8 @@ export class ProxyService {
    * carrying one of our secrets.
    * @throws BadRequestException if the client supplied credential material in a
    * header, a query parameter or the path.
+   * @throws BudgetExhaustedException if the request would reach the upstream
+   * and the client's budget cannot cover it. Hits and coalesced joins are free.
    */
   async handle(input: ProxyRequest): Promise<ProxyResult> {
     // The registry entry, if the key names one at all. Public information: it
@@ -247,6 +271,7 @@ export class ProxyService {
 
     const request: GuardedRequest = {
       provider: input.provider,
+      client: input.client,
       method: input.method,
       headers: this.withBoundedNegotiation(input.headers, accept, acceptLanguage),
       normPath,
@@ -292,11 +317,67 @@ export class ProxyService {
     // HEAD winning the flight would otherwise hand its 0-byte body to every GET
     // joined behind it.
     const flightKey = request.method === 'HEAD' ? `${key}:HEAD` : key
-    return this.singleFlight.run(
-      flightKey,
-      () => this.loadMiss(resolved, request, key, canon),
-      () => this.metrics.coalesced(request.provider),
+    const onJoin = (): void => this.metrics.coalesced(request.provider)
+
+    return this.leaderPays(flightKey, request, onJoin, () =>
+      this.loadMiss(resolved, request, key, canon),
     )
+  }
+
+  /**
+   * Runs a miss under single-flight with only the leader paying.
+   *
+   * The leader claims the flight synchronously and is charged inside it, so
+   * callers arriving while the charge is in progress join the flight instead
+   * of each paying for the same fetch. A refusal is the leader's alone: a
+   * joiner whose leader was refused is not handed that 429 but tries again,
+   * and leads (and pays) itself unless another flight has started meanwhile.
+   * The flight slot is freed before its promise settles, so the retry finds
+   * either nothing in flight or a newer flight.
+   *
+   * The cost: if another worker stores the entry during the charge, the
+   * leader's recheck in loadMiss answers a hit already paid for. That window is
+   * one state-store round trip, and the charge is not refunded.
+   * @param flightKey - The coalescing key.
+   * @param request - The guarded request; its client pays when it leads.
+   * @param onJoin - Counts a join.
+   * @param load - Loads the miss once the leader has paid.
+   * @returns The flight's result.
+   * @throws BudgetExhaustedException when this caller led and was refused.
+   * @throws ServiceUnavailableException when every flight joined in turn had
+   * its leader refused, so this caller never got to lead.
+   */
+  private async leaderPays(
+    flightKey: string,
+    request: GuardedRequest,
+    onJoin: () => void,
+    load: () => Promise<ProxyResult>,
+  ): Promise<ProxyResult> {
+    for (let attempt = 0; attempt < MAX_FLIGHT_ATTEMPTS; attempt += 1) {
+      let led = false
+      const flight = this.singleFlight.run(
+        flightKey,
+        async (): Promise<ProxyResult> => {
+          led = true
+          await this.budget.charge(request.client, DEFAULT_MISS_COST, request.provider)
+          return load()
+        },
+        onJoin,
+      )
+      try {
+        return await flight
+      } catch (error) {
+        // `led` was set synchronously when run() started the loader, so it is
+        // final here. Only another caller's refusal is retried.
+        if (led || !(error instanceof BudgetExhaustedException)) {
+          throw error
+        }
+      }
+    }
+    // Reached only if every flight this caller joined was led by a refused
+    // client. Never someone else's 429: that would bill this caller for
+    // another client's spending.
+    throw new ServiceUnavailableException(GENERIC_ERROR_MESSAGE)
   }
 
   /**
@@ -384,6 +465,8 @@ export class ProxyService {
       throw new NotFoundException(REFUSED_MESSAGE)
     }
 
+    // Every bypass reaches the upstream, so every one is charged, before the fetch.
+    await this.budget.charge(request.client, DEFAULT_MISS_COST, request.provider)
     this.metrics.bypass(request.provider)
     this.logger.debug(`BYPASS ${request.provider} ${request.method} ${request.safePath} (range)`)
     const upstreamResponse = await this.fetchUpstream(resolved, request)

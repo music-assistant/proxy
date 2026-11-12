@@ -1,0 +1,142 @@
+import { randomUUID } from 'node:crypto'
+import { Redis } from 'ioredis'
+import type { ProxyClient } from '../../src/auth/auth.types.js'
+import { BudgetExhaustedException } from '../../src/budget/budget-exhausted.exception.js'
+import { type BudgetSettings, buildRedisBudgetLimiters } from '../../src/budget/budget-limiters.js'
+import { BudgetService, DEFAULT_MISS_COST } from '../../src/budget/budget.service.js'
+import { MetricsService } from '../../src/metrics/metrics.service.js'
+import { REAL_STATE_REDIS_URL } from './setup-real-env.js'
+
+/** The production defaults (.env.example). */
+const SETTINGS: BudgetSettings = {
+  pointsPerMinute: 60,
+  burstPoints: 300,
+  burstWindowSeconds: 600,
+  blockSeconds: 600,
+}
+
+/** A key registered a month ago: full budget, 2 points a miss. */
+const establishedClient = (): ProxyClient => ({
+  clientId: `real-budget-${randomUUID()}`,
+  createdAt: Math.floor(Date.now() / 1000) - 30 * 86_400,
+})
+
+/**
+ * Waits until the client is connected.
+ * @param client - The client.
+ * @returns Nothing.
+ */
+async function ready(client: Redis): Promise<void> {
+  if (client.status !== 'ready') {
+    await new Promise<void>((resolve): void => void client.once('ready', resolve))
+  }
+}
+
+/**
+ * The budget on rate-limiter-flexible and the real state Valkey: the windows,
+ * the block and the insurance limiter as production runs them.
+ */
+describe('budget against a real Valkey', (): void => {
+  let redis: Redis
+  let insurance: number
+  let budget: BudgetService
+
+  beforeEach(async (): Promise<void> => {
+    redis = new Redis(REAL_STATE_REDIS_URL, { maxRetriesPerRequest: 0 })
+    await ready(redis)
+    insurance = 0
+    budget = new BudgetService(
+      buildRedisBudgetLimiters(redis, SETTINGS, (): void => {
+        insurance += 1
+      }),
+      new MetricsService(),
+    )
+  })
+
+  afterEach(async (): Promise<void> => {
+    redis.disconnect()
+    // A client of its own: the test may have disconnected the one it used.
+    const cleanup = new Redis(REAL_STATE_REDIS_URL, { maxRetriesPerRequest: 0 })
+    try {
+      const keys = await cleanup.keys('bud:*')
+      if (keys.length > 0) {
+        await cleanup.del(...keys)
+      }
+    } finally {
+      cleanup.disconnect()
+    }
+  })
+
+  /**
+   * Charges until refused.
+   * @param client - The client.
+   * @returns How many charges succeeded, and the refusal.
+   */
+  const chargeUntilRefused = async (
+    client: ProxyClient,
+  ): Promise<{ accepted: number; refusal: BudgetExhaustedException }> => {
+    for (let accepted = 0; accepted < 1000; accepted += 1) {
+      try {
+        await budget.charge(client, DEFAULT_MISS_COST, 'lrclib')
+      } catch (error) {
+        expect(error).toBeInstanceOf(BudgetExhaustedException)
+        return { accepted, refusal: error as BudgetExhaustedException }
+      }
+    }
+    throw new Error('never refused')
+  }
+
+  it('spends the sustained window, then the burst window, then blocks', async (): Promise<void> => {
+    const client = establishedClient()
+
+    const { accepted } = await chargeUntilRefused(client)
+
+    // 30 misses fill the sustained 60 points, 150 more fill the burst 300.
+    expect(accepted).toBe(180)
+    expect(Number(await redis.get(`bud:s:${client.clientId}`))).toBeGreaterThan(60)
+    expect(Number(await redis.get(`bud:b:${client.clientId}`))).toBeGreaterThan(300)
+    expect(insurance).toBe(0)
+  })
+
+  it('answers the remaining block as Retry-After, and blocks both windows for it', async (): Promise<void> => {
+    const client = establishedClient()
+
+    const { refusal } = await chargeUntilRefused(client)
+
+    expect(refusal.retryAfterSec).toBeGreaterThan(SETTINGS.blockSeconds - 10)
+    expect(refusal.retryAfterSec).toBeLessThanOrEqual(SETTINGS.blockSeconds)
+    // The sustained window now ends with the block, not within the minute.
+    const sustainedTtl = await redis.pttl(`bud:s:${client.clientId}`)
+    const burstTtl = await redis.pttl(`bud:b:${client.clientId}`)
+    expect(sustainedTtl).toBeGreaterThan((SETTINGS.blockSeconds - 10) * 1000)
+    expect(Math.abs(sustainedTtl - burstTtl)).toBeLessThan(2000)
+  })
+
+  it('keeps refusing during the block with the same wait', async (): Promise<void> => {
+    const client = establishedClient()
+    const { refusal: first } = await chargeUntilRefused(client)
+
+    const second: unknown = await budget
+      .charge(client, DEFAULT_MISS_COST, 'lrclib')
+      .catch((error: unknown) => error)
+
+    expect(second).toBeInstanceOf(BudgetExhaustedException)
+    const wait = (second as BudgetExhaustedException).retryAfterSec
+    expect(Math.abs(wait - first.retryAfterSec)).toBeLessThanOrEqual(1)
+  })
+
+  it('hands the budget to the insurance limiter when the state store is gone', async (): Promise<void> => {
+    const client = establishedClient()
+    redis.disconnect()
+
+    await expect(budget.charge(client, DEFAULT_MISS_COST, 'lrclib')).resolves.toBe(2)
+    expect(insurance).toBeGreaterThan(0)
+
+    // The insurance limiter enforces the same windows, per worker, and the
+    // refusal still reports the burst block, not the sustained minute.
+    const { accepted, refusal } = await chargeUntilRefused(client)
+    expect(accepted).toBe(179)
+    expect(refusal.retryAfterSec).toBeGreaterThan(SETTINGS.blockSeconds - 10)
+    expect(refusal.retryAfterSec).toBeLessThanOrEqual(SETTINGS.blockSeconds)
+  })
+})
