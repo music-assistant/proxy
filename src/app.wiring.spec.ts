@@ -2,6 +2,7 @@ import { Kysely } from 'kysely'
 import request from 'supertest'
 import { createTestApp, type TestApp } from '../test/app-factory.js'
 import { HEARTBEAT_CHECK_TIMEOUT_MS, withDeadline } from './app.module.js'
+import { AuthStateService } from './auth/auth-state.service.js'
 import { KYSELY_PRIMARY, KYSELY_REPLICA } from './db/db.constants.js'
 import { REGISTRATIONS_REPOSITORY } from './db/registrations.repository.js'
 import type { FetchFn } from './proxy/upstream-client.js'
@@ -44,10 +45,10 @@ describe('AppModule wiring', (): void => {
     await testApp.redis.del('wiring-probe')
   })
 
-  it('reports both stores on the heartbeat', async (): Promise<void> => {
+  it('reports both stores and Postgres on the heartbeat', async (): Promise<void> => {
     const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-    expect(response.body).toEqual({ redis: 'ok', stateRedis: 'ok' })
+    expect(response.body).toEqual({ redis: 'ok', stateRedis: 'ok', postgres: 'ok' })
   })
 
   it('reports a state-store outage without failing the heartbeat', async (): Promise<void> => {
@@ -59,9 +60,25 @@ describe('AppModule wiring', (): void => {
     try {
       const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down' })
+      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down', postgres: 'ok' })
     } finally {
       stateRedis.ping = originalPing
+    }
+  })
+
+  it('reports Postgres down without failing the heartbeat', async (): Promise<void> => {
+    const authState = testApp.moduleRef.get(AuthStateService)
+    testApp.registrations.failure = 'unavailable'
+    try {
+      await authState.probePrimary()
+      authState.now = (): number => Date.now() + 5000
+      const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
+
+      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'ok', postgres: 'down' })
+    } finally {
+      testApp.registrations.failure = undefined
+      authState.now = Date.now
+      await authState.probePrimary()
     }
   })
 
@@ -73,7 +90,7 @@ describe('AppModule wiring', (): void => {
       const started = Date.now()
       const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down' })
+      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down', postgres: 'ok' })
       expect(Date.now() - started).toBeLessThan(HEARTBEAT_CHECK_TIMEOUT_MS + 2000)
     } finally {
       stateRedis.ping = originalPing

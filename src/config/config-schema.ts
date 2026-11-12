@@ -7,7 +7,12 @@ import {
   IsIn,
   IsUrl,
   ValidateIf,
+  MinLength,
+  Validate,
+  ValidatorConstraint,
+  type ValidatorConstraintInterface,
 } from 'class-validator'
+import { isTrustProxyEntry } from '../shared/trust-proxy.js'
 
 /** A whole number of at least 1, written without sign, decimals or leading zeros. */
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/
@@ -27,6 +32,34 @@ const WhenSet = (property: keyof EnvironmentVariables): PropertyDecorator =>
     const value = config[property]
     return value !== undefined && value !== null && value !== ''
   })
+
+/** Validates TRUST_PROXY with the same rules the HTTP adapter applies. */
+@ValidatorConstraint({ name: 'trustProxy' })
+class TrustProxyConstraint implements ValidatorConstraintInterface {
+  /**
+   * Checks every comma-separated entry.
+   * @param value - The setting.
+   * @returns True when every entry is valid (blank means the default).
+   */
+  validate(value: unknown): boolean {
+    if (typeof value !== 'string') {
+      return false
+    }
+    return value
+      .split(',')
+      .map((entry): string => entry.trim())
+      .filter((entry): boolean => entry !== '')
+      .every(isTrustProxyEntry)
+  }
+
+  /**
+   * The error message.
+   * @returns Fixed text.
+   */
+  defaultMessage(): string {
+    return 'TRUST_PROXY must list loopback, linklocal, uniquelocal, addresses or CIDR ranges'
+  }
+}
 
 /**
  * Configuration schema with validation decorators
@@ -107,10 +140,21 @@ export class EnvironmentVariables {
   @Matches(POSITIVE_INTEGER, { message: 'AUTH_TOKEN_TTL_SECONDS must be a positive integer' })
   AUTH_TOKEN_TTL_SECONDS: string = '900'
 
-  // HMAC key for the stored and rate-limited client address hash.
+  // HMAC key for the stored and rate-limited client address hash. At least 32
+  // characters: a short salt lets anyone holding the hashes enumerate the
+  // IPv4 space and recover the addresses. script/setup generates 64.
   @IsString()
-  @IsNotEmpty()
+  @MinLength(32, { message: 'IP_HASH_SALT must be at least 32 characters' })
   IP_HASH_SALT!: string
+
+  // Peers whose X-Forwarded-For is believed (default loopback: nginx on the
+  // same host). Behind a published Docker port the peer is the bridge gateway,
+  // so set e.g. "loopback, uniquelocal". Named ranges, addresses and CIDRs
+  // only; no `true`, which would let any client choose its own address.
+  @IsOptional()
+  @IsString()
+  @Validate(TrustProxyConstraint)
+  TRUST_PROXY?: string
 
   // Per-address limits on /register and /token.
   @Matches(POSITIVE_INTEGER, { message: 'REGISTER_LIMIT_PER_HOUR must be a positive integer' })

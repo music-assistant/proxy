@@ -11,7 +11,7 @@ const VALID_CONFIG: Record<string, unknown> = {
   DATABASE_URL: 'postgres://app@localhost:5432/proxy',
   AUTH_ISSUER: 'http://localhost:3002',
   AUTH_SIGNING_JWK: '{"kty":"OKP","crv":"Ed25519","x":"x","d":"d"}',
-  IP_HASH_SALT: 'config-spec-salt-value',
+  IP_HASH_SALT: 'config-spec-salt-value-at-least-32-chars',
   NODE_ENV: 'test',
   LOG_LEVEL: 'silent',
 }
@@ -160,6 +160,26 @@ describe('validate', (): void => {
 
       expect(message).toContain(`${property}:`)
       expect(message).toContain('Current value: (not set)')
+    },
+  )
+
+  it('refuses an IP_HASH_SALT under 32 characters', (): void => {
+    expect(messageFor({ ...VALID_CONFIG, IP_HASH_SALT: 'short-salt' })).toContain(
+      'must be at least 32 characters',
+    )
+  })
+
+  it.each(['loopback', 'loopback, uniquelocal', '10.0.0.0/8, ::1', '172.17.0.1', ''])(
+    'accepts TRUST_PROXY %p',
+    (value): void => {
+      expect((): unknown => validate({ ...VALID_CONFIG, TRUST_PROXY: value })).not.toThrow()
+    },
+  )
+
+  it.each(['true', '1', 'loopback, everything', '10.0.0.0/33', '10.0.0.0/8/1'])(
+    'refuses TRUST_PROXY %p',
+    (value): void => {
+      expect(messageFor({ ...VALID_CONFIG, TRUST_PROXY: value })).toContain('must list loopback')
     },
   )
 

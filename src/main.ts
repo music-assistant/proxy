@@ -1,7 +1,7 @@
 import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
-import { AppModule, createHttpAdapter, readPackageVersion } from './app.module.js'
+import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS, readPackageVersion } from './app.module.js'
 import { Logger } from '@nestjs/common'
 import contextHolder from './shared/context-holder.js'
 
@@ -23,6 +23,7 @@ async function bootstrap(): Promise<void> {
   // on anywhere (e.g. a production-mode container) without changing NODE_ENV.
   const swaggerEnabled = isDevelopment || process.env.SWAGGER_ENABLED === 'true'
   const app = await NestFactory.create<NestExpressApplication>(AppModule, createHttpAdapter(), {
+    ...HTTP_APP_OPTIONS,
     logger: isDevelopment ? ['debug', 'verbose', 'log', 'warn', 'error'] : ['error'],
   })
 

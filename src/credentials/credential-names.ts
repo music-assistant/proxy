@@ -83,6 +83,10 @@ export const DENIED_QUERY_PARAMS: string[] = [
  * was carrying credentials straight into the request log.
  */
 export const DENIED_CLIENT_HEADERS: string[] = [
+  // Stays refused even though the proxy now has its own bearer token: the
+  // guard CONSUMES a valid proxy token (deletes the header) before this list
+  // is checked, and answers any other Authorization itself (400, naming it).
+  // So a value here is never ours, and no exception is ever added.
   'authorization',
   'proxy-authorization',
   'x-api-key',

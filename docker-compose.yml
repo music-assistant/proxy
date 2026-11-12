@@ -118,6 +118,10 @@ services:
       BUDGET_BURST_WINDOW_SECONDS: ${BUDGET_BURST_WINDOW_SECONDS:-600}
       BUDGET_BLOCK_SECONDS: ${BUDGET_BLOCK_SECONDS:-600}
       IP_HASH_SALT: ${IP_HASH_SALT:-}
+      # nginx on the host reaches this container through the published port, so
+      # the peer is the Docker bridge gateway, not loopback: trust the private
+      # ranges too, or every client would share one address limit.
+      TRUST_PROXY: ${TRUST_PROXY:-loopback, uniquelocal}
       PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
       # Forwarded so the documented settings take effect. The defaults are the
       # app's own; an empty value would fail LOG_LEVEL's validation at boot.

@@ -63,6 +63,12 @@ describe('classifyDatabaseError', (): void => {
     expect(classifyDatabaseError(error)).toBeUndefined()
   })
 
+  it("classifies the repository's own errors, even without a code", (): void => {
+    expect(classifyDatabaseError(new DatabaseUnavailableError())).toBe('unavailable')
+    expect(classifyDatabaseError(new DatabaseOverloadedError())).toBe('overloaded')
+    expect(isDatabaseUnavailable(new DatabaseUnavailableError())).toBe(true)
+  })
+
   it('does not classify a non-object value', (): void => {
     expect(classifyDatabaseError('ECONNREFUSED')).toBeUndefined()
     expect(classifyDatabaseError(undefined)).toBeUndefined()

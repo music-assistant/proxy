@@ -27,6 +27,12 @@ export interface NewRegistration {
   createdAt?: Date
 }
 
+/** Where a read goes. */
+export interface FindOptions {
+  /** Read the primary instead of the replica. */
+  primary?: boolean
+}
+
 /** One `last_seen_at` update. */
 export interface LastSeen {
   clientId: string
@@ -51,11 +57,20 @@ export interface RegistrationsRepository {
   insertIfAbsent(registration: NewRegistration): Promise<boolean>
 
   /**
-   * Looks up one registration, on the replica.
+   * Looks up one registration, on the replica unless the primary is asked for.
    * @param clientId - The key thumbprint.
+   * @param options - `primary: true` reads the primary, for a row the replica
+   *   may not have yet, such as one written moments ago.
    * @returns The registration, or undefined when there is none.
    */
-  findByClientId(clientId: string): Promise<Registration | undefined>
+  findByClientId(clientId: string, options?: FindOptions): Promise<Registration | undefined>
+
+  /**
+   * Checks that the primary answers (`select 1`). Feeds the outage clock,
+   * which must follow the primary: replica reads can succeed while it is down.
+   * @returns Nothing; throws like every other method when it does not answer.
+   */
+  pingPrimary(): Promise<void>
 
   /**
    * Lists every revoked client id, on the replica.

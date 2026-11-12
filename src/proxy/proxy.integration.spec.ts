@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config'
 import request from 'supertest'
 import RedisMock from 'ioredis-mock'
 import { createTestApp } from '../../test/app-factory.js'
+import { authedRequest, bearer } from '../../test/auth-helper.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { CachedEntry } from './proxy.models.js'
@@ -127,23 +128,26 @@ async function rawGet(target: INestApplication, path: string): Promise<RawRespon
 
   try {
     return await new Promise<RawResponse>((resolve, reject): void => {
-      const req = http.request({ host: '127.0.0.1', port, path, method: 'GET' }, (res): void => {
-        const chunks: Buffer[] = []
-        res.on('data', (chunk: Buffer): void => {
-          chunks.push(chunk)
-        })
-        res.on('end', (): void => {
-          const headers: Record<string, string> = {}
-          for (const [name, value] of Object.entries(res.headers)) {
-            headers[name] = Array.isArray(value) ? value.join(', ') : (value ?? '')
-          }
-          resolve({
-            status: res.statusCode ?? 0,
-            text: Buffer.concat(chunks).toString('utf8'),
-            headers,
+      const req = http.request(
+        { host: '127.0.0.1', port, path, method: 'GET', headers: { authorization: bearer() } },
+        (res): void => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer): void => {
+            chunks.push(chunk)
           })
-        })
-      })
+          res.on('end', (): void => {
+            const headers: Record<string, string> = {}
+            for (const [name, value] of Object.entries(res.headers)) {
+              headers[name] = Array.isArray(value) ? value.join(', ') : (value ?? '')
+            }
+            resolve({
+              status: res.statusCode ?? 0,
+              text: Buffer.concat(chunks).toString('utf8'),
+              headers,
+            })
+          })
+        },
+      )
       req.on('error', reject)
       req.end()
     })
@@ -156,6 +160,8 @@ async function rawGet(target: INestApplication, path: string): Promise<RawRespon
 
 describe('Proxy integration', (): void => {
   let app: INestApplication
+  // Every /v1 request carries a valid proxy token: the guard refuses anything else.
+  const api = (): ReturnType<typeof authedRequest> => authedRequest(app)
   let redis: InstanceType<typeof RedisMock>
   const upstream = new MockUpstream()
 
@@ -186,12 +192,12 @@ describe('Proxy integration', (): void => {
       (): MockReply => json(body),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=x&track=y')
+    const first = await api().get('/v1/lrclib/api/get?artist=x&track=y')
     expect(first.status).toBe(200)
     expect(first.headers['x-cache']).toBe('MISS')
     expect(first.body).toEqual(body)
 
-    const second = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=x&track=y')
+    const second = await api().get('/v1/lrclib/api/get?artist=x&track=y')
     expect(second.status).toBe(200)
     expect(second.headers['x-cache']).toBe('HIT')
     expect(second.body).toEqual(first.body)
@@ -218,18 +224,12 @@ describe('Proxy integration', (): void => {
       res.on('end', (): void => cb(null, Buffer.concat(chunks)))
     }
 
-    const first = await request(app.getHttpServer())
-      .get('/v1/itunes/artwork/1.png')
-      .buffer(true)
-      .parse(parseBuffer)
+    const first = await api().get('/v1/itunes/artwork/1.png').buffer(true).parse(parseBuffer)
     expect(first.status).toBe(200)
     expect(first.headers['x-cache']).toBe('MISS')
     expect(Buffer.compare(first.body as Buffer, PNG_BYTES)).toBe(0)
 
-    const second = await request(app.getHttpServer())
-      .get('/v1/itunes/artwork/1.png')
-      .buffer(true)
-      .parse(parseBuffer)
+    const second = await api().get('/v1/itunes/artwork/1.png').buffer(true).parse(parseBuffer)
     expect(second.status).toBe(200)
     expect(second.headers['x-cache']).toBe('HIT')
     expect(Buffer.compare(second.body as Buffer, PNG_BYTES)).toBe(0)
@@ -245,7 +245,7 @@ describe('Proxy integration', (): void => {
 
     const responses = await Promise.all(
       Array.from({ length: 5 }, (): request.Test =>
-        request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=a&track=b'),
+        api().get('/v1/lrclib/api/get?artist=a&track=b'),
       ),
     )
 
@@ -275,7 +275,7 @@ describe('Proxy integration', (): void => {
     const before = coalescedForLrclib()
     const responses = await Promise.all(
       Array.from({ length: 8 }, (): request.Test =>
-        request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=coalesce&track=metric'),
+        api().get('/v1/lrclib/api/get?artist=coalesce&track=metric'),
       ),
     )
 
@@ -292,7 +292,7 @@ describe('Proxy integration', (): void => {
   })
 
   it('d. rejects a non-allowlisted provider with 404 and no upstream call', async (): Promise<void> => {
-    const res = await request(app.getHttpServer()).get('/v1/evilhost/whatever')
+    const res = await api().get('/v1/evilhost/whatever')
     expect(res.status).toBe(404)
     expect(upstream.calls.length).toBe(0)
   })
@@ -303,9 +303,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ ok: true }),
     )
 
-    const first = await request(app.getHttpServer()).get(
-      '/v1/fanarttv/v3/music/ba853904-ae25-4ebb-89d6-c44cfbd71bd2',
-    )
+    const first = await api().get('/v1/fanarttv/v3/music/ba853904-ae25-4ebb-89d6-c44cfbd71bd2')
     expect(first.status).toBe(200)
     expect(first.headers['x-cache']).toBe('MISS')
 
@@ -317,9 +315,7 @@ describe('Proxy integration', (): void => {
     expect(call!.headers['user-agent']).toBe('MAP-Test/1.0')
 
     // api_key is excluded from the cache key, so the same logical request is a HIT.
-    const second = await request(app.getHttpServer()).get(
-      '/v1/fanarttv/v3/music/ba853904-ae25-4ebb-89d6-c44cfbd71bd2',
-    )
+    const second = await api().get('/v1/fanarttv/v3/music/ba853904-ae25-4ebb-89d6-c44cfbd71bd2')
     expect(second.status).toBe(200)
     expect(second.headers['x-cache']).toBe('HIT')
     expect(upstream.countForHost('webservice.fanart.tv')).toBe(1)
@@ -335,7 +331,7 @@ describe('Proxy integration', (): void => {
     // alongside the real key while being dropped from the cache key, so the
     // attacker-influenced response was cached and replayed fleet-wide. It is
     // now refused outright, and nothing of the client's reaches Redis.
-    const variant = await request(app.getHttpServer()).get(
+    const variant = await api().get(
       '/v1/fanarttv/v3/music/ba853904-ae25-4ebb-89d6-c44cfbd71bd2?API_KEY=ATTACKER',
     )
     expect(variant.status).toBe(400)
@@ -355,14 +351,14 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ lyrics: 'slash' }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/lrclib/api//get?artist=s&track=t')
+    const first = await api().get('/v1/lrclib/api//get?artist=s&track=t')
     expect(first.status).toBe(200)
     expect(first.headers['x-cache']).toBe('MISS')
 
     // The fetched URL uses the same normalized path the cache key was built from.
     expect(new URL(upstream.calls[0].url).pathname).toBe('/api/get')
 
-    const second = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=s&track=t')
+    const second = await api().get('/v1/lrclib/api/get?artist=s&track=t')
     expect(second.status).toBe(200)
     expect(second.headers['x-cache']).toBe('HIT')
     expect(upstream.countForHost('lrclib.net')).toBe(1)
@@ -378,12 +374,12 @@ describe('Proxy integration', (): void => {
     // reaches it as `api/search`. Both fetch the identical upstream URL, so a
     // key builder that kept the leading slash split one resource across two
     // entries and doubled the upstream traffic.
-    const doubled = await request(app.getHttpServer()).get('/v1/lrclib//api//search?track_name=x')
+    const doubled = await api().get('/v1/lrclib//api//search?track_name=x')
     expect(doubled.status).toBe(200)
     expect(doubled.headers['x-cache']).toBe('MISS')
     expect(new URL(upstream.calls[0].url).pathname).toBe('/api/search')
 
-    const plain = await request(app.getHttpServer()).get('/v1/lrclib/api/search?track_name=x')
+    const plain = await api().get('/v1/lrclib/api/search?track_name=x')
     expect(plain.status).toBe(200)
     expect(plain.headers['x-cache']).toBe('HIT')
 
@@ -401,11 +397,11 @@ describe('Proxy integration', (): void => {
       }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/tunein/Search.ashx?query=jazz')
+    const first = await api().get('/v1/tunein/Search.ashx?query=jazz')
     expect(first.status).toBe(200)
     expect(first.headers['x-cache']).toBe('MISS')
 
-    const second = await request(app.getHttpServer()).get('/v1/tunein/Search.ashx?query=jazz')
+    const second = await api().get('/v1/tunein/Search.ashx?query=jazz')
     expect(second.status).toBe(200)
     expect(second.headers['x-cache']).toBe('HIT')
   })
@@ -416,11 +412,11 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 404, body: 'not found' }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=missing')
+    const first = await api().get('/v1/lrclib/api/get?artist=missing')
     expect(first.status).toBe(404)
     expect(first.headers['x-cache']).toBe('MISS')
 
-    const second = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=missing')
+    const second = await api().get('/v1/lrclib/api/get?artist=missing')
     expect(second.status).toBe(404)
     expect(second.headers['x-cache']).toBe('HIT')
 
@@ -433,12 +429,12 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '30' } }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=ratelimited')
+    const first = await api().get('/v1/lrclib/api/get?artist=ratelimited')
     expect(first.status).toBe(429)
     expect(first.headers['retry-after']).toBe('30')
     expect(first.headers['x-cache']).toBe('MISS')
 
-    const second = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=ratelimited')
+    const second = await api().get('/v1/lrclib/api/get?artist=ratelimited')
     expect(second.status).toBe(429)
     expect(second.headers['x-cache']).toBe('MISS')
 
@@ -452,13 +448,11 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ lyrics: 'shared' }),
     )
 
-    const get = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=head&track=share')
+    const get = await api().get('/v1/lrclib/api/get?artist=head&track=share')
     expect(get.status).toBe(200)
     expect(get.headers['x-cache']).toBe('MISS')
 
-    const head = await request(app.getHttpServer()).head(
-      '/v1/lrclib/api/get?artist=head&track=share',
-    )
+    const head = await api().head('/v1/lrclib/api/get?artist=head&track=share')
     expect(head.status).toBe(200)
     expect(head.headers['x-cache']).toBe('HIT')
     expect(Number(head.headers['content-length'])).toBeGreaterThan(0)
@@ -485,20 +479,20 @@ describe('Proxy integration', (): void => {
       (): MockReply => json(body),
     )
 
-    const head = await request(app.getHttpServer()).head('/v1/lrclib/api/get?artist=hf&track=t')
+    const head = await api().head('/v1/lrclib/api/get?artist=hf&track=t')
     expect(head.status).toBe(200)
     expect(head.headers['x-cache']).toBe('MISS')
     // Fetched, returned, dropped: nothing was written under the shared key.
     expect((await redis.keys('mapx:v2:*')).length).toBe(0)
 
-    const get = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=hf&track=t')
+    const get = await api().get('/v1/lrclib/api/get?artist=hf&track=t')
     expect(get.status).toBe(200)
     expect(get.headers['x-cache']).toBe('MISS')
     expect(get.body).toEqual(body)
     expect(Number(get.headers['content-length'])).toBeGreaterThan(0)
 
     // The GET is what populates the shared entry, and it serves the real body.
-    const again = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=hf&track=t')
+    const again = await api().get('/v1/lrclib/api/get?artist=hf&track=t')
     expect(again.headers['x-cache']).toBe('HIT')
     expect(again.body).toEqual(body)
 
@@ -513,11 +507,11 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ lyrics: 'etag' }),
     )
 
-    const get = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=etag&track=t')
+    const get = await api().get('/v1/lrclib/api/get?artist=etag&track=t')
     expect(get.status).toBe(200)
     expect(get.headers['etag']).toBeDefined()
 
-    const head = await request(app.getHttpServer()).head('/v1/lrclib/api/get?artist=etag&track=t')
+    const head = await api().head('/v1/lrclib/api/get?artist=etag&track=t')
     expect(head.status).toBe(200)
     expect(head.headers['x-cache']).toBe('HIT')
     // The HEAD path ends via res.end(), which skips the ETag res.send()
@@ -533,9 +527,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ lyrics: 'nope' }),
     )
 
-    const res = await request(app.getHttpServer()).get(
-      '/v1/lrclib/api/get?track=x&api_key=CLIENTSECRET&api_sig=CLIENTSIG',
-    )
+    const res = await api().get('/v1/lrclib/api/get?track=x&api_key=CLIENTSECRET&api_sig=CLIENTSIG')
     expect(res.status).toBe(400)
     // The offending names help a developer; the values are theirs and are not
     // echoed back, logged or stored.
@@ -565,7 +557,7 @@ describe('Proxy integration', (): void => {
     ]
 
     for (const nearMiss of nearMisses) {
-      const res = await request(app.getHttpServer()).get(
+      const res = await api().get(
         `/v1/lastfm/2.0/?method=artist.getinfo&artist=cher&format=json&${nearMiss}`,
       )
       expect(res.status).toBe(400)
@@ -594,7 +586,7 @@ describe('Proxy integration', (): void => {
       'api_key%2520=FINALTOKEN_DOT',
       'api_key;=FINALTOKEN_DOT',
     ]) {
-      const res = await request(app.getHttpServer()).get(
+      const res = await api().get(
         `/v1/lastfm/2.0/?method=artist.getinfo&artist=cher&format=json&${nearMiss}`,
       )
       expect(res.status).toBe(400)
@@ -613,7 +605,7 @@ describe('Proxy integration', (): void => {
 
     // The other half of the fold: names nobody would call credential material
     // must still get through, and reach the upstream unchanged.
-    const res = await request(app.getHttpServer()).get(
+    const res = await api().get(
       '/v1/lrclib/api/search?track_name=a&artist_name=b&album=c&q=d&term=e&entity=f&limit=1' +
         '&format=json&method=x&chan=y&fingerprint=z&duration=2&meta=m&rows=3&output=json',
     )
@@ -635,7 +627,7 @@ describe('Proxy integration', (): void => {
     // The v2 surface, not v1: v1 spells a key at a fixed position in the path
     // and is refused outright now (see P1 below), so the only way a secret can
     // still reach the path is a caller writing one into an ordinary segment.
-    const res = await request(app.getHttpServer()).get(
+    const res = await api().get(
       '/v1/theaudiodb/api/v2/json/search/theaudiodbsecretvalue?s=coldplay',
     )
     expect(res.status).toBe(200)
@@ -650,7 +642,7 @@ describe('Proxy integration', (): void => {
     expect(await redis.hget(keys[0], 'upstream')).not.toContain('theaudiodbsecretvalue')
     expect(await redis.hget(keys[0], 'canon')).not.toContain('theaudiodbsecretvalue')
 
-    const second = await request(app.getHttpServer()).get(
+    const second = await api().get(
       '/v1/theaudiodb/api/v2/json/search/theaudiodbsecretvalue?s=coldplay',
     )
     expect(second.headers['x-cache']).toBe('HIT')
@@ -667,7 +659,7 @@ describe('Proxy integration', (): void => {
       }),
     )
 
-    const res = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/errorbody')
+    const res = await api().get('/v1/fanarttv/v3/music/errorbody')
     expect(res.status).toBe(500)
     expect(res.text).not.toContain('testfanartkey')
     expect(res.body).toEqual({ error: 'Upstream request failed' })
@@ -679,7 +671,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 500, body: 'upstream exploded' }),
     )
 
-    const res = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=boom')
+    const res = await api().get('/v1/lrclib/api/get?artist=boom')
     expect(res.status).toBe(500)
     expect(res.text).toBe('upstream exploded')
   })
@@ -694,7 +686,7 @@ describe('Proxy integration', (): void => {
       }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/authstate')
+    const first = await api().get('/v1/fanarttv/v3/music/authstate')
     // 401/403 would tell a client whether our key is missing, valid, revoked or
     // throttled. The proxy answers with its own failure instead.
     expect(first.status).toBe(502)
@@ -702,7 +694,7 @@ describe('Proxy integration', (): void => {
     expect(first.text).not.toContain('testfanartkey')
     expect(first.headers['www-authenticate']).toBeUndefined()
 
-    const second = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/authstate')
+    const second = await api().get('/v1/fanarttv/v3/music/authstate')
     expect(second.status).toBe(502)
     // Never cached: credential state can change at any moment.
     expect(upstream.countForHost('webservice.fanart.tv')).toBe(2)
@@ -715,7 +707,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 401, body: 'client problem' }),
     )
 
-    const res = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=unauth')
+    const res = await api().get('/v1/lrclib/api/get?artist=unauth')
     expect(res.status).toBe(401)
     expect(res.text).toBe('client problem')
   })
@@ -731,11 +723,9 @@ describe('Proxy integration', (): void => {
     // range at a time. Refused with the shared 404 rather than a 400 naming the
     // reason: this check is only reachable once the provider resolved, so a
     // distinct answer here reported that fanart.tv's key is configured (P2).
-    const unknown = await request(app.getHttpServer()).get('/v1/evilhost/whatever')
+    const unknown = await api().get('/v1/evilhost/whatever')
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const res = await request(app.getHttpServer())
-        .get('/v1/fanarttv/v3/music/rangebypass')
-        .set('Range', 'bytes=0-99')
+      const res = await api().get('/v1/fanarttv/v3/music/rangebypass').set('Range', 'bytes=0-99')
       expect(res.status).toBe(404)
       expect(res.text).toBe(unknown.text)
     }
@@ -752,9 +742,7 @@ describe('Proxy integration', (): void => {
       }),
     )
 
-    const res = await request(app.getHttpServer())
-      .get('/v1/itunes/preview/1.mp3')
-      .set('Range', 'bytes=0-6')
+    const res = await api().get('/v1/itunes/preview/1.mp3').set('Range', 'bytes=0-6')
     expect(res.status).toBe(206)
     expect(res.headers['x-cache']).toBe('BYPASS')
     expect(upstream.countForHost('itunes.apple.com')).toBe(1)
@@ -770,9 +758,7 @@ describe('Proxy integration', (): void => {
       }),
     )
 
-    const ranged = await request(app.getHttpServer())
-      .get('/v1/itunes/preview/2.mp3')
-      .set('Range', 'bytes=0-6')
+    const ranged = await api().get('/v1/itunes/preview/2.mp3').set('Range', 'bytes=0-6')
     expect(ranged.status).toBe(206)
     // The reported symptom was a 206 with Content-Length 0 on an upstream that
     // honours ranges, while a direct fetch returned the real bytes.
@@ -785,7 +771,7 @@ describe('Proxy integration', (): void => {
 
     // identity is a bot-like signal some WAFs answer with 426, so the exception
     // must stay on the range path.
-    const plain = await request(app.getHttpServer()).get('/v1/itunes/search?term=x')
+    const plain = await api().get('/v1/itunes/search?term=x')
     expect(plain.status).toBe(206)
     expect(upstream.calls[1].headers['accept-encoding']).toBe('gzip, deflate, br')
   })
@@ -796,7 +782,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '30' } }),
     )
 
-    const res = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/throttled')
+    const res = await api().get('/v1/fanarttv/v3/music/throttled')
     expect(res.status).toBe(429)
     // Retry-After on a shared key reports how close OUR quota is to its limit.
     expect(res.headers['retry-after']).toBeUndefined()
@@ -808,14 +794,12 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ artist: {} }),
     )
 
-    const allowed = await request(app.getHttpServer()).get(
-      '/v1/lastfm/2.0/?method=artist.getinfo&artist=x',
-    )
+    const allowed = await api().get('/v1/lastfm/2.0/?method=artist.getinfo&artist=x')
     expect(allowed.status).toBe(200)
     expect(new URL(upstream.calls[0].url).searchParams.get('api_key')).toBe('lastfmsecretvalue')
 
     // 404 rather than 403: a 403 would confirm the path exists upstream.
-    const refused = await request(app.getHttpServer()).get('/v1/lastfm/somewhere/else')
+    const refused = await api().get('/v1/lastfm/somewhere/else')
     expect(refused.status).toBe(404)
     expect(upstream.countForHost('ws.audioscrobbler.com')).toBe(1)
   })
@@ -830,13 +814,11 @@ describe('Proxy integration', (): void => {
     // path check is only reachable once the secret is configured, so a distinct
     // rejection there told an outsider the Apple token was set while an
     // unconfigured provider answered 'Unknown provider'.
-    const allowed = await request(app.getHttpServer()).get('/v1/applemusic/v1/catalog/us/artists/1')
+    const allowed = await api().get('/v1/applemusic/v1/catalog/us/artists/1')
     expect(allowed.status).toBe(200)
 
-    const refusedPath = await request(app.getHttpServer()).get(
-      '/v1/applemusic/v1/me/library/albums',
-    )
-    const unknown = await request(app.getHttpServer()).get('/v1/evilhost/whatever')
+    const refusedPath = await api().get('/v1/applemusic/v1/me/library/albums')
+    const unknown = await api().get('/v1/evilhost/whatever')
 
     expect(refusedPath.status).toBe(404)
     expect(refusedPath.status).toBe(unknown.status)
@@ -848,13 +830,9 @@ describe('Proxy integration', (): void => {
   })
 
   it('p. H8/D4: refuses an unconfigured provider and a disallowed path exactly like an unknown one', async (): Promise<void> => {
-    const unconfigured = await request(app.getHttpServer()).get(
-      '/v1/qobuz/api.json/0.2/album/get?album_id=1',
-    )
-    const refusedPath = await request(app.getHttpServer()).get(
-      '/v1/applemusic/v1/me/library/albums',
-    )
-    const unknown = await request(app.getHttpServer()).get('/v1/evilhost/whatever')
+    const unconfigured = await api().get('/v1/qobuz/api.json/0.2/album/get?album_id=1')
+    const refusedPath = await api().get('/v1/applemusic/v1/me/library/albums')
+    const unknown = await api().get('/v1/evilhost/whatever')
 
     expect(unconfigured.status).toBe(404)
     // Byte-identical to the unknown-provider answer: an outsider cannot probe
@@ -872,7 +850,7 @@ describe('Proxy integration', (): void => {
     // `@Param('provider')` arrives decoded while originalUrl does not, so the
     // split marker was unfindable and the request proceeded with an empty path
     // AND query, fetching the provider's bare base URL.
-    const res = await request(app.getHttpServer()).get('/v1/lrc%6cib/api/get?artist=z')
+    const res = await api().get('/v1/lrc%6cib/api/get?artist=z')
     expect(res.status).toBe(400)
     expect(upstream.calls.length).toBe(0)
   })
@@ -938,9 +916,9 @@ describe('Proxy integration', (): void => {
     // fetched upstream and came back as the 35-byte generic error while an
     // unknown provider came back as the 67-byte shared refusal. The length of
     // the answer was the oracle.
-    const unknown = await request(app.getHttpServer()).get('/v1/evilhost/nope/here')
-    const theaudiodb = await request(app.getHttpServer()).get('/v1/theaudiodb/nope/here')
-    const fanarttv = await request(app.getHttpServer()).get('/v1/fanarttv/nope/here')
+    const unknown = await api().get('/v1/evilhost/nope/here')
+    const theaudiodb = await api().get('/v1/theaudiodb/nope/here')
+    const fanarttv = await api().get('/v1/fanarttv/nope/here')
 
     expect(theaudiodb.status).toBe(404)
     expect(theaudiodb.text).toBe(unknown.text)
@@ -968,7 +946,7 @@ describe('Proxy integration', (): void => {
     } as typeof originalError
 
     try {
-      const res = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/straddle')
+      const res = await api().get('/v1/fanarttv/v3/music/straddle')
       expect(res.status).toBe(502)
     } finally {
       Logger.prototype.error = originalError
@@ -1020,7 +998,7 @@ describe('Proxy integration', (): void => {
     // The rule is one declared position on one provider, not a guess about what
     // a key looks like: v2 takes the injected header, and its path segments are
     // ordinary opaque ids that must keep working.
-    const res = await request(app.getHttpServer()).get('/v1/theaudiodb/api/v2/json/artist/112024')
+    const res = await api().get('/v1/theaudiodb/api/v2/json/artist/112024')
     expect(res.status).toBe(200)
     expect(upstream.calls[0].headers['x-api-key']).toBe('theaudiodbsecretvalue')
   })
@@ -1059,13 +1037,9 @@ describe('Proxy integration', (): void => {
     // a provider at all. The guard used to run only after the provider
     // resolved, so the first answered 400 and the other two 404: one request
     // told a configured provider from an unconfigured one.
-    const configured = await request(app.getHttpServer()).get('/v1/lastfm/2.0/?api_key=CLIENTKEY')
-    const unconfigured = await request(app.getHttpServer()).get(
-      '/v1/qobuz/api.json/0.2/album/get?api_key=CLIENTKEY',
-    )
-    const unknown = await request(app.getHttpServer()).get(
-      '/v1/evilhost/whatever?api_key=CLIENTKEY',
-    )
+    const configured = await api().get('/v1/lastfm/2.0/?api_key=CLIENTKEY')
+    const unconfigured = await api().get('/v1/qobuz/api.json/0.2/album/get?api_key=CLIENTKEY')
+    const unknown = await api().get('/v1/evilhost/whatever?api_key=CLIENTKEY')
 
     expect(configured.status).toBe(400)
     expect(unconfigured.status).toBe(configured.status)
@@ -1088,13 +1062,10 @@ describe('Proxy integration', (): void => {
 
     // Positive control: lastfm really does resolve, so the refusal below is the
     // Range check and not a missing credential.
-    const served = await request(app.getHttpServer()).get(
-      '/v1/lastfm/2.0/?method=artist.getinfo&artist=range',
-    )
+    const served = await api().get('/v1/lastfm/2.0/?method=artist.getinfo&artist=range')
     expect(served.status).toBe(200)
 
-    const ranged = (path: string): request.Test =>
-      request(app.getHttpServer()).get(path).set('Range', 'bytes=0-1')
+    const ranged = (path: string): request.Test => api().get(path).set('Range', 'bytes=0-1')
 
     const configured = await ranged('/v1/lastfm/2.0/?method=artist.getinfo&artist=range')
     const unconfigured = await ranged('/v1/qobuz/api.json/0.2/album/get')
@@ -1145,12 +1116,12 @@ describe('Proxy integration', (): void => {
         : originalGet(key)) as typeof config.get
 
     try {
-      const first = await request(app.getHttpServer()).get('/v1/archive/metadata/toolarge')
+      const first = await api().get('/v1/archive/metadata/toolarge')
       expect(first.status).toBe(404)
       expect(first.headers['x-cache']).toBe('MISS')
       expect((await redis.keys('mapx:v2:*')).length).toBe(0)
 
-      const second = await request(app.getHttpServer()).get('/v1/archive/metadata/toolarge')
+      const second = await api().get('/v1/archive/metadata/toolarge')
       expect(second.headers['x-cache']).toBe('MISS')
       expect(upstream.countForHost('archive.org')).toBe(2)
 
@@ -1162,13 +1133,13 @@ describe('Proxy integration', (): void => {
         (u): boolean => u.hostname === 'archive.org',
         (): MockReply => ({ status: 404, body: 'small', headers: { 'content-type': 'text/html' } }),
       )
-      const warm = await request(app.getHttpServer()).get('/v1/archive/metadata/small')
+      const warm = await api().get('/v1/archive/metadata/small')
       expect([warm.status, warm.headers['x-cache'], upstream.countForHost('archive.org')]).toEqual([
         404,
         'MISS',
         1,
       ])
-      const cached = await request(app.getHttpServer()).get('/v1/archive/metadata/small')
+      const cached = await api().get('/v1/archive/metadata/small')
       expect(cached.headers['x-cache']).toBe('HIT')
     } finally {
       config.get = originalGet as typeof config.get
@@ -1188,11 +1159,11 @@ describe('Proxy integration', (): void => {
       }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=nostore')
+    const first = await api().get('/v1/lrclib/api/get?artist=nostore')
     expect(first.status).toBe(404)
     expect((await redis.keys('mapx:v2:*')).length).toBe(0)
 
-    const second = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=nostore')
+    const second = await api().get('/v1/lrclib/api/get?artist=nostore')
     expect(second.status).toBe(404)
     expect(second.headers['x-cache']).toBe('MISS')
     expect(upstream.countForHost('lrclib.net')).toBe(2)
@@ -1211,15 +1182,15 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 404, body: 'nope' }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/nostore')
+    const first = await api().get('/v1/fanarttv/v3/music/nostore')
     expect(first.status).toBe(404)
-    const second = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/nostore')
+    const second = await api().get('/v1/fanarttv/v3/music/nostore')
     expect(second.headers['x-cache']).toBe('MISS')
 
     // The control: the same provider, the same status, no directive - cached.
-    const plain = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/storable')
+    const plain = await api().get('/v1/fanarttv/v3/music/storable')
     expect(plain.status).toBe(404)
-    const plainAgain = await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/storable')
+    const plainAgain = await api().get('/v1/fanarttv/v3/music/storable')
     expect(plainAgain.headers['x-cache']).toBe('HIT')
 
     expect(upstream.countForHost('webservice.fanart.tv')).toBe(3)
@@ -1231,9 +1202,9 @@ describe('Proxy integration', (): void => {
       (): MockReply => ({ status: 404, body: 'gone', headers: { 'cache-control': 'max-age=5' } }),
     )
 
-    const first = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=storable')
+    const first = await api().get('/v1/lrclib/api/get?artist=storable')
     expect(first.status).toBe(404)
-    const second = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=storable')
+    const second = await api().get('/v1/lrclib/api/get?artist=storable')
     expect(second.headers['x-cache']).toBe('HIT')
     expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
@@ -1251,7 +1222,7 @@ describe('Proxy integration', (): void => {
     // A HEAD miss is answered from an upstream HEAD, whose body is zero bytes by
     // design, so the generated `W/"0-47DEQpj..."` was a well-formed validator
     // for a resource that is neither empty nor that ETag.
-    const head = await request(app.getHttpServer()).head('/v1/lrclib/api/get?artist=headmiss')
+    const head = await api().head('/v1/lrclib/api/get?artist=headmiss')
     expect(head.status).toBe(200)
     expect(head.headers['x-cache']).toBe('MISS')
     expect(head.headers['etag']).toBeUndefined()
@@ -1261,8 +1232,8 @@ describe('Proxy integration', (): void => {
     expect(head.headers['transfer-encoding']).toBeUndefined()
 
     // Once a GET has stored the real representation, the HEAD describes it again.
-    const get = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=headmiss')
-    const cachedHead = await request(app.getHttpServer()).head('/v1/lrclib/api/get?artist=headmiss')
+    const get = await api().get('/v1/lrclib/api/get?artist=headmiss')
+    const cachedHead = await api().head('/v1/lrclib/api/get?artist=headmiss')
     expect(cachedHead.headers['x-cache']).toBe('HIT')
     expect(cachedHead.headers['etag']).toBe(get.headers['etag'])
     expect(Number(cachedHead.headers['content-length'])).toBe(Number(get.headers['content-length']))
@@ -1288,7 +1259,7 @@ describe('Proxy integration', (): void => {
 
     const cacheHeaders: string[] = []
     for (const variant of equivalent) {
-      const res = await request(app.getHttpServer())
+      const res = await api()
         .get('/v1/lrclib/api/get?artist=bounded')
         .set('Accept', variant.accept)
         .set('Accept-Language', variant.language)
@@ -1311,13 +1282,13 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ varies: true }),
     )
 
-    const asJson = await request(app.getHttpServer())
+    const asJson = await api()
       .get('/v1/lrclib/api/get?artist=varies')
       .set('Accept', 'application/json')
-    const asXml = await request(app.getHttpServer())
+    const asXml = await api()
       .get('/v1/lrclib/api/get?artist=varies')
       .set('Accept', 'application/xml')
-    const inGerman = await request(app.getHttpServer())
+    const inGerman = await api()
       .get('/v1/lrclib/api/get?artist=varies')
       .set('Accept', 'application/json')
       .set('Accept-Language', 'de-DE')
@@ -1343,7 +1314,7 @@ describe('Proxy integration', (): void => {
       return snapshot.providers['lrclib'] ?? { cacheHit: 0, coalesced: 0 }
     }
 
-    const populate = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=recheck')
+    const populate = await api().get('/v1/lrclib/api/get?artist=recheck')
     expect(populate.headers['x-cache']).toBe('MISS')
 
     // Forces the loader's post-queue re-check: the entry exists, but the lookup
@@ -1363,7 +1334,7 @@ describe('Proxy integration', (): void => {
     const before = counters()
     let res: request.Response
     try {
-      res = await request(app.getHttpServer()).get('/v1/lrclib/api/get?artist=recheck')
+      res = await api().get('/v1/lrclib/api/get?artist=recheck')
     } finally {
       cache.get = originalGet
     }
@@ -1412,7 +1383,7 @@ describe('Proxy integration', (): void => {
     const metrics = app.get(MetricsService)
     const before = (metrics.snapshot() as { totals: Record<string, number> }).totals.upstreamError
 
-    const res = await request(app.getHttpServer()).get('/v1/radiobrowser/json/stations/bytag/jazz')
+    const res = await api().get('/v1/radiobrowser/json/stations/bytag/jazz')
 
     expect(res.status).toBe(502)
     const after = (metrics.snapshot() as { totals: Record<string, number> }).totals.upstreamError
@@ -1485,10 +1456,10 @@ describe('Proxy integration', (): void => {
       (u): MockReply => json({ limit: u.searchParams.getAll('limit') }),
     )
 
-    const first = await request(app.getHttpServer()).get(
+    const first = await api().get(
       '/v1/radiobrowser/json/stations/search?name=jazz&limit=100&limit=1',
     )
-    const second = await request(app.getHttpServer()).get(
+    const second = await api().get(
       '/v1/radiobrowser/json/stations/search?limit=1&limit=100&name=jazz',
     )
 
@@ -1506,7 +1477,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ ok: true }),
     )
 
-    await request(app.getHttpServer()).get('/v1/lastfm/2.0/?method=artist.getinfo&artist=cher')
+    await api().get('/v1/lastfm/2.0/?method=artist.getinfo&artist=cher')
 
     const sent = new URL(upstream.calls[0].url)
     expect([...sent.searchParams.keys()][0]).toBe('api_key')
@@ -1530,7 +1501,7 @@ describe('Proxy integration', (): void => {
         }),
       )
 
-      await request(app.getHttpServer()).get('/v1/fanarttv/v3/music/some-mbid')
+      await api().get('/v1/fanarttv/v3/music/some-mbid')
 
       expect((await redis.keys('mapx:v2:*')).length).toBe(0)
     },
@@ -1544,9 +1515,7 @@ describe('Proxy integration', (): void => {
       (): MockReply => json({ ok: true }),
     )
 
-    const res = await request(app.getHttpServer()).get(
-      '/v1/theaudiodb/api/v1/xml/CALLERKEY789/search.php?s=x',
-    )
+    const res = await api().get('/v1/theaudiodb/api/v1/xml/CALLERKEY789/search.php?s=x')
 
     expect(res.status).toBe(404)
     expect(upstream.calls.length).toBe(0)

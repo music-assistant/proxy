@@ -4,6 +4,7 @@ import { KYSELY_PRIMARY, KYSELY_REPLICA, type ReadonlyDatabase } from './db.cons
 import { withAvailability } from './database-errors.js'
 import type { Database, RegistrationsTable } from './database.types.js'
 import type {
+  FindOptions,
   LastSeen,
   NewRegistration,
   Registration,
@@ -56,15 +57,21 @@ export class KyselyRegistrationsRepository implements RegistrationsRepository {
   }
 
   /** @inheritdoc */
-  async findByClientId(clientId: string): Promise<Registration | undefined> {
+  async findByClientId(clientId: string, options?: FindOptions): Promise<Registration | undefined> {
+    const source: ReadonlyDatabase = options?.primary === true ? this.primary : this.replica
     const row = await withAvailability(() =>
-      this.replica
+      source
         .selectFrom('registrations')
         .selectAll()
         .where('client_id', '=', clientId)
         .executeTakeFirst(),
     )
     return row === undefined ? undefined : toRegistration(row)
+  }
+
+  /** @inheritdoc */
+  async pingPrimary(): Promise<void> {
+    await withAvailability(() => sql`select 1`.execute(this.primary))
   }
 
   /** @inheritdoc */

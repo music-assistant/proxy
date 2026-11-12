@@ -23,7 +23,7 @@ export const TEST_AUTH_SIGNING_JWK = {
 /**
  * HMAC salt for hashed client addresses in the test suite.
  */
-export const TEST_IP_HASH_SALT = 'test-ip-hash-salt-value'
+export const TEST_IP_HASH_SALT = 'test-ip-hash-salt-value-of-32-plus-chars'
 
 /**
  * Shared env bootstrap for integration specs.

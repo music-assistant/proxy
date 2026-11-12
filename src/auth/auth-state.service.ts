@@ -1,0 +1,541 @@
+import {
+  Inject,
+  Injectable,
+  Logger,
+  type OnApplicationBootstrap,
+  type OnModuleDestroy,
+} from '@nestjs/common'
+import * as Sentry from '@sentry/nestjs'
+import type { Redis } from 'ioredis'
+import { randomUUID } from 'node:crypto'
+import { isDatabaseUnavailable } from '../db/database-errors.js'
+import type { PublicJwk } from '../db/database.types.js'
+import {
+  type LastSeen,
+  type NewRegistration,
+  REGISTRATIONS_REPOSITORY,
+  type RegistrationsRepository,
+} from '../db/registrations.repository.js'
+import { MetricsService } from '../metrics/metrics.service.js'
+import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
+import { describeRedisError } from '../redis/redis-errors.js'
+import { isEd25519PublicJwk } from './auth-key.service.js'
+
+/** State-store keys owned by auth. */
+export const AUTH_KEYS = {
+  revoked: 'auth:revoked',
+  lastSeen: 'auth:last_seen',
+  lastSeenWork: 'auth:last_seen:work',
+  pendingRegistrations: 'auth:pending_reg',
+  deadRegistrations: 'auth:pending_reg:dead',
+  flushLock: 'auth:flush:lock',
+  reconcileLock: 'auth:reconcile:lock',
+} as const
+
+/** How often the revoked set is re-read and queued registrations drained. */
+export const SYNC_INTERVAL_MS = 60_000
+
+/** How often `last_seen_at` is flushed to Postgres. */
+export const FLUSH_INTERVAL_MS = 3_600_000
+
+/** How long a Postgres outage lasts before it is reported at `error`. */
+export const OUTAGE_REPORT_AFTER_MS = 15 * 60_000
+
+/**
+ * The most registrations queued during one outage. The state store runs
+ * `noeviction`, so an unbounded queue would end in out-of-memory errors for
+ * every state the proxy keeps; past this, `/register` answers 503 instead.
+ */
+export const MAX_PENDING_REGISTRATIONS = 10_000
+
+/** How long a queued registration survives an outage that never ends. */
+const PENDING_TTL_SECONDS = 7 * 86_400
+
+/**
+ * Lock lifetimes: one worker flushes, one reconciles. Neither lock is
+ * released early; each expires. Releasing means deleting a key another worker
+ * may have taken over meanwhile, and both jobs are idempotent anyway.
+ */
+const FLUSH_LOCK_SECONDS = 300
+const RECONCILE_LOCK_SECONDS = 50
+
+/** SADD batch size when mirroring the revoked set. */
+const MIRROR_CHUNK = 1000
+
+/** HSCAN batch size when draining the registration queue. */
+const RECONCILE_BATCH = 100
+
+/** Raised when the registration queue is full. */
+export class PendingQueueFullError extends Error {
+  constructor() {
+    super('The registration queue is full')
+    this.name = 'PendingQueueFullError'
+  }
+}
+
+/** A registration queued in the state store while Postgres was down. */
+export interface PendingRegistration {
+  publicJwk: PublicJwk
+  softwareId: string | null
+  softwareVersion: string | null
+  ipHash: string | null
+  /** Epoch milliseconds. */
+  createdAt: number
+}
+
+/**
+ * Parses a queued registration, tolerating anything malformed: the key is
+ * re-checked as strictly as `/register` checked it.
+ * @param raw - The hash field's value.
+ * @returns The registration, or undefined when it cannot be read.
+ */
+export function parsePendingRegistration(
+  raw: string | null | undefined,
+): PendingRegistration | undefined {
+  if (raw === null || raw === undefined) {
+    return undefined
+  }
+  try {
+    const value = JSON.parse(raw) as Partial<PendingRegistration> | null
+    if (
+      value === null ||
+      typeof value !== 'object' ||
+      !Number.isSafeInteger(value.createdAt) ||
+      !isEd25519PublicJwk(value.publicJwk)
+    ) {
+      return undefined
+    }
+    return {
+      publicJwk: { kty: 'OKP', crv: 'Ed25519', x: value.publicJwk.x },
+      softwareId: typeof value.softwareId === 'string' ? value.softwareId : null,
+      softwareVersion: typeof value.softwareVersion === 'string' ? value.softwareVersion : null,
+      ipHash: typeof value.ipHash === 'string' ? value.ipHash : null,
+      createdAt: value.createdAt as number,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Auth's background state and its view of Postgres health.
+ *
+ * - **Revoked set**: re-read from the replica every minute into process memory
+ *   and mirrored to the state store, so a worker that boots during an outage
+ *   still learns it. `/token` consults it before the registration lookup and,
+ *   above all, on the fail-open path, which stays shut until the set has been
+ *   loaded once from either store.
+ * - **`last_seen_at`**: counted in the state store on every token, flushed to
+ *   Postgres hourly by whichever worker takes the lock.
+ * - **Queued registrations**: drained into Postgres once it answers again.
+ * - **Outage clock**: when the PRIMARY was first seen unreachable. Replica
+ *   results never touch it: a healthy replica must not hide a dead primary.
+ *   Past 15 minutes it is logged at `error` and sent to Sentry once per outage.
+ *
+ * Timers are `unref`'d and cleared on shutdown. Every tick is a public method,
+ * so specs drive them directly instead of waiting.
+ */
+@Injectable()
+export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy {
+  private readonly logger = new Logger(AuthStateService.name)
+  private revoked = new Set<string>()
+  private revokedLoaded = false
+  private outageStartedAt: number | undefined
+  private outageReported = false
+  private ticking = false
+  private readonly timers: NodeJS.Timeout[] = []
+
+  /** The clock; replaced in specs. */
+  now: () => number = Date.now
+
+  /** Sends the outage report to Sentry; replaced in specs. */
+  reportOutage: (message: string) => void = (message: string): void => {
+    Sentry.captureMessage(message, 'error')
+  }
+
+  constructor(
+    @Inject(REGISTRATIONS_REPOSITORY) private readonly repository: RegistrationsRepository,
+    @Inject(STATE_REDIS_CLIENT) private readonly redis: Redis,
+    metrics: MetricsService,
+  ) {
+    metrics.registerAuthGauge('postgresDownSeconds', (): number => this.postgresDownSeconds())
+  }
+
+  /** Starts the timers and runs the first sync without delaying boot. */
+  onApplicationBootstrap(): void {
+    void this.syncTick()
+    this.timers.push(
+      setInterval((): void => void this.syncTick(), SYNC_INTERVAL_MS).unref(),
+      setInterval((): void => void this.flushLastSeen(), FLUSH_INTERVAL_MS).unref(),
+    )
+  }
+
+  /** Stops the timers. */
+  onModuleDestroy(): void {
+    for (const timer of this.timers.splice(0)) {
+      clearInterval(timer)
+    }
+  }
+
+  /**
+   * How many timers are running; for the spec.
+   * @returns The count.
+   */
+  activeTimers(): number {
+    return this.timers.length
+  }
+
+  /**
+   * Whether a client is on the last known revoked set.
+   * @param clientId - The key thumbprint.
+   * @returns True when revoked.
+   */
+  isRevoked(clientId: string): boolean {
+    return this.revoked.has(clientId)
+  }
+
+  /**
+   * Whether the revoked set has been loaded at least once, from Postgres or
+   * from the mirror. Until it has, an empty set means "unknown", not "nobody
+   * is revoked", and the fail-open path must stay shut.
+   * @returns True once loaded.
+   */
+  revokedSetLoaded(): boolean {
+    return this.revokedLoaded
+  }
+
+  /**
+   * Records the outcome of a call to the PRIMARY, for the outage clock. Only
+   * an unreachable database counts; an overloaded one answered. Never call
+   * this for a replica read.
+   * @param error - The error, or undefined when the call succeeded.
+   */
+  noteDatabase(error?: unknown): void {
+    if (error === undefined || !isDatabaseUnavailable(error)) {
+      if (this.outageStartedAt !== undefined) {
+        this.logger.log('Postgres reachable again')
+      }
+      this.outageStartedAt = undefined
+      this.outageReported = false
+      return
+    }
+    const now = this.now()
+    this.outageStartedAt ??= now
+    if (!this.outageReported && now - this.outageStartedAt >= OUTAGE_REPORT_AFTER_MS) {
+      this.outageReported = true
+      const message = 'Postgres has been unreachable for over 15 minutes; auth is failing open'
+      this.logger.error(message)
+      this.reportOutage(message)
+    }
+  }
+
+  /**
+   * How long the primary has been unreachable.
+   * @returns Whole seconds, 0 when it is reachable.
+   */
+  postgresDownSeconds(): number {
+    return this.outageStartedAt === undefined
+      ? 0
+      : Math.max(0, Math.floor((this.now() - this.outageStartedAt) / 1000))
+  }
+
+  /**
+   * Counts a token issue for the hourly `last_seen_at` flush. Best effort.
+   * Only for clients known to be registered: a fail-open token must not add
+   * a field per self-generated key while Postgres is down.
+   * @param clientId - The key thumbprint.
+   */
+  async recordLastSeen(clientId: string): Promise<void> {
+    try {
+      await this.redis.hset(AUTH_KEYS.lastSeen, clientId, String(this.now()))
+    } catch (error) {
+      this.logger.debug(`last_seen not recorded: ${describeRedisError(error)}`)
+    }
+  }
+
+  /**
+   * Queues a registration while Postgres is down.
+   * @param clientId - The key thumbprint.
+   * @param registration - The row to write later.
+   * @returns The queued registration: this one when newly queued, or the one
+   *   already waiting. Throws PendingQueueFullError when the queue is full,
+   *   and the client's error when the state store is unreachable too.
+   */
+  async queueRegistration(
+    clientId: string,
+    registration: PendingRegistration,
+  ): Promise<{ created: boolean; registration: PendingRegistration }> {
+    const existing = parsePendingRegistration(
+      await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId),
+    )
+    if (existing !== undefined) {
+      return { created: false, registration: existing }
+    }
+    if ((await this.redis.hlen(AUTH_KEYS.pendingRegistrations)) >= MAX_PENDING_REGISTRATIONS) {
+      throw new PendingQueueFullError()
+    }
+    const added = await this.redis.hsetnx(
+      AUTH_KEYS.pendingRegistrations,
+      clientId,
+      JSON.stringify(registration),
+    )
+    await this.redis.expire(AUTH_KEYS.pendingRegistrations, PENDING_TTL_SECONDS)
+    if (added === 1) {
+      return { created: true, registration }
+    }
+    // Queued by another request between the read and the write.
+    const raced = parsePendingRegistration(
+      await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId),
+    )
+    return { created: false, registration: raced ?? registration }
+  }
+
+  /**
+   * Looks up a registration still waiting in the queue.
+   * @param clientId - The key thumbprint.
+   * @returns The queued registration, or undefined (also when the store is down).
+   */
+  async findQueuedRegistration(clientId: string): Promise<PendingRegistration | undefined> {
+    try {
+      return parsePendingRegistration(
+        await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId),
+      )
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * One sync tick: probe the primary (the outage clock), refresh the revoked
+   * set, drain the registration queue, and retry a deferred last_seen flush.
+   * A tick that is still running when the next is due is not overlapped: an
+   * older revoked set must never overwrite a newer one.
+   */
+  async syncTick(): Promise<void> {
+    if (this.ticking) {
+      return
+    }
+    this.ticking = true
+    try {
+      await this.probePrimary()
+      await this.syncRevoked()
+      await this.reconcilePending()
+      await this.retryDeferredFlush()
+    } finally {
+      this.ticking = false
+    }
+  }
+
+  /** Checks that the primary answers, for the outage clock. */
+  async probePrimary(): Promise<void> {
+    try {
+      await this.repository.pingPrimary()
+      this.noteDatabase()
+    } catch (error) {
+      this.noteDatabase(error)
+    }
+  }
+
+  /**
+   * Re-reads the revoked set from the replica and mirrors it to the state
+   * store. When the database cannot be read the last set is kept, and joined
+   * with the mirrored one, so a worker that booted during the outage still
+   * refuses revoked clients.
+   */
+  async syncRevoked(): Promise<void> {
+    let ids: string[]
+    try {
+      ids = await this.repository.listRevokedIds()
+    } catch {
+      this.logger.debug('Revoked set not refreshed from Postgres; using the mirror')
+      try {
+        const mirrored = await this.redis.smembers(AUTH_KEYS.revoked)
+        this.revoked = new Set([...this.revoked, ...mirrored])
+        this.revokedLoaded = true
+      } catch {
+        // Both stores down: keep what we have.
+      }
+      return
+    }
+
+    this.revoked = new Set(ids)
+    this.revokedLoaded = true
+    try {
+      await this.mirrorRevoked(ids)
+    } catch (error) {
+      this.logger.debug(`Revoked set not mirrored: ${describeRedisError(error)}`)
+    }
+  }
+
+  /**
+   * Replaces the mirrored set atomically: built under a temporary key, then
+   * renamed over the real one.
+   * @param ids - The revoked client ids.
+   */
+  private async mirrorRevoked(ids: string[]): Promise<void> {
+    if (ids.length === 0) {
+      await this.redis.del(AUTH_KEYS.revoked)
+      return
+    }
+    const temp = `${AUTH_KEYS.revoked}:tmp:${randomUUID()}`
+    try {
+      for (let start = 0; start < ids.length; start += MIRROR_CHUNK) {
+        await this.redis.sadd(temp, ...ids.slice(start, start + MIRROR_CHUNK))
+      }
+      await this.redis.rename(temp, AUTH_KEYS.revoked)
+    } catch (error) {
+      await this.redis.del(temp).catch((): undefined => undefined)
+      throw error
+    }
+  }
+
+  /**
+   * Flushes the counted `last_seen` times to Postgres, under a lock so one
+   * worker does it. The counts are moved to a work key first; if the write
+   * fails the work key stays and the next attempt retries it before taking
+   * new counts, so nothing is lost and nothing newer is overwritten by older.
+   * A failed write releases nothing: the next sync tick retries
+   * (`retryDeferredFlush`) once the lock expires.
+   */
+  async flushLastSeen(): Promise<void> {
+    try {
+      const locked = await this.redis.set(AUTH_KEYS.flushLock, '1', 'EX', FLUSH_LOCK_SECONDS, 'NX')
+      if (locked !== 'OK') {
+        return
+      }
+      if ((await this.redis.exists(AUTH_KEYS.lastSeenWork)) === 0) {
+        if ((await this.redis.exists(AUTH_KEYS.lastSeen)) === 0) {
+          return
+        }
+        await this.redis.rename(AUTH_KEYS.lastSeen, AUTH_KEYS.lastSeenWork)
+      }
+      const entries = await this.redis.hgetall(AUTH_KEYS.lastSeenWork)
+      const batch: LastSeen[] = []
+      for (const [clientId, value] of Object.entries(entries)) {
+        const ms = Number(value)
+        if (Number.isFinite(ms) && ms > 0) {
+          batch.push({ clientId, seenAt: new Date(ms) })
+        }
+      }
+      try {
+        await this.repository.touchLastSeen(batch)
+        this.noteDatabase()
+      } catch (error) {
+        this.noteDatabase(error)
+        this.logger.warn('last_seen flush deferred: Postgres did not take the batch')
+        return
+      }
+      await this.redis.del(AUTH_KEYS.lastSeenWork)
+    } catch (error) {
+      this.logger.debug(`last_seen flush skipped: ${describeRedisError(error)}`)
+    }
+  }
+
+  /**
+   * Retries a flush whose batch Postgres did not take, without waiting for
+   * the next hourly timer. Cheap when there is nothing deferred: one EXISTS.
+   */
+  private async retryDeferredFlush(): Promise<void> {
+    try {
+      if ((await this.redis.exists(AUTH_KEYS.lastSeenWork)) === 1) {
+        await this.flushLastSeen()
+      }
+    } catch {
+      // The state store is down; the next tick tries again.
+    }
+  }
+
+  /**
+   * Writes registrations queued during an outage, once the primary answers,
+   * in batches. Each is removed from the queue only after it is written;
+   * `insertIfAbsent` never touches an existing row, so a replay cannot clear a
+   * revocation. An entry that cannot be read, or that the database refuses
+   * for any reason other than being unreachable, is moved aside to a
+   * dead-letter hash so it cannot block the entries behind it.
+   */
+  async reconcilePending(): Promise<void> {
+    try {
+      if ((await this.redis.hlen(AUTH_KEYS.pendingRegistrations)) === 0) {
+        return
+      }
+      const locked = await this.redis.set(
+        AUTH_KEYS.reconcileLock,
+        '1',
+        'EX',
+        RECONCILE_LOCK_SECONDS,
+        'NX',
+      )
+      if (locked !== 'OK') {
+        return
+      }
+      let cursor = '0'
+      do {
+        const [next, flat] = await this.redis.hscan(
+          AUTH_KEYS.pendingRegistrations,
+          cursor,
+          'COUNT',
+          RECONCILE_BATCH,
+        )
+        cursor = next
+        for (let i = 0; i < flat.length; i += 2) {
+          if (!(await this.reconcileOne(flat[i], flat[i + 1]))) {
+            return
+          }
+        }
+      } while (cursor !== '0')
+    } catch (error) {
+      this.logger.debug(`Registration queue not drained: ${describeRedisError(error)}`)
+    }
+  }
+
+  /**
+   * Writes one queued registration.
+   * @param clientId - The hash field.
+   * @param raw - The hash value.
+   * @returns False when Postgres is unreachable and draining should stop.
+   */
+  private async reconcileOne(clientId: string, raw: string): Promise<boolean> {
+    const pending = parsePendingRegistration(raw)
+    if (pending === undefined) {
+      this.logger.warn('Dropped an unreadable queued registration (moved to the dead-letter hash)')
+      await this.deadLetter(clientId, raw)
+      return true
+    }
+    const row: NewRegistration = {
+      clientId,
+      publicJwk: pending.publicJwk,
+      softwareId: pending.softwareId,
+      softwareVersion: pending.softwareVersion,
+      ipHash: pending.ipHash,
+      createdAt: new Date(pending.createdAt),
+    }
+    try {
+      await this.repository.insertIfAbsent(row)
+      this.noteDatabase()
+    } catch (error) {
+      this.noteDatabase(error)
+      if (isDatabaseUnavailable(error)) {
+        return false
+      }
+      this.logger.warn(
+        'A queued registration was refused by Postgres (moved to the dead-letter hash)',
+      )
+      await this.deadLetter(clientId, raw)
+      return true
+    }
+    await this.redis.hdel(AUTH_KEYS.pendingRegistrations, clientId)
+    return true
+  }
+
+  /**
+   * Moves a queue entry to the dead-letter hash, which shares the queue's
+   * expiry so it cannot grow for ever either.
+   * @param clientId - The hash field.
+   * @param raw - The hash value.
+   */
+  private async deadLetter(clientId: string, raw: string): Promise<void> {
+    await this.redis.hset(AUTH_KEYS.deadRegistrations, clientId, raw)
+    await this.redis.expire(AUTH_KEYS.deadRegistrations, PENDING_TTL_SECONDS)
+    await this.redis.hdel(AUTH_KEYS.pendingRegistrations, clientId)
+  }
+}
