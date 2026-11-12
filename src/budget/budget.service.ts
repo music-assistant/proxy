@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
-import { BurstyRateLimiter, type RateLimiterRes } from 'rate-limiter-flexible'
+import type { RateLimiterRes } from 'rate-limiter-flexible'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { BudgetExhaustedException } from './budget-exhausted.exception.js'
@@ -51,16 +51,22 @@ function toRetryAfterSec(ms: number): number {
  * Charges each upstream miss to the client that leads it.
  *
  * Two fixed windows keyed by `client_id`: the sustained window is spent first,
- * the burst window only once it is exhausted (BurstyRateLimiter). When the
- * burst window is exhausted as well, its block starts, and the sustained window
- * is blocked for the same remaining time: otherwise a fresh sustained minute
- * would let the client keep spending through the block, and the `Retry-After`
- * the caller was given would be a lie in the other direction.
+ * the burst window only once it is exhausted (the order BurstyRateLimiter
+ * uses, driven here directly so the burst refusal itself is at hand). When
+ * the burst window is exhausted as well, its block starts, and the sustained
+ * window is blocked for the same remaining time: otherwise a fresh sustained
+ * minute would let the client keep spending through the block, and the
+ * `Retry-After` the caller was given would be a lie in the other direction.
+ *
+ * The wait comes from the burst limiter's own refusal, never from a later
+ * read: when the state store refuses writes but still serves reads (a full
+ * `noeviction` instance), the consume is answered by the insurance limiter
+ * and a read would find nothing. The sustained block goes through the same
+ * limiter, which hands a failed write to its insurance limiter in turn.
  */
 @Injectable()
 export class BudgetService {
   private readonly logger = new Logger(BudgetService.name)
-  private readonly limiter: BurstyRateLimiter
   /** Refused clients and when their refusal ends, in epoch ms (rememberRefusal). */
   private readonly refusedUntil = new Map<string, number>()
 
@@ -70,9 +76,7 @@ export class BudgetService {
   constructor(
     @Inject(BUDGET_LIMITERS) private readonly limiters: BudgetLimiters,
     private readonly metrics: MetricsService,
-  ) {
-    this.limiter = new BurstyRateLimiter(limiters.sustained, limiters.burst)
-  }
+  ) {}
 
   /**
    * Charges one miss.
@@ -94,23 +98,63 @@ export class BudgetService {
     }
 
     const points = cost * rampMultiplier(client.createdAt, now)
+    const { sustained, burst } = this.limiters
     try {
-      await this.limiter.consume(client.clientId, points)
-    } catch (rejection) {
-      if (!isLimiterRes(rejection)) {
-        // Neither the state store nor the insurance limiter answered, which the
-        // insurance limiter should make unreachable. The budget is abuse
-        // control, not access control, so the request goes ahead.
-        this.logger.warn('Budget limiter unavailable; miss not charged')
-        return 0
+      await sustained.consume(client.clientId, points)
+    } catch (sustainedRefusal) {
+      if (!isLimiterRes(sustainedRefusal)) {
+        return this.unlimited()
       }
-      this.metrics.budgetRejected(provider)
-      const waitMs = await this.waitAfterRefusal(client.clientId, rejection.msBeforeNext)
-      this.rememberRefusal(client.clientId, now + waitMs)
-      throw new BudgetExhaustedException(toRetryAfterSec(waitMs))
+      try {
+        await burst.consume(client.clientId, points)
+      } catch (burstRefusal) {
+        if (!isLimiterRes(burstRefusal)) {
+          return this.unlimited()
+        }
+        this.metrics.budgetRejected(provider)
+        // Over its points, the burst limiter reports the rest of its block.
+        const waitMs = burstRefusal.msBeforeNext
+        await this.blockSustained(client.clientId, sustainedRefusal.msBeforeNext, waitMs)
+        // From the time the wait was measured, not from before the round trips:
+        // the remembered refusal must not end before the Retry-After it sent.
+        this.rememberRefusal(client.clientId, this.now() + waitMs)
+        throw new BudgetExhaustedException(toRetryAfterSec(waitMs))
+      }
     }
     this.metrics.budgetCharged(provider, points)
     return points
+  }
+
+  /**
+   * Lets a miss through uncharged when a limiter answered with an error rather
+   * than a verdict. The insurance limiter should make this unreachable; the
+   * budget is abuse control, not access control, so the request goes ahead.
+   * @returns 0, the points charged.
+   */
+  private unlimited(): number {
+    this.logger.warn('Budget limiter unavailable; miss not charged')
+    return 0
+  }
+
+  /**
+   * Blocks the sustained window until the burst block ends, unless it already
+   * ends then. Once blocked, the sustained window ends with the burst block (to
+   * the second it was rounded up to), so later refusals during the block skip
+   * the write; the tolerance absorbs that rounding.
+   * @param key - The client id.
+   * @param sustainedMs - When the sustained window ends, as its refusal reported.
+   * @param blockMs - When the burst block ends.
+   * @returns Nothing; a failed block only costs the truthfulness of later waits.
+   */
+  private async blockSustained(key: string, sustainedMs: number, blockMs: number): Promise<void> {
+    if (sustainedMs >= blockMs - BLOCK_TOLERANCE_MS) {
+      return
+    }
+    try {
+      await this.limiters.sustained.block(key, toRetryAfterSec(blockMs))
+    } catch {
+      this.logger.warn('Could not block the sustained budget window')
+    }
   }
 
   /**
@@ -149,37 +193,5 @@ export class BudgetService {
    */
   rememberedRefusals(): number {
     return this.refusedUntil.size
-  }
-
-  /**
-   * Works out how long a refused client must wait, from the window that
-   * actually refused rather than the combined lower bound BurstyRateLimiter
-   * reports (the sooner of the two resets, which during a burst block is the
-   * sustained minute). When the burst window is over its points, the sustained
-   * window is blocked until the burst block ends, so the wait is the truth.
-   * @param key - The client id.
-   * @param combinedMs - BurstyRateLimiter's combined wait, the fallback.
-   * @returns The wait in milliseconds.
-   */
-  private async waitAfterRefusal(key: string, combinedMs: number): Promise<number> {
-    const { sustained, burst } = this.limiters
-    try {
-      const [sustainedRes, burstRes] = await Promise.all([sustained.get(key), burst.get(key)])
-      if (burstRes !== null && burstRes.consumedPoints > burst.points) {
-        const blockMs = burstRes.msBeforeNext
-        // Once blocked, the sustained window ends with the burst block (to the
-        // second it was rounded up to), so later refusals during the block skip
-        // the write; the tolerance absorbs that rounding.
-        if (sustainedRes === null || sustainedRes.msBeforeNext < blockMs - BLOCK_TOLERANCE_MS) {
-          await sustained.block(key, toRetryAfterSec(blockMs))
-        }
-        return blockMs
-      }
-      return sustainedRes?.msBeforeNext ?? combinedMs
-    } catch {
-      // The reads go to the same store (or insurance limiter) the consume just
-      // used; if they fail, the combined value is still a lower bound.
-      return combinedMs
-    }
   }
 }
