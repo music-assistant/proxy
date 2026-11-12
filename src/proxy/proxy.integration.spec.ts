@@ -2,15 +2,13 @@ import http from 'node:http'
 import { AddressInfo } from 'node:net'
 import { INestApplication, Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
-import { Test, TestingModule } from '@nestjs/testing'
 import request from 'supertest'
 import RedisMock from 'ioredis-mock'
-import { AppModule, createHttpAdapter } from '../app.module.js'
+import { createTestApp } from '../../test/app-factory.js'
 import { MetricsService } from '../metrics/metrics.service.js'
-import { REDIS_CLIENT } from '../redis/redis.constants.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { CachedEntry } from './proxy.models.js'
-import { FetchFn, UPSTREAM_FETCH } from './upstream-client.js'
+import { FetchFn } from './upstream-client.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 
 // Required env must be set BEFORE the module is compiled (ConfigModule validates
@@ -162,21 +160,8 @@ describe('Proxy integration', (): void => {
   const upstream = new MockUpstream()
 
   beforeAll(async (): Promise<void> => {
-    redis = new RedisMock()
-
-    const moduleRef: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(REDIS_CLIENT)
-      .useValue(redis)
-      .overrideProvider(UPSTREAM_FETCH)
-      .useValue(upstream.fetch)
-      .compile()
-
-    // The production adapter, so these specs exercise the routing production
-    // runs (case-sensitive), not Express's default.
-    app = moduleRef.createNestApplication(createHttpAdapter())
-    await app.init()
+    // Every external dependency is faked in one place: test/app-factory.ts.
+    ;({ app, redis } = await createTestApp({ upstreamFetch: upstream.fetch }))
   })
 
   afterAll(async (): Promise<void> => {

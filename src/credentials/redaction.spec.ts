@@ -34,6 +34,51 @@ describe('collectSecretValues', (): void => {
 
     expect(collectSecretValues(env)).toEqual(['same-value-everywhere'])
   })
+
+  it("registers the proxy's own signing key, as the raw setting and its private member", (): void => {
+    const jwk = JSON.stringify({ kty: 'OKP', crv: 'Ed25519', x: 'public-x', d: 'private-d-member' })
+
+    const values = collectSecretValues({ AUTH_SIGNING_JWK: jwk })
+
+    expect(values).toContain(jwk)
+    expect(values).toContain('private-d-member')
+    expect(values).not.toContain('public-x')
+  })
+
+  it('still registers a signing key that is not valid JSON, and does not throw', (): void => {
+    expect(collectSecretValues({ AUTH_SIGNING_JWK: '{not json' })).toEqual(['{not json'])
+  })
+
+  it('registers the address-hash salt', (): void => {
+    expect(collectSecretValues({ IP_HASH_SALT: 'salt-for-addresses' })).toEqual([
+      'salt-for-addresses',
+    ])
+  })
+
+  it.each([
+    'REDIS_URL',
+    'STATE_REDIS_URL',
+    'DATABASE_URL',
+    'DATABASE_REPLICA_URL',
+    'MIGRATE_DATABASE_URL',
+  ])('registers the password embedded in %s, raw and decoded', (setting): void => {
+    const values = collectSecretValues({ [setting]: 'postgres://user:p%40ssw0rd-x@host:5432/db' })
+
+    expect(values).toEqual(expect.arrayContaining(['p%40ssw0rd-x', 'p@ssw0rd-x']))
+    expect(values).not.toContain('user')
+  })
+
+  it('ignores connection URLs without a password and values that are not URLs', (): void => {
+    expect(
+      collectSecretValues({ REDIS_URL: 'redis://localhost:6379', DATABASE_URL: 'not a url' }),
+    ).toEqual([])
+  })
+
+  it('masks a configured database password in scrubbed text', (): void => {
+    const env = { DATABASE_URL: 'postgres://app:db-secret-pw@db.internal/proxy' }
+
+    expect(scrubText('auth failed with db-secret-pw', env)).toBe(`auth failed with ${REDACTED}`)
+  })
 })
 
 describe('buildRedactor', (): void => {

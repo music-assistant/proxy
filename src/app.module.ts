@@ -21,6 +21,8 @@ import { canonicalizePath } from './proxy/cache-key.service.js'
 import { findPathCredentials, redactPathCredentials } from './proxy/credential-guard.js'
 import { RedisModule } from './redis/redis.module.js'
 import { RedisCacheService } from './redis/redis-cache.service.js'
+import { StateRedisService } from './redis/state-redis.service.js'
+import { DbModule } from './db/db.module.js'
 import { ProxyModule } from './proxy/proxy.module.js'
 import { MetricsModule } from './metrics/metrics.module.js'
 import { HealthControllerConfigParams, HealthModule } from './health/health.module.js'
@@ -418,19 +420,29 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
       }),
     }),
     RedisModule,
+    // Lazy pools: the app starts and serves cached traffic with Postgres down.
+    DbModule,
     ProxyModule,
     MetricsModule,
     HealthModule.forRootAsync({
       imports: [RedisModule],
-      inject: [RedisCacheService, ConfigService],
+      inject: [RedisCacheService, StateRedisService, ConfigService],
       useFactory: (
         redis: RedisCacheService,
+        stateRedis: StateRedisService,
         configService: ConfigService,
       ): HealthControllerConfigParams => ({
         version: buildVersionInfo(configService.get<string>('GIT_COMMIT')),
-        extraHealthData: async (): Promise<Record<string, string>> => ({
-          redis: (await redis.ping()) ? 'ok' : 'down',
-        }),
+        // Reported, never failing: the heartbeat answers 200 whatever these
+        // say. A cache or state-store outage degrades the proxy, it does not
+        // take it out of rotation.
+        extraHealthData: async (): Promise<Record<string, string>> => {
+          const [cache, state] = await Promise.all([redis.ping(), stateRedis.ping()])
+          return {
+            redis: cache ? 'ok' : 'down',
+            stateRedis: state ? 'ok' : 'down',
+          }
+        },
       }),
     }),
   ],

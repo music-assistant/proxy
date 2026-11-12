@@ -6,3 +6,17 @@ cd "$(dirname "$0")/.."
 script/bootstrap
 
 cp -n .env.example .env || true
+
+# The app refuses to boot without its own signing key and address-hash salt.
+# Fill in fresh, local-only values when .env leaves them blank. Existing values
+# are never touched. Single-quoted, because the JWK is JSON.
+if grep -q '^AUTH_SIGNING_JWK=$' .env; then
+  jwk=$(node -e "const {generateKeyPairSync:g,randomUUID:u}=require('crypto');console.log(JSON.stringify({...g('ed25519').privateKey.export({format:'jwk'}),kid:u()}))")
+  sed -i.bak "s|^AUTH_SIGNING_JWK=\$|AUTH_SIGNING_JWK='${jwk}'|" .env && rm -f .env.bak
+  echo "Generated a local AUTH_SIGNING_JWK in .env"
+fi
+if grep -q '^IP_HASH_SALT=$' .env; then
+  salt=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+  sed -i.bak "s|^IP_HASH_SALT=\$|IP_HASH_SALT=${salt}|" .env && rm -f .env.bak
+  echo "Generated a local IP_HASH_SALT in .env"
+fi

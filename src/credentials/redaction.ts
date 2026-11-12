@@ -29,15 +29,83 @@ function escapeRegExp(value: string): string {
  */
 export function collectSecretValues(env: Record<string, string | undefined>): string[] {
   const values = new Set<string>()
-
-  for (const definition of Object.values(SECRETS)) {
-    const value = env[definition.envVar]
+  const add = (value: string | undefined): void => {
     if (value !== undefined && value.trim() !== '' && value.length >= MIN_MASKABLE_LENGTH) {
       values.add(value)
     }
   }
 
+  for (const definition of Object.values(SECRETS)) {
+    add(env[definition.envVar])
+  }
+  for (const value of collectProxyOwnSecretValues(env)) {
+    add(value)
+  }
+
   return [...values]
+}
+
+/** Settings whose value is a connection URL that may embed a password. */
+const CONNECTION_URL_SETTINGS = [
+  'REDIS_URL',
+  'STATE_REDIS_URL',
+  'DATABASE_URL',
+  'DATABASE_REPLICA_URL',
+  'MIGRATE_DATABASE_URL',
+] as const
+
+/**
+ * Reads the proxy's own secrets: values that are not upstream provider
+ * credentials, so they are not in the catalog, but must never be logged either.
+ *
+ * - `AUTH_SIGNING_JWK`, both as the raw string and as its private `d` member,
+ *   so the key is caught whether something echoes the setting or the parsed key.
+ * - `IP_HASH_SALT`.
+ * - The password embedded in each connection URL, raw and percent-decoded.
+ *
+ * Never throws: a malformed JWK or URL simply contributes what can be read.
+ * @param env - The environment to read from.
+ * @returns The values, possibly with duplicates and short values.
+ */
+export function collectProxyOwnSecretValues(env: Record<string, string | undefined>): string[] {
+  const values: string[] = []
+
+  const jwk = env.AUTH_SIGNING_JWK
+  if (jwk !== undefined && jwk.trim() !== '') {
+    values.push(jwk)
+    try {
+      const d = (JSON.parse(jwk) as { d?: unknown } | null)?.d
+      if (typeof d === 'string') {
+        values.push(d)
+      }
+    } catch {
+      // Unparsable: the raw string above is still masked, and the auth module
+      // refuses to boot on it.
+    }
+  }
+
+  const salt = env.IP_HASH_SALT
+  if (salt !== undefined) {
+    values.push(salt)
+  }
+
+  for (const setting of CONNECTION_URL_SETTINGS) {
+    const url = env[setting]
+    if (url === undefined || url.trim() === '') {
+      continue
+    }
+    try {
+      const password = new URL(url).password
+      if (password !== '') {
+        values.push(password)
+        values.push(decodeURIComponent(password))
+      }
+    } catch {
+      // Not a URL: config validation refuses it, and there is no password to find.
+    }
+  }
+
+  return values
 }
 
 /**

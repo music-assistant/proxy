@@ -19,9 +19,20 @@ const CATALOGUED_SECRET_ENV_VARS = new Set(
  * URL and DSN are in this list deliberately. REDIS_URL carries
  * `redis://:password@host` and SENTRY_DSN carries the project key, so both hand
  * over a live credential the moment anything echoes them, even though neither
- * name says "secret".
+ * name says "secret". JWK and SALT cover the proxy's own keys: AUTH_SIGNING_JWK
+ * holds the private signing key and IP_HASH_SALT the address-hash HMAC key.
  */
-const SECRET_NAME_FRAGMENTS = ['SECRET', 'TOKEN', 'PASSWORD', '_KEY', 'APIKEY', 'DSN', 'URL']
+const SECRET_NAME_FRAGMENTS = [
+  'SECRET',
+  'TOKEN',
+  'PASSWORD',
+  '_KEY',
+  'APIKEY',
+  'DSN',
+  'URL',
+  'JWK',
+  'SALT',
+]
 
 /**
  * Decides whether a config property's value must never be echoed.
