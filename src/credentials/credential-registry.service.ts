@@ -7,6 +7,7 @@ import {
   buildBufferRedactor,
   buildRedactor,
   collectSecretValues,
+  PROXY_OWN_SECRET_SETTINGS,
   redactQueryParams,
 } from './redaction.js'
 
@@ -49,6 +50,12 @@ export class CredentialRegistryService implements OnModuleInit {
     const env: Record<string, string | undefined> = {}
     for (const definition of Object.values(SECRETS)) {
       env[definition.envVar] = this.values.get(definition.name)
+    }
+    // The proxy's own secrets (signing key, address-hash salt, passwords in
+    // connection URLs) are not provider credentials and so not in the catalog,
+    // but responses and cache audit fields must be swept for them too.
+    for (const setting of PROXY_OWN_SECRET_SETTINGS) {
+      env[setting] = this.configService.get<string>(setting)
     }
 
     this.maskable = collectSecretValues(env)

@@ -333,3 +333,17 @@ describe('scrubText', (): void => {
     )
   })
 })
+
+describe('reserved token-exchange secrets', (): void => {
+  it.each(['SPOTIFY_CLIENT_SECRET', 'TIDAL_APP_CLIENT_ID', 'TIDAL_APP_CLIENT_SECRET'])(
+    'are collected for the log redactor when %s is set',
+    (envVar): void => {
+      expect(collectSecretValues({ [envVar]: 'reserved-secret-value' })).toEqual([
+        'reserved-secret-value',
+      ])
+      expect(
+        scrubText('log line reserved-secret-value', { [envVar]: 'reserved-secret-value' }),
+      ).toBe(`log line ${REDACTED}`)
+    },
+  )
+})

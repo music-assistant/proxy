@@ -55,6 +55,18 @@ const CONNECTION_URL_SETTINGS = [
 ] as const
 
 /**
+ * Every setting `collectProxyOwnSecretValues` reads. Exported so a caller that
+ * builds the env-like input from ConfigService, rather than process.env, passes
+ * all of them: CredentialRegistryService does, and its redactors are the ones
+ * the request path uses on responses and cache audit fields.
+ */
+export const PROXY_OWN_SECRET_SETTINGS: readonly string[] = [
+  'AUTH_SIGNING_JWK',
+  'IP_HASH_SALT',
+  ...CONNECTION_URL_SETTINGS,
+]
+
+/**
  * Reads the proxy's own secrets: values that are not upstream provider
  * credentials, so they are not in the catalog, but must never be logged either.
  *

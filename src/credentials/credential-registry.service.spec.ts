@@ -196,6 +196,61 @@ describe('CredentialRegistryService', (): void => {
     })
   })
 
+  describe("the proxy's own secrets", (): void => {
+    const jwk = JSON.stringify({
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: 'public-x',
+      d: 'registry-private-d',
+    })
+
+    it.each([
+      ['the signing key', { AUTH_SIGNING_JWK: jwk }, jwk],
+      ['the private member of the signing key', { AUTH_SIGNING_JWK: jwk }, 'registry-private-d'],
+      ['the address-hash salt', { IP_HASH_SALT: 'registry-salt-value' }, 'registry-salt-value'],
+      [
+        'a database password',
+        { DATABASE_URL: 'postgres://app:registry-db-pw@db/proxy' },
+        'registry-db-pw',
+      ],
+      [
+        'a state store password',
+        { STATE_REDIS_URL: 'redis://:registry-state-pw@state:6379' },
+        'registry-state-pw',
+      ],
+    ])('masks %s in text, buffers and containsSecret', (_label, env, secret): void => {
+      const registry = registryFor(env)
+      const text = `upstream echoed ${secret} back`
+
+      expect(registry.redact(text)).toBe(`upstream echoed ${REDACTED} back`)
+      expect(registry.redactBuffer(Buffer.from(text)).toString()).toBe(
+        `upstream echoed ${REDACTED} back`,
+      )
+      expect(registry.containsSecret(text)).toBe(true)
+    })
+
+    it('leaves the public half of the signing key alone', (): void => {
+      expect(registryFor({ AUTH_SIGNING_JWK: jwk }).containsSecret('x is public-x')).toBe(false)
+    })
+  })
+
+  describe('reserved token-exchange secrets', (): void => {
+    it.each(['SPOTIFY_CLIENT_SECRET', 'TIDAL_APP_CLIENT_ID', 'TIDAL_APP_CLIENT_SECRET'])(
+      'masks a configured %s',
+      (envVar): void => {
+        const registry = registryFor({ [envVar]: `${envVar.toLowerCase()}-value` })
+
+        expect(registry.redact(`leak ${envVar.toLowerCase()}-value`)).toBe(`leak ${REDACTED}`)
+      },
+    )
+
+    it('holds them: never injected', (): void => {
+      expect(SECRETS.spotify_client_secret.custody).toBe('hold')
+      expect(SECRETS.tidal_app_client_id.custody).toBe('hold')
+      expect(SECRETS.tidal_app_client_secret.custody).toBe('hold')
+    })
+  })
+
   describe('onModuleInit', (): void => {
     it('logs the inventory without ever emitting a secret value', (): void => {
       const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
