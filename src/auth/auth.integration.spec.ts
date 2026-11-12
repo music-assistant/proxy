@@ -325,6 +325,40 @@ describe('/register and /token', (): void => {
       ).toBe(0)
     })
 
+    it('writes the queued registration, not a new one, on a replay after Postgres recovers', async (): Promise<void> => {
+      const client = newTestClient()
+      testApp.registrations.failure = 'unavailable'
+      auth.now = (): number => 1_700_000_000_000
+      const queued = await register(registration(client, { software_version: '2.5.0' })).expect(201)
+      testApp.registrations.failure = undefined
+      auth.now = Date.now
+
+      // Postgres is back, but the queue has not been drained yet.
+      const replay = await register(registration(client, { software_version: '2.6.0' })).expect(200)
+
+      expect(replay.body.client_id_issued_at).toBe(queued.body.client_id_issued_at)
+      const row = await testApp.registrations.findByClientId(client.clientId)
+      expect(row?.createdAt.getTime()).toBe(1_700_000_000_000)
+      expect(row?.softwareVersion).toBe('2.5.0')
+      expect(
+        await testApp.stateRedis.hexists(AUTH_KEYS.pendingRegistrations, client.clientId),
+      ).toBe(0)
+
+      const issued = await token(tokenForm(mintAssertion(client))).expect(200)
+      expect(decodeJwt(issued.body.access_token as string).created_at).toBe(1_700_000_000)
+    })
+
+    it('answers a replay from the queue while Postgres is still down', async (): Promise<void> => {
+      const client = newTestClient()
+      testApp.registrations.failure = 'unavailable'
+      const first = await register(registration(client)).expect(201)
+
+      const replay = await register(registration(client)).expect(200)
+
+      expect(replay.body.client_id_issued_at).toBe(first.body.client_id_issued_at)
+      await testApp.stateRedis.hdel(AUTH_KEYS.pendingRegistrations, client.clientId)
+    })
+
     it('answers 503 when Postgres and the state store are both down', async (): Promise<void> => {
       testApp.registrations.failure = 'unavailable'
       const original = state.queueRegistration.bind(state)

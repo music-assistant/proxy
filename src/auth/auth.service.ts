@@ -17,7 +17,11 @@ import { MetricsService } from '../metrics/metrics.service.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
 import { describeRedisError } from '../redis/redis-errors.js'
 import { AuthKeyService, ed25519Thumbprint, isEd25519PublicJwk } from './auth-key.service.js'
-import { AuthStateService, PendingQueueFullError } from './auth-state.service.js'
+import {
+  AuthStateService,
+  PendingQueueFullError,
+  type PendingRegistration,
+} from './auth-state.service.js'
 import { OAuthError } from './oauth-error.js'
 import { RegisterRequestDto } from './register.dto.js'
 
@@ -203,6 +207,14 @@ export class AuthService {
     const softwareId = metadata.software_id ?? null
     const softwareVersion = metadata.software_version ?? null
 
+    // Registered during an outage and not drained yet: that registration was
+    // already acknowledged, so it is the one to write, with its time and
+    // metadata, and this request is a replay of it.
+    const queued = await this.state.findQueuedRegistration(clientId)
+    if (queued !== undefined) {
+      return this.persistQueued(clientId, queued)
+    }
+
     let created: boolean
     try {
       created = await this.repository.insertIfAbsent({
@@ -230,6 +242,43 @@ export class AuthService {
     } catch (error) {
       this.failClosedUnlessUnavailable(error)
       return { created: false, createdAtMs: this.now() }
+    }
+  }
+
+  /**
+   * Answers a replay of a registration still waiting in the outage queue,
+   * writing the queued row now if Postgres takes it. The registration time is
+   * the queued one (or an older row's), never this request's, so the
+   * reputation ramp keeps counting from when the client first registered.
+   * @param clientId - The key thumbprint.
+   * @param queued - The waiting registration.
+   * @returns Never "created": the client was acknowledged when it was queued.
+   */
+  private async persistQueued(
+    clientId: string,
+    queued: PendingRegistration,
+  ): Promise<{ created: boolean; createdAtMs: number }> {
+    try {
+      const created = await this.repository.insertIfAbsent({
+        clientId,
+        publicJwk: queued.publicJwk,
+        softwareId: queued.softwareId,
+        softwareVersion: queued.softwareVersion,
+        ipHash: queued.ipHash,
+        createdAt: new Date(queued.createdAt),
+      })
+      this.state.noteDatabase()
+      await this.state.dropQueuedRegistration(clientId)
+      if (created) {
+        return { created: false, createdAtMs: queued.createdAt }
+      }
+      const existing = await this.repository.findByClientId(clientId, { primary: true })
+      return { created: false, createdAtMs: existing?.createdAt.getTime() ?? queued.createdAt }
+    } catch (error) {
+      // Still down (or down again): the queue keeps it for the drain.
+      this.failClosedUnlessUnavailable(error)
+      this.state.noteDatabase(error)
+      return { created: false, createdAtMs: queued.createdAt }
     }
   }
 

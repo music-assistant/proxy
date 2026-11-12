@@ -332,6 +332,19 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /**
+   * Removes a queued registration once it has been written. Best effort: if
+   * it stays, the next drain's `insertIfAbsent` is a harmless no-op.
+   * @param clientId - The key thumbprint.
+   */
+  async dropQueuedRegistration(clientId: string): Promise<void> {
+    try {
+      await this.redis.hdel(AUTH_KEYS.pendingRegistrations, clientId)
+    } catch (error) {
+      this.logger.debug(`Queued registration not removed: ${describeRedisError(error)}`)
+    }
+  }
+
+  /**
    * Looks up a registration still waiting in the queue.
    * @param clientId - The key thumbprint.
    * @returns The queued registration, or undefined (also when the store is down).
