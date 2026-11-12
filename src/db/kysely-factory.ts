@@ -90,7 +90,8 @@ const watchedClients = new WeakSet<PoolClient>()
  * Makes the pool destroy a client after one of its queries hits the client-side
  * read timeout, instead of handing it out again.
  *
- * Kysely releases every client with a plain `release()`, so `pg-pool` would
+ * Kysely releases every client without an error (`release()`, or
+ * `release(false)` since 0.29), so `pg-pool` would
  * keep a client whose timed-out query is still pending on the socket. Every
  * later query on it would queue behind that one and time out too, and TCP
  * keep-alive cannot help when the peer still acknowledges packets but no
@@ -108,7 +109,8 @@ export function evictStalledClients(pool: Pool): void {
     // pg-pool installs a fresh `release` on every checkout, so wrap it each time.
     const release = client.release.bind(client)
     client.release = (error?: Error | boolean): void => {
-      if (error === undefined && stalledClients.has(client)) {
+      // Kysely 0.29+ passes `false` for a client it has not discarded itself.
+      if ((error === undefined || error === false) && stalledClients.has(client)) {
         release(new Error('evicting a client whose query hit the read timeout'))
         return
       }

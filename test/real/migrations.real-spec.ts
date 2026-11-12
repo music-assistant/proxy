@@ -1,4 +1,5 @@
-import { type Kysely, NO_MIGRATIONS, sql } from 'kysely'
+import { type Kysely, sql } from 'kysely'
+import { NO_MIGRATIONS } from 'kysely/migration'
 import { createKysely } from '../../src/db/kysely-factory.js'
 import { createMigrator, migrateToLatest } from '../../src/db/migrator.js'
 import { MIGRATIONS } from '../../src/db/migrations/index.js'

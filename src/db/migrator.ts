@@ -1,4 +1,5 @@
-import { type Kysely, type MigrationResult, Migrator } from 'kysely'
+import type { Kysely } from 'kysely'
+import { type MigrationResult, Migrator } from 'kysely/migration'
 import { MIGRATIONS } from './migrations/index.js'
 
 /** What a migration run did, in a shape that is safe to print. */
