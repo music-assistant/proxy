@@ -165,6 +165,35 @@ describe('KyselyRegistrationsRepository against real Postgres', (): void => {
     }
   })
 
+  it('evicts the stalled connection, so the next query recovers on a fresh one', async (): Promise<void> => {
+    // One connection only: without eviction the next query would queue behind
+    // the pending one on the same client and time out as well.
+    const pool = createKysely({
+      connectionString: REAL_DATABASE_URL,
+      max: 1,
+      statementTimeoutMs: 300,
+      onIdleError: (): void => undefined,
+    })
+    const backendPid = async (): Promise<number> =>
+      (await sql<{ pid: number }>`select pg_backend_pid() as pid`.execute(pool)).rows[0].pid
+    try {
+      const before = await backendPid()
+      await expect(
+        withAvailability(() =>
+          sql.raw('set statement_timeout = 0; select pg_sleep(5)').execute(pool),
+        ),
+      ).rejects.toBeInstanceOf(DatabaseUnavailableError)
+
+      const started = Date.now()
+      const after = await backendPid()
+
+      expect(Date.now() - started).toBeLessThan(1000)
+      expect(after).not.toBe(before)
+    } finally {
+      await pool.destroy()
+    }
+  })
+
   it('reports a slow statement as overload, cancelled by the server', async (): Promise<void> => {
     const slow = createKysely({
       connectionString: REAL_DATABASE_URL,

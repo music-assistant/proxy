@@ -1,5 +1,5 @@
 import { Kysely, PostgresDialect } from 'kysely'
-import { Pool } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 import type { Database } from './database.types.js'
 
 /** Options for one Postgres connection pool. */
@@ -68,15 +68,81 @@ export function createKysely<DB = Database>(options: KyselyPoolOptions): Kysely<
     // side read timeout covers that: one second past the server deadline, so a
     // slow statement is still reported by the server (overload) and only a
     // silent connection trips this one (outage). Off when statements are
-    // unlimited (migrations). Kysely returns a timed-out client to the pool with
-    // its query still pending, so later queries on it queue and time out too:
-    // bounded, and classified as an outage. TCP keep-alive, probing after 10 s
-    // idle rather than the OS default of hours, lets the OS drop a dead peer so
-    // the pool replaces the connection.
+    // unlimited (migrations). A client whose query timed out is evicted rather
+    // than reused (evictStalledClients). TCP keep-alive, probing after 10 s
+    // idle rather than the OS default of hours, lets the OS drop a dead peer.
     query_timeout: statementTimeoutMs > 0 ? statementTimeoutMs + QUERY_READ_GRACE_MS : undefined,
     keepAlive: true,
     keepAliveInitialDelayMillis: KEEPALIVE_INITIAL_DELAY_MS,
   })
   pool.on('error', options.onIdleError)
+  evictStalledClients(pool)
   return new Kysely<DB>({ dialect: new PostgresDialect({ pool }) })
+}
+
+/** Clients whose current or last query hit the client-side read timeout. */
+const stalledClients = new WeakSet<PoolClient>()
+
+/** Clients whose `query` is already wrapped; the wrapper survives checkouts. */
+const watchedClients = new WeakSet<PoolClient>()
+
+/**
+ * Makes the pool destroy a client after one of its queries hits the client-side
+ * read timeout, instead of handing it out again.
+ *
+ * Kysely releases every client with a plain `release()`, so `pg-pool` would
+ * keep a client whose timed-out query is still pending on the socket. Every
+ * later query on it would queue behind that one and time out too, and TCP
+ * keep-alive cannot help when the peer still acknowledges packets but no
+ * longer answers queries. Releasing with an error makes `pg-pool` remove the
+ * client, and `pg` force-closes a socket with a query still active, so the
+ * next checkout opens a fresh connection.
+ * @param pool - The pool to watch.
+ * @returns Nothing; patches `pool.connect` in place.
+ */
+export function evictStalledClients(pool: Pool): void {
+  const connect = pool.connect.bind(pool) as () => Promise<PoolClient>
+  pool.connect = (async (): Promise<PoolClient> => {
+    const client = await connect()
+    watchQueries(client)
+    // pg-pool installs a fresh `release` on every checkout, so wrap it each time.
+    const release = client.release.bind(client)
+    client.release = (error?: Error | boolean): void => {
+      if (error === undefined && stalledClients.has(client)) {
+        release(new Error('evicting a client whose query hit the read timeout'))
+        return
+      }
+      release(error)
+    }
+    return client
+  }) as typeof pool.connect
+}
+
+/**
+ * Marks the client stalled when a query it runs fails with the read timeout.
+ * @param client - A checked-out client.
+ * @returns Nothing; patches `client.query` once.
+ */
+function watchQueries(client: PoolClient): void {
+  if (watchedClients.has(client)) {
+    return
+  }
+  watchedClients.add(client)
+  const query = client.query.bind(client) as (...args: unknown[]) => unknown
+  client.query = ((...args: unknown[]): unknown => {
+    const result = query(...args)
+    // Duck-typed: a promise from another realm is not an instance of the local
+    // Promise. The handler is attached before the caller awaits the result, so
+    // the client is marked before the caller releases it.
+    const thenable = result as { then?: unknown } | null
+    if (thenable !== null && typeof thenable.then === 'function') {
+      ;(result as Promise<unknown>).then(undefined, (error: unknown): void => {
+        const message = (error as { message?: unknown } | null)?.message
+        if (typeof message === 'string' && /^Query read timeout/i.test(message)) {
+          stalledClients.add(client)
+        }
+      })
+    }
+    return result
+  }) as typeof client.query
 }
