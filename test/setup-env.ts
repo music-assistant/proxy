@@ -1,6 +1,31 @@
 import { SECRETS } from '../src/credentials/credential-catalog.js'
 
 /**
+ * Issuer of proxy tokens in the test suite.
+ */
+export const TEST_AUTH_ISSUER = 'http://127.0.0.1:3002'
+
+/**
+ * A static Ed25519 private JWK used ONLY by the test suite to sign proxy tokens.
+ *
+ * It is checked in on purpose so specs can mint real tokens (there is no
+ * environment switch that disables auth). It must never be configured anywhere
+ * else; a deployment generates its own key.
+ */
+export const TEST_AUTH_SIGNING_JWK = {
+  kty: 'OKP',
+  crv: 'Ed25519',
+  x: 'RX-KCb82G0Pf9x7OUEkohMWh0k7Bo8HR0VOddhUS0cY',
+  d: '19Y4C6AfSRipVkZaiRE-WwETu09dTRm1am-QtljdRHQ',
+  kid: 'test-u93zJi2l',
+} as const
+
+/**
+ * HMAC salt for hashed client addresses in the test suite.
+ */
+export const TEST_IP_HASH_SALT = 'test-ip-hash-salt-value'
+
+/**
  * Shared env bootstrap for integration specs.
  * Sets the variables required by ConfigModule validation BEFORE the Nest
  * module is compiled. Redis is overridden with ioredis-mock in the specs, so
@@ -9,6 +34,16 @@ import { SECRETS } from '../src/credentials/credential-catalog.js'
 export function setupTestEnv(): void {
   process.env.NODE_ENV = 'test'
   process.env.REDIS_URL = 'redis://localhost:6379'
+  // The state store and Postgres are overridden with fakes (ioredis-mock, the
+  // in-memory registrations repository) in the default suite, so these only
+  // need to satisfy the schema. They are loopback so that a forgotten override
+  // fails against block-network's loopback rule loudly rather than reaching out.
+  // The real-service suite (test/jest-real.json) points them at real services.
+  process.env.STATE_REDIS_URL ??= 'redis://127.0.0.1:6380'
+  process.env.DATABASE_URL ??= 'postgres://proxy_app@127.0.0.1:5432/proxy'
+  process.env.AUTH_ISSUER = TEST_AUTH_ISSUER
+  process.env.AUTH_SIGNING_JWK = JSON.stringify(TEST_AUTH_SIGNING_JWK)
+  process.env.IP_HASH_SALT = TEST_IP_HASH_SALT
   process.env.PROXY_USER_AGENT = 'MAP-Test/1.0'
   process.env.LOG_LEVEL = 'silent'
 

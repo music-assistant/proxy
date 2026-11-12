@@ -36,6 +36,34 @@ export const SECRETS: Record<SecretName, SecretDefinition> = {
       'api.spotify.com accepts no app credential, and the value is public by design ' +
       '(it appears in the authorize URL the user browser loads).',
   },
+  // The three below are reserved for the proxy's own Spotify and Tidal app
+  // tokens (client-credentials grant). Until the token minters land they are
+  // only validated and registered for redaction; the credential-model change
+  // moves them, and spotify_client_id, to the `exchange` custody class.
+  spotify_client_secret: {
+    name: 'spotify_client_secret',
+    envVar: 'SPOTIFY_CLIENT_SECRET',
+    custody: 'hold',
+    holdReason:
+      'Client secret for the proxy-side client-credentials token exchange. Held, and ' +
+      'redacted, until the token minters exist; never attached to a proxied request.',
+  },
+  tidal_app_client_id: {
+    name: 'tidal_app_client_id',
+    envVar: 'TIDAL_APP_CLIENT_ID',
+    custody: 'hold',
+    holdReason:
+      'OHF Tidal developer-portal app, for the proxy-side client-credentials token exchange. ' +
+      'Held, and redacted, until the token minters exist.',
+  },
+  tidal_app_client_secret: {
+    name: 'tidal_app_client_secret',
+    envVar: 'TIDAL_APP_CLIENT_SECRET',
+    custody: 'hold',
+    holdReason:
+      'Client secret of the OHF Tidal developer-portal app. Held, and redacted, until the ' +
+      'token minters exist; never attached to a proxied request.',
+  },
   theaudiodb_api_key: {
     name: 'theaudiodb_api_key',
     envVar: 'THEAUDIODB_API_KEY',

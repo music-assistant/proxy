@@ -1,11 +1,14 @@
 services:
+  # Cache store. The service keeps the name `redis` so REDIS_URL stays as it was.
   redis:
     image: valkey/valkey:9-alpine@sha256:a0dbf4c1d5708782907c10e2c72deff317518518b5288a58416981d9db95d30b
     container_name: map-redis
-    # Bound cache memory and evict least-recently-used keys when full: cache
-    # keys are derived from client-controlled URLs, so the dataset must not be
-    # allowed to grow without limit. Mirror this policy in production.
-    command: ['valkey-server', '--maxmemory', '256mb', '--maxmemory-policy', 'allkeys-lru']
+    # Bound cache memory and evict the least-frequently-used keys when full:
+    # cache keys are derived from client-controlled URLs, so the dataset must not
+    # be allowed to grow without limit. LFU rather than LRU so one sweep of
+    # unique URLs does not flush the hot entries. Mirror this policy in
+    # production. Cache entries only: limiter and auth state live in `state`.
+    command: ['valkey-server', '--maxmemory', '256mb', '--maxmemory-policy', 'allkeys-lfu']
     # Loopback only. `mise dev` reaches it from the host; the app container
     # reaches it over the compose network and needs no published port at all.
     # A plain '6379:6379' publishes an unauthenticated cache store on every
@@ -20,18 +23,101 @@ services:
       timeout: 5s
       retries: 5
 
+  # State store: budgets, address limiters, replay markers, last-seen counts.
+  # noeviction, so a budget counter or a replay marker can never be evicted to
+  # make room; append-only so a restart does not reset every client's budget.
+  # Capped all the same, so a flood of client ids cannot grow it until the host
+  # runs out of memory. At the cap, noeviction refuses writes (OOM errors): the
+  # budget and address limiters fall back to their per-worker in-memory
+  # insurance limiters, which is the same degraded mode as the store being down.
+  state:
+    image: valkey/valkey:9-alpine@sha256:a0dbf4c1d5708782907c10e2c72deff317518518b5288a58416981d9db95d30b
+    container_name: map-state
+    command:
+      ['valkey-server', '--maxmemory', '128mb', '--maxmemory-policy', 'noeviction', '--appendonly', 'yes']
+    # Loopback only, for the same reason as the cache. Port 6380 on the host so
+    # it can run beside the cache for `mise dev` and `mise run test:real`.
+    ports:
+      - '127.0.0.1:6380:6379'
+    volumes:
+      - state-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'valkey-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Registrations. Local development uses one role for the app and for
+  # migrations; production gives `migrate` a schema-change role and the app a
+  # role without schema rights (see docs/RUNBOOK.md).
+  postgres:
+    image: postgres:18.4-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
+    container_name: map-postgres
+    environment:
+      POSTGRES_USER: proxy
+      POSTGRES_PASSWORD: proxy-dev-password
+      POSTGRES_DB: proxy
+    # Loopback only, for the same reason as the stores above.
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'proxy', '-d', 'proxy']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-shot deploy step: applies pending migrations, then exits. The app waits
+  # for it to finish successfully and never migrates itself.
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ['node', 'dist/migrate.js']
+    environment:
+      MIGRATE_DATABASE_URL: postgres://proxy:proxy-dev-password@postgres:5432/proxy
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
   app:
     build:
       context: .
       dockerfile: Dockerfile
     # Loopback only, for the same reason: reaching the app directly bypasses
-    # every rule the edge enforces in front of it.
+    # every rule nginx enforces in front of it.
     ports:
       - '127.0.0.1:3002:3002'
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: 3002
       REDIS_URL: redis://redis:6379
+      STATE_REDIS_URL: redis://state:6379
+      DATABASE_URL: postgres://proxy:proxy-dev-password@postgres:5432/proxy
+      DATABASE_REPLICA_URL: ${DATABASE_REPLICA_URL:-}
+      # Public base URL: the `iss` of proxy tokens and the `aud` clients sign for.
+      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:3002}
+      # Required, no default: the app refuses to boot without them. Generate your
+      # own (see .env.example); never reuse the key checked into
+      # test/setup-env.ts. Interpolated with :- rather than :? so that
+      # `docker compose up -d postgres state` still works without them.
+      AUTH_SIGNING_JWK: ${AUTH_SIGNING_JWK:-}
+      AUTH_VERIFICATION_JWKS: ${AUTH_VERIFICATION_JWKS:-}
+      # Tunables. Blank falls back to the app's own default (see .env.example).
+      AUTH_TOKEN_TTL_SECONDS: ${AUTH_TOKEN_TTL_SECONDS:-900}
+      REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-5}
+      REGISTER_LIMIT_PER_DAY: ${REGISTER_LIMIT_PER_DAY:-20}
+      REGISTER_BLOCK_SECONDS: ${REGISTER_BLOCK_SECONDS:-3600}
+      TOKEN_LIMIT_PER_HOUR: ${TOKEN_LIMIT_PER_HOUR:-120}
+      BUDGET_POINTS_PER_MINUTE: ${BUDGET_POINTS_PER_MINUTE:-60}
+      BUDGET_BURST_POINTS: ${BUDGET_BURST_POINTS:-300}
+      BUDGET_BURST_WINDOW_SECONDS: ${BUDGET_BURST_WINDOW_SECONDS:-600}
+      BUDGET_BLOCK_SECONDS: ${BUDGET_BLOCK_SECONDS:-600}
+      IP_HASH_SALT: ${IP_HASH_SALT:-}
       PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
       # Forwarded so the documented settings take effect. The defaults are the
       # app's own; an empty value would fail LOG_LEVEL's validation at boot.
@@ -51,13 +137,19 @@ services:
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}
       ACOUSTID_API_KEY: ${ACOUSTID_API_KEY:-}
       QOBUZ_APP_ID: ${QOBUZ_APP_ID:-}
-      # Held, never injected and never vended. These are validated at startup
-      # and registered for redaction so the values are recognized if they ever
-      # surface in a log line, an exception or an upstream response body. A
-      # GET-only proxy that hands no secret to a caller has no place to use
-      # them, and none may be added.
-      DEEZER_DECRYPT_KEY: ${DEEZER_DECRYPT_KEY:-}
+      # For the proxy's own Spotify and Tidal app tokens: used server-side only,
+      # by a token minter, in the OAuth client-credentials grant ("exchange"
+      # custody). Never injected and never vended. The app does not use them
+      # until the token minters land.
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+      SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
+      TIDAL_APP_CLIENT_ID: ${TIDAL_APP_CLIENT_ID:-}
+      TIDAL_APP_CLIENT_SECRET: ${TIDAL_APP_CLIENT_SECRET:-}
+      TIDAL_PLAYLISTS_ENABLED: ${TIDAL_PLAYLISTS_ENABLED:-false}
+      # Held, never injected, exchanged or vended. These are validated at startup
+      # and registered for redaction so the values are recognized if they ever
+      # surface in a log line, an exception or an upstream response body.
+      DEEZER_DECRYPT_KEY: ${DEEZER_DECRYPT_KEY:-}
       TIDAL_CLIENT_ID_V2: ${TIDAL_CLIENT_ID_V2:-}
       TIDAL_CLIENT_SECRET_V2: ${TIDAL_CLIENT_SECRET_V2:-}
       TIDAL_CLIENT_ID: ${TIDAL_CLIENT_ID:-}
@@ -67,4 +159,14 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      state:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
+
+volumes:
+  state-data:
+  postgres-data:

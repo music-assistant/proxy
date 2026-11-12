@@ -1,11 +1,44 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumberString, Matches, IsIn } from 'class-validator'
+import {
+  IsString,
+  IsNotEmpty,
+  IsOptional,
+  IsNumberString,
+  Matches,
+  IsIn,
+  IsUrl,
+  ValidateIf,
+} from 'class-validator'
+
+/** A whole number of at least 1, written without sign, decimals or leading zeros. */
+const POSITIVE_INTEGER = /^[1-9][0-9]*$/
+
+/** A `postgres://` or `postgresql://` connection string. */
+const POSTGRES_URL = /^postgres(ql)?:\/\//
+
+/**
+ * Validates an optional setting only when it has a value. `@IsOptional` skips
+ * undefined but not the empty string, which is what `NAME=` in a .env file or a
+ * compose `${NAME:-}` produces for a setting the operator left blank.
+ * @param property - The setting to check.
+ * @returns A ValidateIf decorator.
+ */
+const WhenSet = (property: keyof EnvironmentVariables): PropertyDecorator =>
+  ValidateIf((config: EnvironmentVariables): boolean => {
+    const value = config[property]
+    return value !== undefined && value !== null && value !== ''
+  })
 
 /**
  * Configuration schema with validation decorators
  * Defines all required and optional environment variables with their types and constraints
+ *
+ * Defaults are class-field initializers: `validate()` builds the instance with
+ * `plainToInstance`, which keeps an initializer for every variable the
+ * environment does not set, and ConfigModule then serves the validated instance.
  */
 export class EnvironmentVariables {
-  // Redis connection string (redis:// or rediss://)
+  // Cache store: Redis connection string (redis:// or rediss://). Cache entries
+  // only, run with allkeys-lfu eviction.
   @IsString()
   @IsNotEmpty()
   @Matches(/^rediss?:\/\//, {
@@ -13,6 +46,104 @@ export class EnvironmentVariables {
       'REDIS_URL must be a valid Redis connection string (starting with redis:// or rediss://)',
   })
   REDIS_URL!: string
+
+  // State store: a separate noeviction instance for limiter, budget and auth
+  // state. Never shares an instance with the cache, which is allowed to evict.
+  @IsString()
+  @IsNotEmpty()
+  @Matches(/^rediss?:\/\//, {
+    message:
+      'STATE_REDIS_URL must be a valid Redis connection string (starting with redis:// or rediss://)',
+  })
+  STATE_REDIS_URL!: string
+
+  // Postgres primary, connected as the app role (no schema-change rights).
+  @IsString()
+  @IsNotEmpty()
+  @Matches(POSTGRES_URL, {
+    message: 'DATABASE_URL must be a postgres:// or postgresql:// connection string',
+  })
+  DATABASE_URL!: string
+
+  // Postgres replica for reads. Defaults to DATABASE_URL when unset or empty.
+  @WhenSet('DATABASE_REPLICA_URL')
+  @IsString()
+  @Matches(POSTGRES_URL, {
+    message: 'DATABASE_REPLICA_URL must be a postgres:// or postgresql:// connection string',
+  })
+  DATABASE_REPLICA_URL?: string
+
+  // Read only by dist/migrate.js, as the schema-change role. Defaults to
+  // DATABASE_URL when unset or empty. The app itself never reads it.
+  @WhenSet('MIGRATE_DATABASE_URL')
+  @IsString()
+  @Matches(POSTGRES_URL, {
+    message: 'MIGRATE_DATABASE_URL must be a postgres:// or postgresql:// connection string',
+  })
+  MIGRATE_DATABASE_URL?: string
+
+  // Public base URL of the proxy: the `iss` of proxy tokens and the expected
+  // `aud` of client assertions.
+  @IsString()
+  @IsNotEmpty()
+  @IsUrl(
+    { protocols: ['http', 'https'], require_protocol: true, require_tld: false },
+    { message: 'AUTH_ISSUER must be an http:// or https:// URL' },
+  )
+  AUTH_ISSUER!: string
+
+  // Private Ed25519 JWK (JSON) that signs proxy tokens. Its shape is checked
+  // when the auth module loads it, not here: see the note on provider secrets
+  // below about value-shape constraints.
+  @IsString()
+  @IsNotEmpty()
+  AUTH_SIGNING_JWK!: string
+
+  // Extra public keys (a JWKS JSON document) accepted during key rotation.
+  @IsOptional()
+  @IsString()
+  AUTH_VERIFICATION_JWKS?: string
+
+  @Matches(POSITIVE_INTEGER, { message: 'AUTH_TOKEN_TTL_SECONDS must be a positive integer' })
+  AUTH_TOKEN_TTL_SECONDS: string = '900'
+
+  // HMAC key for the stored and rate-limited client address hash.
+  @IsString()
+  @IsNotEmpty()
+  IP_HASH_SALT!: string
+
+  // Per-address limits on /register and /token.
+  @Matches(POSITIVE_INTEGER, { message: 'REGISTER_LIMIT_PER_HOUR must be a positive integer' })
+  REGISTER_LIMIT_PER_HOUR: string = '5'
+
+  @Matches(POSITIVE_INTEGER, { message: 'REGISTER_LIMIT_PER_DAY must be a positive integer' })
+  REGISTER_LIMIT_PER_DAY: string = '20'
+
+  @Matches(POSITIVE_INTEGER, { message: 'REGISTER_BLOCK_SECONDS must be a positive integer' })
+  REGISTER_BLOCK_SECONDS: string = '3600'
+
+  @Matches(POSITIVE_INTEGER, { message: 'TOKEN_LIMIT_PER_HOUR must be a positive integer' })
+  TOKEN_LIMIT_PER_HOUR: string = '120'
+
+  // Per-client budget: two fixed windows (sustained, then burst with a block).
+  @Matches(POSITIVE_INTEGER, { message: 'BUDGET_POINTS_PER_MINUTE must be a positive integer' })
+  BUDGET_POINTS_PER_MINUTE: string = '60'
+
+  @Matches(POSITIVE_INTEGER, { message: 'BUDGET_BURST_POINTS must be a positive integer' })
+  BUDGET_BURST_POINTS: string = '300'
+
+  @Matches(POSITIVE_INTEGER, {
+    message: 'BUDGET_BURST_WINDOW_SECONDS must be a positive integer',
+  })
+  BUDGET_BURST_WINDOW_SECONDS: string = '600'
+
+  @Matches(POSITIVE_INTEGER, { message: 'BUDGET_BLOCK_SECONDS must be a positive integer' })
+  BUDGET_BLOCK_SECONDS: string = '600'
+
+  // Tidal public playlists are proxied only once a live call has shown that an
+  // app token can read them; a user token is never proxied as a fallback.
+  @IsIn(['true', 'false'], { message: 'TIDAL_PLAYLISTS_ENABLED must be one of: true, false' })
+  TIDAL_PLAYLISTS_ENABLED: string = 'false'
 
   // User agent sent to upstream providers
   @IsString()
@@ -114,6 +245,18 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   SPOTIFY_CLIENT_ID?: string
+
+  @IsOptional()
+  @IsString()
+  SPOTIFY_CLIENT_SECRET?: string
+
+  @IsOptional()
+  @IsString()
+  TIDAL_APP_CLIENT_ID?: string
+
+  @IsOptional()
+  @IsString()
+  TIDAL_APP_CLIENT_SECRET?: string
 
   @IsOptional()
   @IsString()

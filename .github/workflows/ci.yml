@@ -32,3 +32,66 @@ jobs:
 
       - name: Run CI build
         run: script/cibuild
+
+  real-services:
+    name: Real Postgres & Valkey suite
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    # The default suite needs no Docker. This one runs the migrations and the
+    # Postgres and Valkey code paths against the real thing. Images are pinned
+    # by digest like docker-compose.yml; ports are published on loopback only,
+    # which is all test/block-network.ts lets a spec reach.
+    services:
+      postgres:
+        image: postgres:18.4-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
+        env:
+          POSTGRES_USER: proxy
+          POSTGRES_PASSWORD: proxy-dev-password
+          POSTGRES_DB: proxy_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U proxy -d proxy_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      # Service containers take no command, so this runs Valkey's defaults:
+      # noeviction, which is what the state store needs. Persistence is not
+      # needed for a throwaway CI instance.
+      state:
+        image: valkey/valkey:9-alpine@sha256:a0dbf4c1d5708782907c10e2c72deff317518518b5288a58416981d9db95d30b
+        ports:
+          - 127.0.0.1:6380:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      REAL_DATABASE_URL: postgres://proxy:proxy-dev-password@127.0.0.1:5432/proxy_test
+      REAL_STATE_REDIS_URL: redis://127.0.0.1:6380/15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+
+      - name: Install dependencies
+        run: script/bootstrap
+
+      - name: Build
+        run: pnpm build
+
+      - name: Migrate
+        # The same entry point a deploy runs.
+        run: node dist/migrate.js
+        env:
+          MIGRATE_DATABASE_URL: postgres://proxy:proxy-dev-password@127.0.0.1:5432/proxy_test
+
+      - name: Run real-service suite
+        run: pnpm test:real

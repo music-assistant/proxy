@@ -7,6 +7,11 @@ import { SECRETS } from '../credentials/credential-catalog.js'
 
 const VALID_CONFIG: Record<string, unknown> = {
   REDIS_URL: 'redis://localhost:6379',
+  STATE_REDIS_URL: 'redis://localhost:6380',
+  DATABASE_URL: 'postgres://app@localhost:5432/proxy',
+  AUTH_ISSUER: 'http://localhost:3002',
+  AUTH_SIGNING_JWK: '{"kty":"OKP","crv":"Ed25519","x":"x","d":"d"}',
+  IP_HASH_SALT: 'config-spec-salt-value',
   NODE_ENV: 'test',
   LOG_LEVEL: 'silent',
 }
@@ -120,6 +125,88 @@ describe('validate', (): void => {
     expect(message).toContain('Current value: (set)')
     expect(message).not.toContain('hunter2trustno1')
     expect(message).not.toContain('cache.internal')
+  })
+
+  it('applies the documented defaults when optional settings are unset', (): void => {
+    const result = validate(VALID_CONFIG)
+
+    expect(result.AUTH_TOKEN_TTL_SECONDS).toBe('900')
+    expect(result.REGISTER_LIMIT_PER_HOUR).toBe('5')
+    expect(result.REGISTER_LIMIT_PER_DAY).toBe('20')
+    expect(result.REGISTER_BLOCK_SECONDS).toBe('3600')
+    expect(result.TOKEN_LIMIT_PER_HOUR).toBe('120')
+    expect(result.BUDGET_POINTS_PER_MINUTE).toBe('60')
+    expect(result.BUDGET_BURST_POINTS).toBe('300')
+    expect(result.BUDGET_BURST_WINDOW_SECONDS).toBe('600')
+    expect(result.BUDGET_BLOCK_SECONDS).toBe('600')
+    expect(result.TIDAL_PLAYLISTS_ENABLED).toBe('false')
+    // Resolved by the consumer from DATABASE_URL, not defaulted here.
+    expect(result.DATABASE_REPLICA_URL).toBeUndefined()
+    expect(result.MIGRATE_DATABASE_URL).toBeUndefined()
+  })
+
+  it('keeps an explicitly configured value over the default', (): void => {
+    const result = validate({ ...VALID_CONFIG, AUTH_TOKEN_TTL_SECONDS: '600' })
+
+    expect(result.AUTH_TOKEN_TTL_SECONDS).toBe('600')
+  })
+
+  it.each(['STATE_REDIS_URL', 'DATABASE_URL', 'AUTH_ISSUER', 'AUTH_SIGNING_JWK', 'IP_HASH_SALT'])(
+    'requires %s',
+    (property): void => {
+      const config = { ...VALID_CONFIG }
+      delete config[property]
+      const message = messageFor(config)
+
+      expect(message).toContain(`${property}:`)
+      expect(message).toContain('Current value: (not set)')
+    },
+  )
+
+  it.each(['0', '-5', '1.5', '015', 'ten'])(
+    'refuses %s as a limit or TTL setting',
+    (value): void => {
+      const message = messageFor({ ...VALID_CONFIG, BUDGET_POINTS_PER_MINUTE: value })
+
+      expect(message).toContain('BUDGET_POINTS_PER_MINUTE:')
+    },
+  )
+
+  it('treats an empty optional database URL as unset, as a blank .env line produces', (): void => {
+    const result = validate({ ...VALID_CONFIG, DATABASE_REPLICA_URL: '', MIGRATE_DATABASE_URL: '' })
+
+    expect(result.DATABASE_REPLICA_URL).toBe('')
+    expect(result.MIGRATE_DATABASE_URL).toBe('')
+  })
+
+  it('refuses a non-Postgres database URL without echoing it', (): void => {
+    const message = messageFor({
+      ...VALID_CONFIG,
+      DATABASE_REPLICA_URL: 'mysql://app:dbpassword123@replica.internal/proxy',
+    })
+
+    expect(message).toContain('DATABASE_REPLICA_URL:')
+    expect(message).not.toContain('dbpassword123')
+  })
+
+  it('refuses an AUTH_ISSUER that is not an http(s) URL', (): void => {
+    const message = messageFor({ ...VALID_CONFIG, AUTH_ISSUER: 'proxy.example' })
+
+    expect(message).toContain('AUTH_ISSUER:')
+  })
+
+  it('refuses a TIDAL_PLAYLISTS_ENABLED value other than true or false', (): void => {
+    const message = messageFor({ ...VALID_CONFIG, TIDAL_PLAYLISTS_ENABLED: 'yes' })
+
+    expect(message).toContain('TIDAL_PLAYLISTS_ENABLED:')
+  })
+
+  it("never echoes the proxy's own keys", (): void => {
+    expect(isSecretProperty('AUTH_SIGNING_JWK')).toBe(true)
+    expect(isSecretProperty('AUTH_VERIFICATION_JWKS')).toBe(true)
+    expect(isSecretProperty('IP_HASH_SALT')).toBe(true)
+    expect(isSecretProperty('DATABASE_URL')).toBe(true)
+    expect(isSecretProperty('STATE_REDIS_URL')).toBe(true)
   })
 
   it('reports every failing property in one message', (): void => {

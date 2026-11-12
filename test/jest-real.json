@@ -1,0 +1,22 @@
+{
+  "moduleFileExtensions": ["js", "json", "ts"],
+  "rootDir": "..",
+  "roots": ["<rootDir>/test/real"],
+  "testEnvironment": "node",
+  "testRegex": "\\.real-spec\\.ts$",
+  "testTimeout": 30000,
+  "maxWorkers": 1,
+  "setupFiles": [
+    "<rootDir>/test/esm-jest-setup.ts",
+    "<rootDir>/test/real/setup-real-env.ts",
+    "<rootDir>/test/setup-env.ts",
+    "<rootDir>/test/block-network.ts"
+  ],
+  "extensionsToTreatAsEsm": [".ts"],
+  "transform": {
+    "^.+\\.ts$": ["ts-jest", { "useESM": true }]
+  },
+  "moduleNameMapper": {
+    "^(\\.{1,2}/.*)\\.js$": "$1"
+  }
+}

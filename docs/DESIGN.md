@@ -1,25 +1,35 @@
 # Music Assistant Proxy — Design
 
+> **Status (2026-11-11).** This document describes the proxy as Milestone 1 (M1) builds it: ready for one or two users on the Music Assistant dev add-on. Anything outside M1 is marked **planned, not yet built**; it is described here so the document does not have to be reopened for each milestone. Six rules of the original design were reversed on 2026-11-10. Each reversal keeps the old reasoning below a line that starts "Reversed on 2026-11-10 because", so the reasons are not lost.
+
 ## Problem & Goals
 
-Every Music Assistant (MA) install calls a handful of public/anonymous third-party music-metadata APIs directly. With a fleet of thousands of installs, these public endpoints are independently hammered by identical requests and quickly rate-limited, degrading the experience for everyone.
+Every Music Assistant (MA) install calls a handful of third-party music-metadata APIs directly, and many of those calls carry app-level credentials bundled in the MA release. With a fleet of thousands of installs, these endpoints receive the same requests independently and rate-limit quickly. Providers then throttle or revoke the shared keys for everyone, and MA throttles itself to stay under the limits, which makes the product slow.
 
-**Goal:** introduce a single transparent shared caching reverse-proxy in front of these public APIs so the whole fleet shares one cached payload, dramatically cutting upstream request volume.
+**Goal:** the OHF Music Assistant provider proxy, a shared caching proxy in front of these APIs. The whole fleet shares one cached payload, the proxy holds the app credentials so the installs no longer have to, and each install gets a fair share of the upstream budget.
 
 Specific goals:
 
-- **Transparent.** Never transform, merge, or mix payloads. On a HIT, replay the exact stored bytes, status code, and content-headers. On a MISS, forward to the real upstream, store the response, and return it.
-- **Shared.** A response fetched once for the fleet is served from cache to all subsequent callers until it expires.
-- **Manage only TTL.** Honor the upstream `Cache-Control`/`Expires`; apply a per-provider floor when absent or too short; cap at a sane maximum.
-- **Operationally boring.** Standard OHF stack, health endpoints, structured logs, Prometheus metrics.
+- **Shared.** A response fetched once for the fleet is served from cache to every later caller until it expires.
+- **Transparent by default.** On a HIT, the proxy replays the exact stored bytes, status code and content headers. On a MISS, it forwards to the real upstream, stores the response and returns it. Composed responses (Spotify multi-get decomposition, enrichment packs, identify) are **planned, not yet built**; they are assembled from the same per-resource cache entries and never rewrite a provider's payload.
+- **Policy-managed TTL.** A per-provider, per-resource policy table decides how long a response stays fresh. A row may override an upstream `Cache-Control`, and an expired entry may be served for a bounded stale window while the upstream is failing. See "TTL Policy".
+- **Known, budgeted callers.** Each MA install registers its own key pair and calls the proxy with a short-lived proxy token. Each upstream miss is charged against that install's budget. See "Authentication" and "Budget".
+- **Credential custody.** App-level provider secrets live in the proxy, never in a caller's hands. See "Secret Custody".
+- **Operationally boring.** Standard OHF stack, health endpoints, structured logs, metrics.
 
 ## Non-goals
 
-- **No payload transformation.** The proxy is a byte-faithful cache, not an aggregator or normalizer.
-- **Never per-user credentials.** The only secrets in play are shared **app-level** keys injected server-side (TheAudioDB, Fanart.tv, Apple Music, Last.fm, AcoustID, Qobuz). This is the load-bearing rule the rest of the design rests on: a response fetched with an app-level key is identical for every caller and is therefore safe to share fleet-wide, while a response fetched with a per-user token is not. Where a provider mixes both, the per-user surface is excluded by path rather than left to a runtime check.
-- **No credential vending.** The proxy never hands a secret, or anything derived from one, back to a caller. There is no endpoint that returns, mints, derives or signs with a held secret, and none may be added (see "Secret Custody").
-- **MusicBrainz is excluded.** OHF runs its own dedicated MusicBrainz mirror; it is not proxied here.
-- **No write/mutating traffic.** `GET` (and `HEAD`) only. Some upstreams expose mutations over `GET`, so the method filter is backed by per-provider path denials.
+- **Never per-user credentials (kept, and strengthened).** The only provider secrets in play are shared **app-level** credentials held by the proxy. The rest of the design rests on this rule: a response fetched with an app-level credential is the same for every caller and is therefore safe to share fleet-wide, while a response fetched with a per-user token is not. Where a provider mixes both, the per-user surface is excluded by path rather than left to a runtime check. Since 2026-11-10 the rule is stated as strongly as possible: **a personal access token or personal API key is never proxied.** It is refused, never forwarded, and never used as a fallback when the proxy's own app credential is refused upstream. Every upstream request the proxy makes carries only the proxy's own app credentials. Anything an app credential cannot read stays a direct call from MA. Two roadmap items that would have carried an individual's credential, a Tidal device-code/refresh pass-through and "bring your own key" forwarding for fanart.tv and TheAudioDB, were removed for good on that date.
+- **No credential vending (kept, reworded).** The proxy never hands an upstream provider secret, or anything derived from one, back to a caller. No endpoint returns, derives or signs with a provider secret, and none may be added (see "Secret Custody"). The rule says *provider* secret because two things the proxy now does are not vending. First, the proxy issues its own access tokens to registered installs. They are signed with a proxy-own key that is not an upstream credential, and they authorize calls to the proxy only. Second, the proxy obtains its own upstream app tokens server-side from `exchange` secrets. Those tokens are attached to upstream requests and never leave the process.
+- **No payload transformation in M1 (reversed in part).** M1 is still a byte-faithful cache. Spotify multi-get decomposition and enrichment packs are **planned, not yet built**. They split and compose responses over the same per-resource cache entries, return each provider's JSON as the provider sent it, and are proven equal to the upstream answer by recorded fixtures.
+
+  Reversed on 2026-11-10 because one upstream call per id makes multi-get endpoints useless as a shared cache, and MA needs several sources per artist or album in one round trip. The original rule read: "No payload transformation. The proxy is a byte-faithful cache, not an aggregator or normalizer."
+- **MusicBrainz (reversed; planned, not yet built).** The OHF MusicBrainz mirror will be served through the proxy as a provider (`musicbrainz`, base URL from configuration). Identify endpoints will resolve MA's evidence against it server-side.
+
+  Reversed on 2026-11-10 because identify and packs both need the mirror behind the same auth, budget and cache as every other source. The original rule read: "MusicBrainz is excluded. OHF runs its own dedicated MusicBrainz mirror; it is not proxied here."
+- **No write/mutating traffic towards providers (kept for clients, reversed for the proxy's own token exchanges).** Clients may only `GET` and `HEAD` the proxied surface `/v1/<provider>/...`. Some upstreams expose mutations over `GET`, so the method filter is backed by per-provider path denials. The proxy's own routes `POST /register` and `POST /token` are not proxied requests (see "Authentication"). The proxy itself sends one kind of `POST` upstream: the OAuth client-credentials exchange that obtains **its own** app token (M1: Spotify and Tidal; see "Secret Custody"). That request is built entirely by the proxy, carries no client input, and its response never reaches a client or the cache. `POST` identify and batch pack endpoints are **planned, not yet built**.
+
+  Reversed on 2026-11-10 because Spotify's and Tidal's catalog APIs accept only a bearer token, which an app obtains by a client-credentials `POST`. Without it, both providers stay out of reach of the shared cache. The original rule read: "No write/mutating traffic. `GET` (and `HEAD`) only. Some upstreams expose mutations over `GET`, so the method filter is backed by per-provider path denials."
 
 ## Architecture
 
@@ -31,55 +41,77 @@ GET /v1/<provider>/<upstream-path>?<query>
 
 `<provider>` must be in the allowlist (below). The remainder of the path and the query string are forwarded to the upstream base URL for that provider.
 
+Two routes sit beside it and are not proxied: `POST /register` and `POST /token` (see "Authentication"). Every route except those two and the operational endpoints requires a proxy token.
+
 ### Request flow
 
 **Cache HIT**
 
+0. The global guard verifies the proxy token in `Authorization: Bearer` and then consumes the header, so it never reaches the credential refusals or the upstream. See "Authentication".
 1. The request is admitted, in a fixed order that is split by what each check is allowed to know. The credential refusals run **first**, decided from the static registry alone: header and query material, then the path reduced to its one canonical form, then credential material sitting in that path. Only then is the provider resolved fail-closed (allow-listed **and** every credential it declares configured), and only after that do the path allowlist and the `Range` rule run. Credential material is removed here, before anything downstream sees the request. See "What the refusals do and do not reveal" for why the split is load-bearing.
 2. `CacheKeyService` canonicalizes the request into a key.
-3. `RedisCacheService` finds a stored entry.
-4. The stored status, content-headers, and body bytes are replayed verbatim. `MetricsService` records a hit.
+3. `RedisCacheService` finds a stored entry that is still fresh (`freshUntil` in the future).
+4. The stored status, content-headers, and body bytes are replayed verbatim, with a proxy-generated `Cache-Control` and `Age`. `MetricsService` records a hit. A hit costs no budget.
 
 **Cache MISS**
 
-1. Steps 1 to 3 as above, but no entry is found.
-2. **Single-flight:** if another in-flight request for the same key is already fetching, this request waits on (coalesces into) that fetch instead of issuing its own.
-3. `UpstreamClient` forwards to the real upstream: it strips/normalizes inbound headers, requests standard compression (`gzip, deflate, br`, decoded transparently by fetch, so stored bytes are always uncompressed), and injects the `User-Agent` plus the credentials the provider declares, read from the secret registry at the moment of use.
-4. For a credentialed provider, the response is filtered before it is stored or returned: statuses and bodies that would reveal the state of the shared key are replaced with proxy-owned ones, and the body is checked against the live secret values (see "Upstream credential clues are filtered").
-5. The TTL policy decides whether and for how long the response is cacheable.
-6. If cacheable, `RedisCacheService` stores the entry (one Hash, pipelined `hset` + `expire`) subject to `MAX_CACHEABLE_BYTES`.
-7. The response is returned to the caller. `MetricsService` records a miss.
+1. Steps 0 to 3 as above, but no entry is found, or the entry is past `freshUntil`. An expired entry still inside its stale window is kept as a fallback (see "Stale-if-error").
+2. **Single-flight:** if another in-flight request for the same key is already fetching, this request waits on (coalesces into) that fetch instead of issuing its own. Waiting is free.
+3. **Budget:** otherwise the caller is charged the policy row's miss cost before the fetch starts, and a caller over budget gets `429` with the proxy's own `Retry-After`. If the caller is over budget but a stale fallback exists, the caller gets that entry instead (`X-Cache: STALE`), because serving it costs no upstream call. See "Budget".
+4. `UpstreamClient` forwards to the real upstream: it strips/normalizes inbound headers, requests standard compression (`gzip, deflate, br`, decoded transparently by fetch, so stored bytes are always uncompressed), and injects the `User-Agent` plus the credentials the provider declares: a static secret from the registry, or the proxy's current minted app token, read at the moment of use.
+5. For a credentialed provider, the response is filtered before it is stored or returned: statuses and bodies that would reveal the state of the shared key are replaced with proxy-owned ones, and the body is checked against the live secret values (see "Upstream credential clues are filtered").
+6. The policy row decides whether and for how long the response is cacheable. If the upstream failed (`429`, `5xx`, timeout, credential-state `502`) and a stale fallback exists, the fallback is served instead.
+7. If cacheable, `RedisCacheService` stores the entry (one Hash, pipelined `hset` + `expire`) subject to `MAX_CACHEABLE_BYTES`.
+8. The response is returned to the caller. `MetricsService` records a miss.
 
 ## Provider Allowlist (v1)
 
-> MusicBrainz is intentionally **excluded** - OHF runs its own mirror.
+> MusicBrainz is not proxied in M1. It is on the roadmap as a provider in front of the OHF mirror (**planned, not yet built**); see "Non-goals".
 
-| Provider key    | Upstream base URL                  | TTL floor | Injected credential     | Path allowlist              | Notes                                                  |
-| --------------- | ---------------------------------- | --------- | ----------------------- | --------------------------- | ------------------------------------------------------ |
-| `theaudiodb`    | https://www.theaudiodb.com         | 30d       | `X-API-KEY` header      | `/api/v2/`                  | The v1 key-in-path is refused; see below                |
-| `fanarttv`      | https://webservice.fanart.tv       | 30d       | `api_key` query         | `/v3/`                      | HTTPS; Music Assistant itself calls this host over HTTP |
-| `lrclib`        | https://lrclib.net                 | 14d       | none                    | none                        |                                                        |
-| `tunein`        | https://opml.radiotime.com         | 1h        | none                    | none                        | OPML directory                                         |
-| `radioparadise` | https://api.radioparadise.com      | 7d        | none                    | none                        | Upstream marks responses uncacheable; see TTL Policy   |
-| `itunes`        | https://itunes.apple.com           | 30d       | none                    | none                        | Anonymous search/lookup; unrelated to `applemusic`     |
-| `archive`       | https://archive.org                | 7d        | none                    | none                        | Large binaries; upstream marks responses uncacheable   |
-| `phishin`       | https://phish.in                   | 7d        | none                    | none                        | Upstream marks responses uncacheable; see TTL Policy   |
-| `radiobrowser`  | https://all.api.radio-browser.info | 1d        | none                    | none                        | `all.` is the round-robin entry host                   |
-| `applemusic`    | https://api.music.apple.com        | 30d       | `Authorization: Bearer` | `/v1/catalog/`              | Upstream marks responses uncacheable; see TTL Policy   |
-| `lastfm`        | https://ws.audioscrobbler.com      | 7d        | `api_key` query         | `/2.0/`                     |                                                        |
-| `acoustid`      | https://api.acoustid.org           | 30d       | `client` query          | `/v2/lookup`                | AcoustID names the key `client`                        |
-| `qobuz`         | https://www.qobuz.com              | 30d       | `X-App-Id` header       | `/api.json/0.2/`            | Minus the denied paths below; see "Qobuz needs a per-user token" |
+| Provider key    | Upstream base URL                  | Default TTL | Injected credential     | Path allowlist              | Notes                                                  |
+| --------------- | ---------------------------------- | ----------- | ----------------------- | --------------------------- | ------------------------------------------------------ |
+| `theaudiodb`    | https://www.theaudiodb.com         | 30d         | `X-API-KEY` header      | `/api/v2/`                  | The v1 key-in-path is refused; see below                |
+| `fanarttv`      | https://webservice.fanart.tv       | 30d         | `api_key` query         | `/v3/`                      | HTTPS; Music Assistant itself calls this host over HTTP |
+| `lrclib`        | https://lrclib.net                 | 14d         | none                    | none                        |                                                        |
+| `tunein`        | https://opml.radiotime.com         | 1h          | none                    | none                        | OPML directory                                         |
+| `radioparadise` | https://api.radioparadise.com      | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
+| `itunes`        | https://itunes.apple.com           | 30d         | none                    | none                        | Anonymous search/lookup; unrelated to `applemusic`     |
+| `archive`       | https://archive.org                | 7d          | none                    | none                        | Large binaries; the row overrides the upstream's `no-store` (`fixed`) |
+| `phishin`       | https://phish.in                   | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
+| `radiobrowser`  | https://all.api.radio-browser.info | 1d          | none                    | none                        | `all.` is the round-robin entry host                   |
+| `applemusic`    | https://api.music.apple.com        | 24h         | `Authorization: Bearer` (static token) | `/v1/catalog/` | Per-path rows override the upstream's `private`; see TTL Policy |
+| `lastfm`        | https://ws.audioscrobbler.com      | 7d          | `api_key` query         | `/2.0/`                     |                                                        |
+| `acoustid`      | https://api.acoustid.org           | 90d         | `client` query          | `/v2/lookup`                | AcoustID names the key `client`                        |
+| `qobuz`         | https://www.qobuz.com              | 30d         | `X-App-Id` header       | `/api.json/0.2/`            | Minus the denied paths below; see "Qobuz needs a per-user token" |
+| `spotify`       | https://api.spotify.com            | 6h          | `Authorization: Bearer` (minted app token) | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/` | Catalog, search and public playlists only; see below |
+| `tidal`         | https://openapi.tidal.com          | 24h         | `Authorization: Bearer` (minted app token) | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults/`, `/v2/searchSuggestions/` | Playlists only behind `TIDAL_PLAYLISTS_ENABLED`; see below |
 
-All injected credentials are shared **app-level** keys, never per-user credentials. Six of the thirteen providers are credentialed (`theaudiodb`, `fanarttv`, `applemusic`, `lastfm`, `acoustid`, `qobuz`); the other seven are anonymous. The set of names the proxy injects is also the set it refuses from clients: both are derived from the same `credentials` declaration in the registry, so they cannot drift apart.
+"Default TTL" is the TTL of the provider's last, catch-all policy row, which `TTL_FLOOR_<KEY>` overrides. Per-path rows (search, lookups by code, playlists) are listed under "TTL Policy".
+
+All injected credentials are shared **app-level** credentials, never per-user ones. Eight of the fifteen providers are credentialed (`theaudiodb`, `fanarttv`, `applemusic`, `lastfm`, `acoustid`, `qobuz`, `spotify`, `tidal`); the other seven are anonymous. Six of them inject a static secret. `spotify` and `tidal` inject a bearer token that the proxy mints for itself through the OAuth client-credentials grant; see "Secret Custody". The set of names the proxy injects is also the set it refuses from clients: both come from the same `credentials` declaration in the registry, so they cannot drift apart. `Authorization` is always refused from clients, whatever the provider. The proxy's own token arrives in that header, but the guard consumes it before the refusals run (see "Authentication").
+
+### Planned providers (not yet built)
+
+These follow M1, in roughly this order. Each will get a registry entry, a path allowlist and policy rows like the providers above:
+
+- **Qobuz proxy-side login**: an OHF-owned account whose session token the proxy injects as `X-User-Auth-Token`. That would make `qobuz` usable; see "Qobuz needs a per-user token".
+- **`deezer`**: the public catalog on `api.deezer.com`, anonymous. `deezer_decrypt_key` stays `hold`.
+- **`musicbrainz`**: the OHF mirror, base URL from configuration.
+- **`wikipedia`**: the language in the path, from a bounded language allowlist, because the upstream host is per language.
+- **`coverartarchive`**: JSON endpoints only. Image redirects to archive.org are not followed into the cache.
 
 ### Path constraints
 
-Six providers carry a path allowlist - the same six that are credentialed - because their host also serves surfaces a shared app-level key must never be aimed at:
+Eight providers carry a path allowlist - the same eight that are credentialed - because their host also serves surfaces a shared app-level credential must never be aimed at:
 
 - `theaudiodb` serves `/api/v2/` only. Everything else on `www.theaudiodb.com` is the web site, which the key has no business being attached to. v1 is outside the allowlist: its key-in-path shape is refused with a named `400` first, and every other v1 shape answers the shared `404`; see "TheAudioDB v1 is refused".
 - `fanarttv` serves `/v3/` only, which is the whole of the fanart.tv webservice API.
 - `applemusic` serves `/v1/catalog/` only. Everything under `/v1/me/` additionally requires a per-user Music-User-Token the proxy does not hold, and the library endpoints there are writes.
 - `lastfm` serves `/2.0/` only, `acoustid` serves `/v2/lookup` only: these are the read surfaces the app-level key is scoped to.
+- `spotify` serves `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search` and `/v1/playlists/` only. Nothing under `/v1/me`, `/v1/users`, `/v1/browse`, the player or the library is reachable: those surfaces are per-user, and the proxy's app token must never be aimed at them. Shows, episodes and audiobooks are not on the M1 allowlist. A private playlist answers `404` to an app token. The proxy caches that as a negative entry, and MA then calls Spotify directly with the user's own token.
+- `tidal` serves `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults/` and `/v2/searchSuggestions/`. `/v2/playlists/` is added only when `TIDAL_PLAYLISTS_ENABLED` is on. That switch stays off until a live call shows that an app token can read public playlists: Tidal staff have said playlists need a user token, while Tidal's OpenAPI document says an app token can read them. If the app token cannot read them, Tidal playlists are not proxied at all, because a user token is never proxied.
+
+> **Spotify regression note.** MA's Spotify app is in Extended Quota Mode. If Spotify ever moves it back to Development Mode, three things break together: public-playlist caching (`/playlists/{id}/items` then works only for playlists the app owner owns or collaborates on), Spotify multi-get decomposition (the batch endpoints are removed in that mode) and 50-result search pages (search `limit` drops to 10).
 - `qobuz` serves `/api.json/0.2/`, minus an explicit deny list. Qobuz delivers mutations over `GET`, so the `GET`-only rule does not stop them: `favorite/create`, `favorite/delete`, `favorite/toggle`, `playlist/create`, `playlist/delete`, `playlist/deleteTracks`, `playlist/addTracks`, `playlist/update`, `playlist/subscribe`, `playlist/unsubscribe` and `user/logout` are denied for that reason. Each is listed by name: `playlist/deleteTracks` was once refused only because it happens to start with `playlist/delete`, and `playlist/addTracks`, which Music Assistant's own Qobuz client issues over `GET`, was not refused at all. `user/login` is denied because it carries a plaintext password in the query string, which must never reach a log line or a cache key. `track/getFileUrl` is denied because it is signed with the Qobuz app secret, is bound to a per-user token and a timestamp, and is never cacheable.
 
 Denied prefixes always win over allowed ones, matching is case-insensitive, and the check runs **before** any credential is attached, so a refused path never causes a shared key to leave the process. A refused path answers `404`, not `403`: a `403` would confirm that the path exists on the upstream and is merely out of bounds here.
@@ -100,13 +132,19 @@ This is the right refusal rather than a gap to patch. v1 only ever worked becaus
 
 Nothing about the provider entry is wrong, and the fix is not in this proxy: sharing one fleet-wide cached payload only makes sense for a response that does not depend on who asked, and a per-user-authorized Qobuz read is not that response. The entry is kept because the path allowlist, the deny list and the credential custody rules around it are all still the right shape if Qobuz ever exposes an app-authorized read surface. Until then, treat `qobuz` as configured-but-dead and do not route Music Assistant traffic to it.
 
+**Planned, not yet built:** the proxy logs in to an OHF-owned Qobuz account itself and injects that account's session token as `X-User-Auth-Token` alongside `X-App-Id`. That token is the proxy's own and is never a caller's, so the "never per-user credentials" rule still holds. `user/login` stays denied to clients.
+
 ### Why `theaudiodb` is pinned to `www.`
 
 The apex `theaudiodb.com` issues a 301 to `www.theaudiodb.com`. Per the fetch specification, a cross-origin redirect strips only `Authorization` and `Cookie` from the reissued request: every other header, including the injected `X-API-KEY`, is re-sent to the redirect target. Pinning the base URL to the `www.` host removes both the extra hop and the re-send.
 
 ## Secret Custody
 
-The proxy manages 14 shared app-level secrets, split into two custody classes. The class is declared in the secret catalog and enforced at boot: a provider that declares a credential whose secret is not marked `inject` is a startup failure, not a runtime leak.
+The proxy manages 17 shared app-level provider secrets, split into three custody classes: `inject`, `exchange` and `hold`. The class is declared in the secret catalog and enforced at boot. Each of these is a startup failure, not a runtime leak:
+
+1. a static `query`, `header` or `bearer` injection that references anything other than an `inject` secret;
+2. an `exchange` secret referenced by anything other than the minter its catalog entry names, or a minted-bearer injection that names a minter that does not exist;
+3. a `hold` secret referenced by anything at all.
 
 **`inject` (6).** Attached to an outbound upstream request by the provider that declares them, per the table above:
 
@@ -119,26 +157,42 @@ The proxy manages 14 shared app-level secrets, split into two custody classes. T
 | `acoustid_api_key`   | `ACOUSTID_API_KEY`   | `acoustid`   | `client` query          |
 | `qobuz_app_id`       | `QOBUZ_APP_ID`       | `qobuz`      | `X-App-Id` header       |
 
-**`hold` (8).** Validated at startup and registered for redaction, but **never injected and never vended**. A `GET`-only proxy that never hands a secret to a caller simply has no injection point for them: each of these is either not an HTTP credential at all, or is used only on a `POST` exchange, or is meaningful only alongside a per-user token the proxy does not and will not hold.
+**`exchange` (4).** Used server-side, and only by a token minter, to obtain the proxy's own upstream app token through the OAuth client-credentials grant. They are **never attached to a proxied request and never vended**. The minted token is what gets injected (`Authorization: Bearer`). It is held in process memory, refreshed before it expires, and added to the redaction set before first use.
+
+| Secret                    | Environment variable      | Minter    | Token endpoint                                                     |
+| ------------------------- | ------------------------- | --------- | ------------------------------------------------------------------ |
+| `spotify_client_id`       | `SPOTIFY_CLIENT_ID`       | `spotify` | `POST https://accounts.spotify.com/api/token`, HTTP Basic          |
+| `spotify_client_secret`   | `SPOTIFY_CLIENT_SECRET`   | `spotify` | as above                                                           |
+| `tidal_app_client_id`     | `TIDAL_APP_CLIENT_ID`     | `tidal`   | `POST https://auth.tidal.com/v1/oauth2/token`, credentials in body |
+| `tidal_app_client_secret` | `TIDAL_APP_CLIENT_SECRET` | `tidal`   | as above                                                           |
+
+`spotify_client_id` moved from `hold` to `exchange`: the proxy now uses MA's existing Spotify app, which is in Extended Quota Mode, for its own client-credentials token. `spotify_client_secret` and the `tidal_app_*` pair (an OHF Tidal developer-portal app) are new. A minted provider counts as configured when all of its minter's `exchange` secrets are set, not when it currently holds a live token. Otherwise a failed refresh would flip the provider from `502` to `404` and break the refusal parity described below.
+
+Reversed on 2026-11-10 because the proxy now performs client-credentials exchanges for its own app tokens. The custody model used to say there was deliberately no third class: "A `GET`-only proxy that never hands a secret to a caller simply has no injection point for them." The `exchange` class keeps the half of that rule that matters. These secrets are still never sent anywhere except their provider's token endpoint, and still never reach a caller.
+
+**`hold` (7).** Validated at startup and registered for redaction, but **never injected, never exchanged and never vended**. Each of these is either not an HTTP credential at all, or is meaningful only alongside a per-user token the proxy does not and will not hold.
 
 | Secret                   | Environment variable     | Why it is held rather than injected                                                                                                           |
 | ------------------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `deezer_decrypt_key`     | `DEEZER_DECRYPT_KEY`     | Not an HTTP credential. It is the Blowfish master secret used client-side to decrypt track chunks, and is never sent to Deezer in any request.   |
-| `spotify_client_id`      | `SPOTIFY_CLIENT_ID`      | OAuth token-exchange material, used only on a `POST` to the token endpoint. The Spotify data plane carries a per-user Bearer token.              |
-| `tidal_client_id_v2`     | `TIDAL_CLIENT_ID_V2`     | OAuth token-exchange material, `POST` only. The Tidal data plane carries a per-user Bearer token.                                                |
-| `tidal_client_secret_v2` | `TIDAL_CLIENT_SECRET_V2` | OAuth token-exchange material, `POST` only, and a client secret: it belongs in a token exchange, never on a read path.                           |
+| `tidal_client_id_v2`     | `TIDAL_CLIENT_ID_V2`     | MA's device-login client. It only makes sense for a user's device-code or refresh exchange, and that pass-through was dropped for good on 2026-11-10 because a user token is never proxied. Held for good. |
+| `tidal_client_secret_v2` | `TIDAL_CLIENT_SECRET_V2` | Same device-login client, and a client secret. Held for good for the same reason.                                                                |
 | `tidal_client_id`        | `TIDAL_CLIENT_ID`        | Legacy pair, removed from Music Assistant in the official-API migration. Retained only so the value is recognized and redacted.                  |
 | `tidal_client_secret`    | `TIDAL_CLIENT_SECRET`    | Same legacy pair. Even when it was in use it was never transmitted in any HTTP request.                                                          |
 | `lastfm_api_secret`      | `LASTFM_API_SECRET`      | Signs Last.fm `POST` write methods, and a signature is useless without a per-user session key. Reads need only `lastfm_api_key`.                 |
 | `qobuz_app_secret`       | `QOBUZ_APP_SECRET`       | Signs exactly one endpoint, `track/getFileUrl`, which is per-user, time-bound and never cacheable. That path is on the `qobuz` deny list.        |
 
-Holding a secret without an injection point is deliberate rather than vestigial. These are values the deployment already has to hand, and registering them here is what lets the redaction layer recognize them: if one ever turns up in a URL, a log line, an exception, a Sentry event, a response body or a cache entry, it is caught by the same machinery that protects the injected six instead of passing through unrecognized. Every one of the 14 is optional. Leaving an injected secret unset takes exactly one provider out of service; leaving a held one unset costs nothing but that recognition.
+Holding a secret without an injection point is deliberate rather than vestigial. These are values the deployment already has to hand, and registering them here is what lets the redaction layer recognize them: if one ever turns up in a URL, a log line, an exception, a Sentry event, a response body or a cache entry, it is caught by the same machinery that protects the injected and exchanged secrets instead of passing through unrecognized. Every one of the 17 is optional. Leaving an injected secret, or one of a minter's exchange secrets, unset takes exactly one provider out of service; leaving a held one unset costs nothing but that recognition.
+
+The redaction set is **append-only at runtime**. Minted app tokens are added to it before they are first used, and a superseded token stays masked for the life of the process. That is bounded: one token per minter per refresh, a few dozen a day.
+
+**Proxy-own keys.** Two secrets belong to the proxy itself rather than to a provider: the Ed25519 signing key for proxy access tokens (`AUTH_SIGNING_JWK`) and the HMAC salt for hashed client addresses (`IP_HASH_SALT`). They are not upstream credentials, so the custody classes above do not describe them and they are not in the provider catalog. They are registered with the same redaction set, the signing key as both the raw environment string and its private `d` member, so neither can reach a log, an exception, Sentry or a response. The password embedded in each Redis and Postgres connection URL is registered the same way.
 
 > **Never build a per-track key-derivation endpoint for `deezer_decrypt_key`.** Deriving a per-track key from the master secret is an obvious-looking convenience and is unsafe here in a way rate limiting cannot fix: the derivation is invertible, so a single derived key returned to a caller recovers the master secret in full. There is no "one track" exposure to bound. The master secret stays server-side, unused by the proxy, and the derivation stays on the client that already has it.
 
 ## Cache-key Canonicalization
 
-The cache key is a SHA-256 over a canonical representation, prefixed with `mapx:v2:`.
+The cache key is a SHA-256 over a canonical representation, prefixed with `mapx:v3:`.
 
 Canonical inputs:
 
@@ -152,9 +206,10 @@ Explicitly **excluded** from the key:
 
 - Credential-shaped query parameters and headers. These are not filtered during canonicalization: they are **stripped from the inbound request before it reaches the canonicalizer** (see "Downstream credentials are refused"). A credential name is constant per provider, so it would only fragment the cache, and a credential *value* must never be able to reach the key input, the stored `canon` field or the stored `upstream` field. Stripping first makes that structural rather than a filter that has to be remembered at each site.
 - `Accept-Encoding` - the proxy picks the outbound value itself and stores the decoded (uncompressed) bytes, so encoding never varies the stored representation. The one request shape where the outbound value differs, a `Range` request, never reaches the cache at all.
+- The caller's identity and the matched policy row. Every registered client shares one entry; the policy row is resolved from the same canonical path and query the key is hashed from, so it cannot select a different entry. The one deliberate addition is a Spotify playlist page, whose key also carries the playlist's current `snapshot_id` (see "TTL Policy"). That value is appended to the canonical string, and the upstream URL is not changed.
 
 ```
-key = "mapx:v2:" + sha256( provider | method(GET/HEAD→GET) | canonicalPath | sortedQuery | boundedAccept | boundedAcceptLanguage )
+key = "mapx:v3:" + sha256( provider | method(GET/HEAD→GET) | canonicalPath | sortedQuery | boundedAccept | boundedAcceptLanguage )
 ```
 
 The canonicalizer sees a request from which credential material has already been removed, so `sortedQuery` needs no exception list of its own.
@@ -193,20 +248,76 @@ A refusal answers exactly as an unknown provider does: `404` with the shared ref
 
 ## TTL Policy
 
-1. If the upstream response is `Cache-Control: no-store`, `no-cache` or `private`, it is **uncacheable** - pass through, do not store. `no-cache` is uncacheable here for the same reason as `no-store`: the proxy has no revalidation path, so an entry it stored would be served stale for the whole provider floor rather than re-checked. Only the bare directive counts; the qualified form (`no-cache="set-cookie"`, which restricts named fields rather than the response) stays cacheable.
+How long a response stays fresh is decided by a **policy table**: per provider, an ordered list of rows. The first matching row wins, and the last row has no match condition (the provider's default). The row is resolved from the **canonical** path and the credential-stripped query, the same values the cache key is hashed from.
+
+| Column | Meaning |
+| --- | --- |
+| match | Path prefix, path pattern and/or a query predicate. Absent on the default row |
+| TTL | Seconds the entry is fresh |
+| mode | `floor`: the original rule, described below. `fixed`: the row's TTL is used whatever the upstream's `Cache-Control` or `Expires` say, including `private`, `no-store` and `no-cache` |
+| miss cost | Budget points charged to the caller who leads an upstream fetch (see "Budget") |
+| negative TTL | TTL for a stored `404`/`410`; defaults to the provider's error TTL |
+| stale window | Seconds past freshness during which the entry may be served on upstream failure. Default 7 days, capped at 7 days, `0` turns it off |
+
+For `floor` rows, the original rule still applies:
+
+1. If the upstream response is `Cache-Control: no-store`, `no-cache` or `private`, it is **uncacheable** - pass through, do not store. `no-cache` is uncacheable here for the same reason as `no-store`: the proxy has no revalidation path, so an entry it stored would be served stale for the whole TTL rather than re-checked. Only the bare directive counts; the qualified form (`no-cache="set-cookie"`, which restricts named fields rather than the response) stays cacheable.
 2. Otherwise the candidate TTL is taken in priority order: `s-maxage` > `max-age` > `Expires` (converted to a relative TTL).
-3. The result is clamped to the **per-provider floor** (from the table / `TTL_FLOOR_*` overrides) when the upstream value is absent or shorter than the floor.
-4. A global **cap of ~60 days** is applied so nothing is stored effectively forever.
+3. The result is raised to the row's TTL when the upstream value is absent or shorter.
+4. A **cap** is applied so nothing is stored effectively forever: about 60 days, or the row's own TTL when that is longer (the 90-day AcoustID row).
+
+`TTL_FLOOR_<KEY>` overrides the TTL of a provider's **default row only**, so one variable cannot flatten the per-path rows.
+
+### Starting policy rows (M1)
+
+Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for everything else.
+
+| Provider · resource | TTL | Mode | Cost | Negative | Stale |
+| --- | --- | --- | --- | --- | --- |
+| fanarttv · all | 30 d | floor | 1 | 24 h | 7 d |
+| theaudiodb · by MBID | 30 d | floor | 3 | 7 d | 7 d |
+| theaudiodb · name search | 24 h | floor | 3 | 24 h | 1 h |
+| acoustid · lookup | 90 d | floor | 5 | 7 d | 7 d |
+| lastfm · artist info / similar | 7 d | floor | 5 | 24 h | 7 d |
+| lastfm · recommendations | 24 h | floor | 5 | 6 h | 7 d |
+| applemusic · catalog by id | 24 h | **fixed** | 2 | 1 h | 7 d |
+| applemusic · search | 6 h | **fixed** | 2 | 10 min | 1 h |
+| applemusic · `filter[isrc]` / `filter[upc]` | 7 d | **fixed** | 2 | 10 min | 7 d |
+| phishin, archive, radioparadise · default | provider default | **fixed** | 1 | provider error TTL | 7 d |
+| lrclib, tunein, itunes, radiobrowser, qobuz · default | provider default | floor | 1 | provider error TTL | 7 d |
+| spotify · search with `isrc:`/`upc:` | 7 d | fixed | 2 | 10 min | 1 h |
+| spotify · search | 6 h | fixed | 2 | 10 min | 1 h |
+| spotify · playlist head `/v1/playlists/{id}` | 10 min | fixed | 2 | 1 h | 1 h |
+| spotify · playlist page `/v1/playlists/{id}/(tracks\|items)` | 24 h, keyed by `snapshot_id` (10 min without it) | fixed | 2 | 1 h | 1 h |
+| spotify · catalog (default) | 6 h | fixed | 2 | 1 h | 7 d |
+| tidal · search | 6 h | fixed | 2 | 10 min | 1 h |
+| tidal · `filter[isrc]` / `filter[barcodeId]` | 7 d | fixed | 2 | 10 min | 7 d |
+| tidal · playlist (only with `TIDAL_PLAYLISTS_ENABLED`) | 1 h | fixed | 2 | 10 min | 1 h |
+| tidal · catalog (default) | 24 h | fixed | 2 | 1 h | 7 d |
+
+**Spotify playlist pages.** A page is keyed by the playlist's current `snapshot_id`, so it can be kept for 24 hours and still change the moment the playlist does. The proxy reads the snapshot from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`, which is cached for 10 minutes and not charged to the caller. This is the first place the proxy parses a payload. It reads only `snapshot_id`, requires a short token-shaped string, and falls back to the unkeyed 10-minute behaviour on anything else.
+
+**Planned, not yet built:** background revalidation (stale-while-revalidate). M1 serves stale only on error.
+
+### Response headers for MA
+
+The upstream's `Cache-Control` is no longer the truth once a row can override it, so the proxy generates its own and never copies the upstream's:
+
+- a stored entry served as `HIT` or `STALE`: `Cache-Control: private, max-age=<freshUntil − storedAt>` and `Age: <now − storedAt>`. A stale answer therefore shows `Age` greater than `max-age`, as RFC 9111 requires. `private` because each response goes to one registered client;
+- a `MISS` that was stored: the same `max-age`, no `Age`;
+- anything not stored (`BYPASS`, errors, responses too large to store): `Cache-Control: no-store`.
+
+`X-Cache` is `HIT`, `MISS`, `STALE` or `BYPASS`. No `Warning` header is emitted, because RFC 9111 made it obsolete.
 
 A `HEAD` is never stored, whatever the TTL works out to. It shares the `GET` cache key by design, so storing one would pin `200` with a zero-byte body under that key for the whole TTL and starve every later `GET` of the real body. A `HEAD` miss is fetched, returned and dropped; it is deliberately not upgraded to an upstream `GET`, which would turn a cheap client request into an expensive one. Serving a `HEAD` from an entry a `GET` already stored stays correct and is unaffected.
 
 That split is visible to the client, and it is meant to be. **A `HEAD` carries the GET's validators only on a HIT.** On a hit there is a stored body behind the response, so the proxy sets `Content-Length` from it and applies the ETag Express would have generated for the equivalent `GET` - the HEAD path ends via `res.end()`, which skips the generation `res.send()` performs, so without that a conditional client saw a validator on the `GET` and none on the `HEAD` for the same resource. On a **miss** it sets neither ([`proxy.controller.ts:83`](../src/proxy/proxy.controller.ts)). The body behind a HEAD miss is zero bytes by design, so `Content-Length: 0` and a generated `W/"0-47DEQpj..."` are both claims about a resource this response never saw - a perfectly well-formed validator for something that is neither empty nor that ETag, which a conditional `GET` would then act on. An upstream `ETag` and `Last-Modified` replayed from a stored entry still win, on both paths.
 
-### Providers that never cache
+### Providers that used to never cache
 
-Rule 1 is not hypothetical. Four upstreams were observed answering with `private`, `no-store` or `no-cache` on every response: `applemusic`, `phishin`, `archive` and `radioparadise`. For those providers the proxy is a pass-through that adds a hop and nothing else - every request is a MISS, nothing is ever stored, and their TTL floors in the registry (and the matching `TTL_FLOOR_*` overrides) are dead configuration. This is honest behaviour rather than a bug: honoring the upstream's own directive is the "manage only TTL" rule working as designed. It is called out because the metrics for those providers will show a 0% hit rate permanently, which is the expected steady state and not an incident, and because tuning their TTL floors will never change anything.
+Four upstreams answer with `private`, `no-store` or `no-cache` on every response: `applemusic`, `phishin`, `archive` and `radioparadise`. Under the original rule the proxy was a pass-through for them: every request was a MISS and nothing was ever stored. Their rows are now `fixed`, so their responses are stored for the row's TTL. For `applemusic` this deliberately overrides an explicit `no-store`. The override is scoped to the rows listed above, and every other provider keeps `floor`.
 
-Overriding this would mean ignoring an upstream's explicit instruction not to share its response, which is exactly the decision a transparent proxy does not get to make on the fleet's behalf.
+Reversed on 2026-11-10 because the four providers had a permanent 0% hit rate, while their catalog responses do not depend on who asked: they are fetched with one app-level credential, or none, and are the same for every caller. The original rule read: "Honor the upstream `Cache-Control`/`Expires`; apply a per-provider floor when absent or too short; cap at a sane maximum", and on these four providers: "Overriding this would mean ignoring an upstream's explicit instruction not to share its response, which is exactly the decision a transparent proxy does not get to make on the fleet's behalf."
 
 ## Header Handling
 
@@ -221,7 +332,7 @@ Overriding this would mean ignoring an upstream's explicit instruction not to sh
 
 **On the outbound (upstream → client) leg:**
 
-- Strip `Set-Cookie` and the upstream cache/age headers (`Cache-Control`, `Expires`, `Age`, `Pragma`) - TTL is managed internally, not leaked.
+- Strip `Set-Cookie` and the upstream cache/age headers (`Cache-Control`, `Expires`, `Age`, `Pragma`). TTL is managed internally, and the proxy emits its own `Cache-Control` and `Age` instead (see "Response headers for MA").
 - **Store only a whitelist** of content-describing headers: `Content-Type`, `Content-Language`, `ETag`, `Last-Modified`, `Content-Disposition`.
 
 ## Redis Value Schema
@@ -232,12 +343,15 @@ Each cached entry is **one Redis Hash** keyed by the cache key, with fields:
 | ---------- | --------------------------------------------------------------- |
 | `status`   | HTTP status code of the stored response                         |
 | `headers`  | JSON object of the whitelisted content-headers                  |
-| `storedAt` | Timestamp the entry was written                                 |
+| `storedAt` | Timestamp the entry was written (epoch seconds)                 |
+| `freshUntil` | Epoch seconds when the entry stops being fresh: `storedAt + TTL` |
 | `upstream` | Resolved upstream URL, injected secrets redacted (debug/audit)  |
 | `canon`    | The canonical key input string (debug/audit)                    |
 | `body`     | The raw response body as a Buffer (uncompressed bytes)          |
 
-Writes use a pipeline: `hset` of all fields followed by `expire` with the computed TTL. Bodies larger than `MAX_CACHEABLE_BYTES` are **not** stored - the response is still streamed to the client, just not cached.
+Writes use a pipeline: `hset` of all fields followed by `expire` with the **hard expiry**, which is TTL + the row's stale window, so no entry is ever left without an expiry. A read treats an entry past `freshUntil` as stale, and so does an entry with a missing or unparsable `freshUntil`. Negative entries (`404`/`410`) are written with a stale window of 0. Bodies larger than `MAX_CACHEABLE_BYTES` are **not** stored - the response is still streamed to the client, just not cached.
+
+The cache Valkey runs `allkeys-lfu`, which evicts by access frequency and ignores TTL. A long hard expiry therefore does not protect a stale key: cold stale entries are evicted first under memory pressure. That bounds the memory cost of the stale window, at the price of losing cold entries just when an outage would make them useful.
 
 ### The cache is a best-effort dependency
 
@@ -247,68 +361,124 @@ This replaces a real outage shape. The write happens *after* the upstream has al
 
 The read path deliberately catches decode failures too, not only connection failures: an entry whose `headers` field will not `JSON.parse` is an entry that cannot be served, and treating it as a miss refetches and overwrites it, where throwing would pin a `500` on that key until its TTL ran out.
 
-The cost of degrading is that a broken cache is quiet, so every fault is logged - a read fault at `warn` (indistinguishable from a miss, request still succeeded), a write fault at `error` (nothing downstream notices, and the next identical request pays for another upstream fetch). Keys are `mapx:v2:<sha256>` hashes, so naming one in a log leaks nothing about the request behind it, and the error's own type is logged alongside its message so a `SyntaxError` from a poisoned entry is distinguishable at a glance from a `ReplyError` out of Redis.
+The cost of degrading is that a broken cache is quiet, so every fault is logged - a read fault at `warn` (indistinguishable from a miss, request still succeeded), a write fault at `error` (nothing downstream notices, and the next identical request pays for another upstream fetch). Keys are `mapx:v3:<sha256>` hashes, so naming one in a log leaks nothing about the request behind it, and the error's own type is logged alongside its message so a `SyntaxError` from a poisoned entry is distinguishable at a glance from a `ReplyError` out of Redis.
 
 > **`pipeline.exec()` does not reject on a per-command error.** It reports each command's failure *inside* its result array and rejects only when the pipeline as a whole could not be run, so an `OOM command not allowed` against a full `maxmemory` instance - the exact failure the eviction policy documented under "Security Hardening" is *designed* to produce - resolved normally with the error tucked inside and was discarded. The cache simply stopped filling, with nothing in the log to say so. The results array is now inspected explicitly ([`redis-cache.service.ts:123`](../src/redis/redis-cache.service.ts)).
 
 ### Cache namespace
 
-Keys are prefixed `mapx:v2:`. The namespace moved from v1 with the credential-handling rework, because entries written under v1 predate the stripping of client-supplied credential parameters: a v1 entry may have been fetched using a caller's own key and then served to the whole fleet. Bumping the prefix abandons those entries outright rather than depending on an operator remembering to flush the cache during rollout. Old keys expire on their existing TTLs and are evicted under `allkeys-lru` in the meantime.
+Keys are prefixed `mapx:v3:`. The namespace moved to v3 with the policy table and `freshUntil`: a v2 entry has no `freshUntil` and was stored under the honor-upstream rule. No production deployment existed, so the bump costs nothing.
+
+It moved from v1 to v2 with the credential-handling rework, because entries written under v1 predate the stripping of client-supplied credential parameters: a v1 entry may have been fetched using a caller's own key and then served to the whole fleet. Bumping the prefix abandons old entries outright rather than depending on an operator remembering to flush the cache during rollout. Old keys expire on their existing TTLs and are evicted in the meantime.
 
 ## Negative / Error Caching
 
-- `404` / `410`: cached briefly (`ERROR_TTL_SECONDS`) to absorb repeated misses for genuinely-missing resources.
-- `5xx`: **never cached** - always re-attempt upstream.
-- `429`: **passed through** to the client, **not cached**. For a credentialed provider the upstream `Retry-After` is suppressed rather than relayed: see "Upstream credential clues are filtered".
-- `401` / `403` from a credentialed provider: **never relayed and never cached**. The client sees a proxy-owned `502`, for the same reason.
+- `404` / `410`: cached for the policy row's negative TTL (default `ERROR_TTL_SECONDS`) to absorb repeated misses for genuinely-missing resources. A negative entry has no stale window.
+- `5xx`: **never cached** - always re-attempt upstream. A stale fallback is served instead when one exists (see "Stale-if-error").
+- `429`: **passed through** to the client, **not cached**, unless a stale fallback exists. For a credentialed provider the upstream `Retry-After` is suppressed rather than relayed: see "Upstream credential clues are filtered". This `429` is the upstream's. The proxy's own budget `429` is a different answer with its own `Retry-After` (see "Budget").
+- `401` / `403` from a credentialed provider: **never relayed and never cached**. The client sees a proxy-owned `502`, for the same reason. On a minted app token, a `401` first triggers one forced token refresh and one retry; if that still fails, the answer is the same `502`. A `403` is not retried.
 - `3xx`: **never cached.** Redirects are followed, so a `3xx` that reaches the store is one fetch could not follow (no `Location`, a `300`, a `304`), and it would be replayed without its `Location` anyway. For a credentialed provider it was also stored with the upstream's own `private` or `no-store` already discarded by the sanitizer, for the whole provider floor. Only `2xx` responses are stored on the success path.
 - Requests carrying a `Range` header are handled differently by provider class, and never cached either way:
   - For the **seven anonymous** providers the request **bypasses** the cache entirely: forwarded and returned, not stored, to avoid storing or serving partial bodies.
-  - For the **six credentialed** providers it is **refused with the shared `404`** ([`proxy.service.ts:377`](../src/proxy/proxy.service.ts)). A range read is not a real use case for a metadata API, and allowing one would turn the proxy into an unmetered, uncached credentialed upstream that a client could drive one byte range at a time. It answers `404 Unknown provider` rather than a `400` naming the reason because this check is only reachable *after* the provider resolved, which means its secret is configured: a distinct answer here announced that this deployment holds that key. Unlike the credential refusals, the check cannot be moved ahead of resolution - it depends on whether the provider is credentialed *and* in service - so the diagnostic goes to the debug log and the `bypassRefused` counter instead, where an operator can see it and a caller cannot.
+  - For the **credentialed** providers it is **refused with the shared `404`** ([`proxy.service.ts:377`](../src/proxy/proxy.service.ts)). A range read is not a real use case for a metadata API, and allowing one would turn the proxy into an unmetered, uncached credentialed upstream that a client could drive one byte range at a time. It answers `404 Unknown provider` rather than a `400` naming the reason because this check is only reachable *after* the provider resolved, which means its secret is configured: a distinct answer here announced that this deployment holds that key. Unlike the credential refusals, the check cannot be moved ahead of resolution - it depends on whether the provider is credentialed *and* in service - so the diagnostic goes to the debug log and the `bypassRefused` counter instead, where an operator can see it and a caller cannot.
 
 Error bodies from a credentialed provider are replaced with a proxy-owned body rather than proxied through, so an upstream that echoes request parameters back in its error text cannot become a side channel.
+
+### Stale-if-error
+
+An entry past `freshUntil` but inside its hard expiry is a **stale fallback**. A request that finds one goes on as a miss (join, charge, lead the fetch) and holds the fallback. The fallback is served with `X-Cache: STALE` when:
+
+- the upstream answers `429` or `5xx`;
+- the fetch fails with the proxy-owned `502` (timeout, network error, or no valid minted token);
+- the upstream answer was replaced by the credential-state `502`;
+- the caller's own budget is exhausted. A stale answer costs no upstream call, so it is better than a `429`.
+
+A fresh `2xx` replaces the entry, and a `404`/`410` replaces it with a negative entry. Serving stale never rewrites the entry or extends its expiry, and never emits `Warning` (obsolete since RFC 9111). Serving stale on `429` is outside RFC 5861, which defines `stale-if-error` for `500`, `502`, `503` and `504` only. It is a deliberate opt-in, the same one nginx offers as `proxy_cache_use_stale http_429`. `X-Cache: STALE` reveals nothing about the shared key that the upstream status the client would otherwise see does not already reveal.
+
+**Upstream cool-down.** When a provider answers `429` with `Retry-After`, the proxy remembers `coolUntil = now + min(Retry-After, 300 s)` for that provider in process memory. Until then, a request that holds a stale fallback is answered `STALE` with no upstream call and no charge, and a request without one proceeds as usual. The header itself is still never relayed. Tidal is the main case: it sends `Retry-After` and no other rate-limit headers.
 
 ## Single-flight
 
 Per-instance request coalescing: concurrent requests for the same cache key share a single in-flight upstream fetch, so a cold key under a thundering herd produces one upstream call, not N.
 
-> Cross-replica note: single-flight is per-instance. With multiple replicas, up to one in-flight fetch per replica is possible for the same cold key. This is an acceptable, bounded amplification at the current fleet/replica ratio; a cross-replica lock (e.g. a short Redis `SET NX` lease) can be added later if needed.
+**Only the leader pays.** The budget is charged *before* a flight exists: a request first tries to join an existing flight (free), and only otherwise is charged and starts one. A budget `429` therefore belongs to the caller that was refused and can never be handed to the callers waiting on a shared promise. The cost is a single Redis round trip during which another worker may store the entry. The leader then rechecks the cache, gets a hit it has already paid for, and is not refunded.
+
+> Cross-replica note: single-flight is per-instance. In the bare-metal deployment nginx sends each request URI to one worker (`hash $request_uri consistent`). It hashes the **raw** URI, though, while the cache key is canonical: `?a=1&b=2` and `?b=2&a=1`, or two percent-encodings of one path, share a cache key but can reach different workers. So the bound is one in-flight fetch per distinct spelling's worker: one per node when every caller spells a request the same way (MA does, since it builds its URLs one way), and at worst one per worker per node (4–6) for a key requested under several spellings. Across nodes that multiplies by the node count. The amplification is bounded and acceptable. A cross-node lock (for example a short Redis `SET NX` lease, which would also cover differently spelled requests) is **planned, not yet built**, if metrics show duplicates.
 
 ## Music Assistant Integration
 
-Integration is **env-gated** in Music Assistant via `MASS_PUBLIC_PROXY_BASE`:
+The contract the Music Assistant server is built against is **`docs/INTERFACE.md`** (written at the end of M1): routes, the auth flow with example requests, the required and forbidden headers, status codes, `X-Cache` and `Cache-Control`/`Age`, the budget numbers, and which calls must stay direct.
 
-- When set (e.g. `http://localhost:3002`), MA transparently routes nine allow-listed providers through `<MASS_PUBLIC_PROXY_BASE>/v1/<provider>/...` instead of calling them directly. Eight are matched by exact host and `radiobrowser` by host suffix, because it rotates across mirrors (`PUBLIC_PROXY_PROVIDERS` in `public_proxy.py`).
-- When unset, MA calls the upstreams directly - the proxy is a transparent optimization, never a hard dependency.
+In short:
 
-**Implementation (single chokepoint, not 9 file edits).** Rather than rewriting each provider's hardcoded base URL (fragile, and `radiobrowser`'s URL is library-managed), MA is patched at the one place every provider shares - the `aiohttp` session factory in `music_assistant/helpers/aiohttp_client.py`. A new helper `music_assistant/helpers/public_proxy.py` holds a host→provider allowlist and `maybe_rewrite_public_url()`, and the session factory returns a thin `MassClientSession(aiohttp.ClientSession)` whose `_request()` rewrites matching URLs. This:
+1. On first start, an MA install generates an Ed25519 key pair and registers its public key with `POST /register`. Its `client_id` is the key's RFC 7638 thumbprint.
+2. It obtains a 15-minute proxy token from `POST /token` with a signed `private_key_jwt` assertion, and repeats that before the token expires.
+3. It sends `Authorization: Bearer <proxy token>` on every `/v1/<provider>/...` request, and strips every provider credential (its own API keys, a user's bearer token) from requests it rewrites to the proxy.
+4. Anything that needs a user's own token stays a direct call from MA: library and favourites, private playlists, playback and streaming URLs, and the per-user surfaces of every provider.
 
-- Covers all seven anonymous providers (including the library-driven `radiobrowser`, whose rotating `*.api.radio-browser.info` mirror hosts are matched by suffix) through the shared `mass.http_session`.
-- Leaves **per-user-authenticated** traffic untouched: Spotify and Tidal, and the per-user surfaces of the credentialed providers, keep calling their upstreams directly, and **MusicBrainz** continues to go to the OHF mirror. None of that traffic is ever sent to the shared cache.
-- Requires **no changes to MA's parsing code** - the proxy is byte-transparent; only the request URL host changes.
+The proxy remains an optimization, not a hard dependency: MA can always fall back to calling a provider directly.
 
-**Two of the nine providers in the patch's allowlist do not work yet, and will not until Music Assistant changes.** `theaudiodb.com` and `webservice.fanart.tv` are **not** anonymous: the proxy injects a shared app-level key for both, and MA already sends its own key for each. Routing them through the proxy is therefore not just a host rewrite - as the patch stands today, both are refused with a `400`:
+Reversed on 2026-11-10 because MA now authenticates to the proxy and routes its credentialed providers through it, so a host-rewrite patch with no auth no longer describes the integration. The previous section described an env-gated (`MASS_PUBLIC_PROXY_BASE`) local-only patch to MA's `aiohttp` session factory, which rewrote nine provider hosts to the proxy and sent no credentials of its own. Under that patch, fanart.tv and TheAudioDB answered `400` until MA stopped sending its own keys. That reasoning still holds: MA must strip its keys on every rewritten request.
 
-| Host                   | What MA sends today                                               | How the proxy answers                                                                  |
-| ---------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `webservice.fanart.tv` | An `api-key` request **header** (plus `client_key`)                | `400`: both names are on the client-header deny list ([`credential-names.ts:85`](../src/credentials/credential-names.ts)) |
-| `theaudiodb.com`       | The v1 key-in-**path**, `/api/v1/json/<key>/<endpoint>`            | `400`: the declared credential path segment ([`provider-registry.ts:32`](../src/providers/provider-registry.ts)); see "TheAudioDB v1 is refused" |
+## Authentication
 
-Neither refusal is a bug in the proxy - each is the credential-custody rule doing exactly its job, and a caller presenting its own key is the misconfiguration the `400` exists to make visible. But it does mean the MA side has to change first: `fanarttv` must stop sending the `api-key` header when the URL has been rewritten, and `theaudiodb` must move from the v1 key-in-path to the v2 endpoints, which the proxy already serves with its own injected `X-API-KEY`. Until both land, the patch routes those two hosts into a `400` rather than into the cache, and only the seven anonymous providers benefit. Reconciling that is part of what keeps the patch local-only.
+Module `src/auth/`. All cryptography goes through `jose`.
 
-`applemusic`, `lastfm`, `acoustid` and `qobuz` are served by the proxy but are **not** in this patch's host allowlist at all. Routing MA's calls to them through the proxy is a separate, later change.
+**Registration (`POST /register`, RFC 7591 open dynamic client registration).** The body carries exactly one public Ed25519 JWK in `jwks.keys`, `token_endpoint_auth_method: private_key_jwt`, and optionally `grant_types: ["client_credentials"]`, `software_id`, `software_version` and `client_name`, each with a bounded length. A key that is not `OKP`/`Ed25519`, whose `x` is not 32 bytes, or that carries a private `d` is refused with `400 invalid_client_metadata`, and the body is never logged. `client_id` is the key's RFC 7638 thumbprint, so registration is idempotent: `201` on create, `200` with the same body on replay. A replay never clears a revocation. Registrations live in Postgres (`registrations` table). If Postgres is down, the row is queued in the state Valkey and written when the primary returns, because the id can be derived without the database. If both stores are down, the answer is `503`.
 
-This patch is local-only for integration testing (kept under `.local/ma-server`, never committed/pushed). It is small and self-contained, so it is straightforward to propose upstream later.
+**Token (`POST /token`, RFC 6749 §4.4 client credentials with an RFC 7523 §2.2 assertion).** The assertion must:
+
+- be signed `EdDSA` and carry its public `jwk` in the header, whose thumbprint equals both `iss` and `sub`, which makes it self-certifying;
+- verify against that key, with `aud` set to the issuer or its `/token` URL, a 60-second clock tolerance, a required `exp` no more than 300 seconds after `iat`, and a required `jti`;
+- not be a replay: its `jti` is remembered in the state Valkey until shortly after `exp`.
+
+The client must not be on the revoked set, and must be registered. The proxy answers with a **15-minute EdDSA JWT** that names the issuer, the audience, `client_id` and the registration's `created_at`, the input to the reputation ramp. Responses carry `Cache-Control: no-store` and OAuth error bodies (`{ error, error_description }`).
+
+**Postgres down: fail open.** When the registration lookup cannot reach the database, `/token` still issues a token for a valid self-certifying assertion that is not on the cached revoked set, as if the key were new, so at the 25% budget. This is deliberately unbounded in time. It applies only when Postgres cannot be reached. A database that is reachable but saturated (a full connection pool, too many connections, a statement timeout) fails closed with `503` instead, because load is something a caller can produce and must not open the door for unregistered keys. An outage longer than 15 minutes logs at `error` and sends one Sentry message, and the runbook covers manual replica promotion. `last_seen_at` is counted in the state Valkey and flushed hourly by one worker. The revoked set is read from the replica every 60 seconds and mirrored to the state Valkey, so revoking a client takes effect within one token lifetime plus one sync, at most about 16 minutes.
+
+**The guard.** One global guard covers every route and **denies by default**: only routes marked `@Public()` (`/register`, `/token` and the operational endpoints, which nginx keeps off the public surface) skip it. There is no environment switch that turns it off; specs mint real tokens with a test key. The guard uses no Redis and no Postgres. The failure classes are told apart, because an MA build that forgets to strip a user's provider token needs an actionable answer:
+
+| Request | Answer |
+| --- | --- |
+| No `Authorization` header | `401` + `WWW-Authenticate: Bearer` |
+| Not a well-formed `Bearer` token | `400`, naming the offending header (same body shape as the credential refusals) |
+| A bearer whose unverified issuer is not this proxy, such as a Spotify, Tidal or Apple token | `400`, naming the offending header: a provider token was sent |
+| This proxy's issuer, but a bad signature, expired, unknown `kid` or `alg: none` | `401` + `WWW-Authenticate: Bearer error="invalid_token"` |
+
+The unverified issuer only chooses between `400` and `401`; access is granted only after full signature verification. A provider token is never forwarded and never used as a fallback. After a successful check the guard **removes** the `Authorization` header, so it never reaches the credential refusals or the outbound request.
+
+**Per-address limits.** `/register` is limited to 5 per hour and 20 per day per client address, and exceeding either blocks new registrations from that address for an hour; keys already registered keep working. `/token` is limited to 120 per hour per address. All four values are configurable. The address is the one nginx forwards: Express trusts `X-Forwarded-For` from loopback only. It is used as an HMAC with `IP_HASH_SALT`, after reducing IPv6 to its /64, both as the limiter key and as the stored `ip_hash`. The raw address is never persisted or logged by auth code. `/register` and `/token` parse an 8 kB body each, JSON and form-encoded respectively; no other route parses a body.
+
+**Signing key.** One fleet-shared Ed25519 key (`AUTH_SIGNING_JWK`, with a `kid`), so any worker verifies any token. Keys listed in `AUTH_VERIFICATION_JWKS` are also accepted, which makes rotation an overlap of one token lifetime. DPoP and RFC 7592 client management are **planned, not yet built**.
+
+## Budget
+
+Module `src/budget/`. Each upstream miss costs the caller points, set by the policy row's miss cost. Hits, coalesced waits and stale answers cost nothing.
+
+The budget is **two fixed windows**, not a token bucket (rate-limiter-flexible's `BurstyRateLimiter` on the state Valkey, keyed by `client_id`):
+
+- **sustained:** 60 points per 60 seconds;
+- **burst:** 300 points per 600 seconds, used only once the sustained window is exhausted, with a 600-second block when it runs out.
+
+That shape has consequences. A client can spend up to 360 points in its first minute. The burst allowance refills all at once when its 10-minute window ends, not gradually. Fixed windows allow up to about twice the rate across a window boundary. Each limiter has an in-memory insurance limiter, so the budget keeps working per worker while the state Valkey is down (limits then loosen by the worker count).
+
+**Reputation ramp.** A new key gets less, determined only by the token's `created_at` claim, with no lookup: each miss costs 4× for the first 24 hours (25% budget), 2× until day 3 (50%), and 1× after that. A missing or future `created_at` counts as brand new. A key that keeps its identity reaches the full budget after three days; a client that rotates keys stays at 25% and is bounded by the per-address `/register` limit.
+
+**Exhaustion** answers `429` with a body naming the budget, not the provider, and the proxy's **own** `Retry-After`. That value is read from the window that actually rejected: during the burst block it is the remaining block time, not the sustained window's shorter lower bound.
 
 ## Security Hardening
 
-- **No secret in loggable material.** The upstream URL is built in two variants: the real one (used only for the network call) and a redacted one (every injected credential replaced with `REDACTED`) used for all logs, exceptions, and the Redis `upstream` audit field. Redaction is driven by the live secret values registered at startup, which is why the eight `hold` secrets are registered too: they have no injection point, but if one ever turns up in loggable material it is caught by the same pass. Error tooling (Sentry etc.) can therefore never capture a live key.
+- **No secret in loggable material.** The upstream URL is built in two variants: the real one (used only for the network call) and a redacted one (every injected credential replaced with `REDACTED`) used for all logs, exceptions, and the Redis `upstream` audit field. Redaction is driven by the live secret values registered at startup, which is why the seven `hold` secrets, the `exchange` secrets, the proxy-own keys and every minted app token are registered too: if one ever turns up in loggable material it is caught by the same pass. Error tooling (Sentry etc.) can therefore never capture a live key.
 - **Bounded download size.** `MAX_FETCH_BYTES` (default 100 MiB) is a hard cap on how many bytes are read from an upstream response; the fetch is aborted beyond it. This is distinct from `MAX_CACHEABLE_BYTES`, which only decides whether a fully fetched response is *stored*.
 - **Bounded metrics cardinality.** Requests for unknown providers are counted under a constant `unknown` bucket, never under the raw client-supplied string - otherwise the in-memory counter map could be grown without bound.
 - **Cache/URL path parity.** `canonicalizePath` runs once, up front, and its single output is what the path allowlist matches, what the cache key is hashed from and what the upstream URL is built from. Nothing downstream reshapes a path a second time. Two requests therefore cannot share a key while fetching different upstream resources, and no path can be allow-listed in one spelling and fetched in another. See "Path canonicalization". The query obeys the same rule: the forwarded query is serialized in the order the key is hashed in.
 - **Routing is anchored and case-sensitive.** The upstream path is taken only from directly after a `/v1/<provider>/` that opens the request path, spelled exactly so. It used to be searched for anywhere in the raw URL, query included, so `/V1/archive/x?/v1/archive/download/...` fetched a path that appeared only in the query while every path-keyed rule at the edge and the log's path saw `/V1/archive/x`. Express also matched routes case-insensitively, so `/METRICS` served the metrics endpoint past any edge rule written for `/metrics`. The app now runs on an adapter built with case-sensitive routing (`createHttpAdapter`, [`app.module.ts`](../src/app.module.ts)), shared with the integration spec so the tested routing is the deployed routing.
-- **No authentication of any kind.** The app has no guards - no `APP_GUARD`, no `@UseGuards`, nothing. `GET /metrics`, the `/api` Swagger UI and the `/__heartbeat__`, `/__lbheartbeat__`, `/__version__` and `/__exception__` endpoints are all served unauthenticated to anything that can reach the port. That is a deliberate division of labour, not an oversight: the proxy's whole job is to answer anonymous callers, so there is no credential it could check. It does mean the **edge is solely responsible** for keeping the operational endpoints private, alongside the rate limiting below. In the intended deployment that is the Cloudflare Tunnel, which must not route `/metrics`, `/api` or the health paths from the public hostname.
-- **Rate limiting is external.** The app itself has no per-IP throttling; production deployments must sit behind an edge that enforces it - in the intended deployment, Cloudflare rate-limiting/WAF rules in front of the `cloudflared` tunnel (set per-IP limits generously to tolerate CGNAT users sharing a carrier IP, and keep `/metrics` and the health endpoints out of public reach). Because cache keys derive from client-controlled URLs, the cache store must run with a memory bound and eviction (e.g. Valkey `maxmemory` + `allkeys-lru`, as in `docker-compose.yml`) so unique-URL floods degrade into evictions rather than unbounded growth.
+- **Every proxied request is authenticated.** A global guard denies by default: every route needs a valid proxy token unless it is marked `@Public()`, and no environment switch disables it. See "Authentication". The public routes are `/register`, `/token`, `/metrics` and the `/__heartbeat__`, `/__lbheartbeat__`, `/__version__` and `/__exception__` endpoints. The `/api` Swagger UI is mounted outside the Nest route pipeline, so the guard does not cover it either. nginx keeps `/metrics`, `/api` and the health paths off the public surface (`docs/deploy/nginx.reference.conf`, written at the end of M1). That matters more now, because the health and metrics endpoints report minter and credential state.
+
+  Reversed on 2026-11-10 because every install now has an identity, which the budget and the custody of credentialed providers both need. The original rule read: "No authentication of any kind. The app has no guards - no `APP_GUARD`, no `@UseGuards`, nothing. [...] That is a deliberate division of labour, not an oversight: the proxy's whole job is to answer anonymous callers, so there is no credential it could check. It does mean the edge is solely responsible for keeping the operational endpoints private."
+- **Rate limiting is in the app.** Each client's upstream misses are charged to its budget (see "Budget"), and `/register` and `/token` are limited per client address (see "Authentication"). nginx `limit_req` on those two routes is an optional second layer. Because cache keys derive from client-controlled URLs, the cache store must still run with a memory bound and eviction (`maxmemory` + `allkeys-lfu`) so unique-URL floods degrade into evictions rather than unbounded growth, and the budget now bounds how fast one client can make them. Limiter and auth state live in a **separate** state Valkey with `noeviction`, so a cache flood cannot evict a budget counter or a `jti`.
+
+  Reversed on 2026-11-10 because per-IP limits at an edge cannot tell one install from another behind CGNAT, and cannot see which requests reach the upstream; a budget charged per upstream miss can. The deployment also moved from a Cloudflare tunnel to nginx (see "Deployment"). The original rule read: "Rate limiting is external. The app itself has no per-IP throttling; production deployments must sit behind an edge that enforces it - in the intended deployment, Cloudflare rate-limiting/WAF rules in front of the `cloudflared` tunnel."
 - **Swagger UI is opt-in outside dev.** The `/api` docs endpoint is mounted automatically when `NODE_ENV !== 'production'`, and in a production-mode process only when `SWAGGER_ENABLED=true`. The opt-in exists so a production-mode container can expose docs without being switched to `NODE_ENV=development`, which would also loosen log levels. The proxy's public surface is documented in the README, so leaving it off is the normal deployment.
 - **`X-Powered-By` is removed by middleware, not disabled in `bootstrap()`.** Nothing here needs the header and it only tells a scanner which stack to aim at. It is stripped by `removePoweredByHeader`, registered for every route in `AppModule` ([`app.module.ts:295`](../src/app.module.ts)), rather than by `app.disable('x-powered-by')` in `bootstrap()`. The reason is testability: no spec runs `bootstrap()`, so that setting had no regression test at all and could have been dropped without a single failure. In the module it sits on the same path every test app and the real app share, and is covered by a test that boots the app the way production does. *Removing* rather than disabling is what makes it assertable - Express's own `init` middleware sets the header before any route middleware runs, so by the time this executes there is always something to remove, on every response the app produces including `404`s.
 
@@ -344,7 +514,7 @@ This replaces a real hole. The previous behaviour was to skip injection when the
 
 The distinction between `unknown` and `unconfigured` is recorded internally as a bounded metric label, so an operator can tell a half-configured deployment from a bad client. It is deliberately not visible in the response. Five different refusals share one status, one body and one wording (`404 Unknown provider`, [`proxy.service.ts:88`](../src/proxy/proxy.service.ts)) - unknown provider, unconfigured credential, a path that cannot be canonicalized, a path outside the provider's allowlist, and a `Range` request to a credentialed provider - so none of them reports on the state of the others. Without that, a distinct message on the path check would have told an outsider that `/v1/applemusic/v1/me/library/albums` had reached a provider holding a working key, while an unconfigured provider answered something else. The last three are each only reachable *after* a provider resolved, which is exactly why they cannot afford to say more; refusals decided before resolution are free to, and do.
 
-Custody is enforced at boot rather than at request time. A provider declaring a secret the catalog marks `hold` throws at module load, so a mistake of that shape is a failed deploy rather than a leak in production.
+Custody is enforced at boot rather than at request time. A provider referencing a `hold` secret, a static injection referencing anything but an `inject` secret, or an `exchange` secret referenced outside its minter throws at module load, so a mistake of that shape is a failed deploy rather than a leak in production.
 
 ### What the refusals do and do not reveal
 
@@ -367,25 +537,44 @@ The two answers are the shape of the remedy in each case: move the check earlier
 - **TheAudioDB key-in-path.** v1 embeds the key in the path, so it is refused outright rather than canonicalized carefully: a caller filling that segment is presenting a key of its own. The v2 `X-API-KEY` header is injected-and-excluded as normal, and v2 is the only TheAudioDB surface actually usable through the proxy. See "TheAudioDB v1 is refused" for what supporting v1 would require.
 - **Redis faults are quiet.** A cache read or write fault degrades rather than failing the request, which is the right trade but means a cache that has stopped working looks from the outside exactly like a cache with a poor hit rate. The logs are the only signal; see "The cache is a best-effort dependency".
 - **Redirect following.** Upstream 3xx redirects are followed without re-validating the target host against the allowlist. Redirect targets are controlled by the (trusted, allowlisted) upstreams, so this is not client-exploitable, but a compromised upstream, or a MITM on the plain-HTTP fanarttv leg, could steer a fetch elsewhere. This matters more now that credentials are injected: a cross-origin redirect strips only `Authorization` and `Cookie`, so a header-injected credential such as `X-API-KEY` or `X-App-Id` is re-sent to whatever origin the redirect names. The known instance of this (the `theaudiodb` apex redirecting to `www.`) is handled by pinning the base URL, but that is a fix for one case, not for the class. Validating redirect targets against the provider's own origin remains the candidate hardening step.
+- **Fail-open `/token` accepts unregistered keys during a Postgres outage.** Key rotation is then limited only by 120 tokens per hour per address, each at the 25% budget. This is accepted (unbounded fail-open), with an alert at 15 minutes and a `failOpenTokens` metric. Tightening it, for example by charging the `/register` limiter for unknown keys, is a follow-up.
+- **The guard is stateless.** A revoked client keeps access until its token expires, at most about 16 minutes. That is by design and documented in the runbook.
+- **Each worker mints its own provider token.** That is 4–6 token requests per node per refresh. A provider that invalidates older tokens when it issues a new one would cause `401` churn. The forced refresh and single retry absorb it; watch `minterForcedRefresh`, and share the token through the state Valkey if it climbs.
+- **One fleet-shared signing key.** A leak forges tokens fleet-wide. The key and its private member are redacted everywhere, and rotation uses a `kid` overlap.
+- **Insurance limiters are per process.** While the state Valkey is down, budgets and address limits loosen by the number of workers. Acceptable for a short outage.
+
+### Open questions
+
+- **Spotify's and Tidal's terms allow only "temporary caching".** The 7-day stale window on their catalog rows may exceed that. The window is a per-row column, so the change is one line once OHF has read both terms in full.
+- **Tidal's quota for one shared app is unknown.** No official number exists. One user report (May 2025, before a July 2025 limiter change) saw throttling at 400–600 requests per hour per API client. If the real limit is near that, Tidal through the proxy depends almost entirely on cache hits. Measure with the developer-portal app before the dev add-on step, and raise the `tidal.*` miss cost if needed.
+- **Tidal public playlists may need a user token.** Tidal staff have said so; Tidal's OpenAPI document says an app token can read them. `TIDAL_PLAYLISTS_ENABLED` stays off until a live call settles it, and if the app token cannot read them, Tidal playlists are not proxied.
+- **Tidal's app-token lifetime** is unknown; the minter reads `expires_in` from each response and hard-codes nothing.
+- **RFC 9211 `Cache-Status`** next to `X-Cache`: to be decided with the MA side.
+- **Last.fm** allows about 5 requests per second per egress address, which means per node. Measure the hit ratio after M1.
 
 ## Deployment
 
-Intended OHF deployment (documented for later; **out of local-dev scope**):
+The intended OHF deployment. The deploy tooling (Ansible) lives outside this repo and copies from the reference material here.
 
-- **Compute:** a Scaleway bare-metal host running the app and Valkey containers.
-- **Ingress:** the host is not exposed directly — traffic enters exclusively through a Cloudflare Tunnel (`cloudflared`), so no inbound ports are open on the machine. Cloudflare terminates TLS at the edge and is where per-IP rate limiting / WAF rules are enforced (see Security Hardening). Optional Cloudflare Cache Rules can additionally serve repeat hits from the edge.
-- **Cache:** Valkey (Redis-compatible) as the shared cache store, colocated on the host with `maxmemory` + `allkeys-lru` (as in `docker-compose.yml`).
-- **No published ports.** Neither container may publish a port on the host's public interface. Docker inserts its own iptables rules for a published port, ahead of the host firewall, so a plain `6379:6379` exposes an unauthenticated cache store that anyone reaching the host could use to rewrite fleet-wide responses, and a published `3002` bypasses every edge rule. `cloudflared` reaches the app over the container network. The dev `docker-compose.yml` binds both to `127.0.0.1` for the same reason; mirror its memory policy in production, not its port mappings. Give the production Valkey a password as defence in depth.
+- **Compute:** Scaleway bare-metal hosts. Each runs **4–6 app workers** on loopback ports.
+- **Ingress: nginx on each host.** nginx terminates TLS and spreads requests over the workers with `hash $request_uri consistent`, so one URI always reaches the same worker and in-process single-flight works node-wide for requests spelled the same way (see "Single-flight" for the bound when spellings differ). It overwrites `X-Forwarded-For` with the client address (`proxy_set_header X-Forwarded-For $remote_addr`), and the app trusts that header from loopback only. It returns `404` for `/metrics`, `/api`, `/__heartbeat__`, `/__version__` and `/__exception__` (and `/__lbheartbeat__` unless a load balancer needs it), limits request bodies to 8 kB, and optionally adds `limit_req` on `/register` and `/token`. It does not cache: the app is the cache. A fully commented reference, `docs/deploy/nginx.reference.conf`, is written at the end of M1.
+- **Cache Valkey:** `maxmemory` + `allkeys-lfu`. Cache entries only.
+- **State Valkey:** a separate instance with `noeviction` and append-only persistence, holding budget counters, address limiters, `jti` replay markers, `last_seen` counts, queued registrations and the revoked-set mirror. Never cache entries.
+- **Postgres:** a primary for writes and a replica for reads, reached with `sslmode=verify-full`. The app tolerates both being down (see "Authentication"). Promoting the replica is a manual runbook step (`docs/RUNBOOK.md`, written at the end of M1).
+- **Migrations:** `node dist/migrate.js` runs as a deploy step under Kysely's advisory lock, with its own database role that has schema rights. The app role has none, and the app never migrates.
+- **No published ports.** No container may publish a port on the host's public interface. Docker inserts its own iptables rules for a published port, ahead of the host firewall, so a plain `6379:6379` exposes an unauthenticated store that anyone reaching the host could use to rewrite fleet-wide responses or reset budgets, and a published worker port bypasses every nginx rule. The dev `docker-compose.yml` binds every port to `127.0.0.1` for the same reason; mirror its memory policies in production, not its port mappings. Give both production Valkeys a password as defence in depth.
 - **Image identity.** The release workflow builds from the frozen lockfile and passes the commit as the `GIT_COMMIT` build argument, so `/__version__` names the exact build.
 - **Delivery:** the container image is published to GHCR on release; deployment to the host is driven by Ansible, which pulls the released image.
 
-Local development uses `docker compose up -d redis` plus `mise dev`.
+Reversed on 2026-11-10 because the app now enforces its own limits and needs an honest client address and key-affine routing to its workers, which nginx on the host provides. The original deployment read: "the host is not exposed directly — traffic enters exclusively through a Cloudflare Tunnel (`cloudflared`), so no inbound ports are open on the machine. Cloudflare terminates TLS at the edge and is where per-IP rate limiting / WAF rules are enforced."
+
+Local development uses `docker compose up -d` (the app, both Valkeys, Postgres and a one-shot `migrate` job), or the stores alone plus `mise dev`.
 
 ## Observability
 
 - **Logs:** structured JSON via pino (`LOG_NAME`, `LOG_LEVEL`).
-- **Metrics:** in-memory per-provider counters (hits, misses, coalesced, upstream errors, rejected, bypass) served as a JSON snapshot at `GET /metrics`. Prometheus-format export is a candidate follow-up.
-- **Health:** `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, plus `/__exception__` (throws at most once a minute, to prove the error pipeline is wired). `/__version__` reports the real `version` read from `package.json` at startup, falling back to `0.0.0` if the manifest cannot be read, and the `commit` from the `GIT_COMMIT` environment variable. Stamp `GIT_COMMIT` at image build or deploy time; left unset it reports `dev`, and a deployed build cannot be identified from the outside. None of these endpoints is authenticated (see "Security Hardening").
+- **Metrics:** in-memory per-provider counters (hits, misses, stale, coalesced, upstream errors, rejected, bypass), budget counters (points charged, rejections, insurance-limiter use), minter counters (refreshes ok and failed, forced refreshes), `failOpenTokens`, `postgresDownSeconds` and `appleMusicTokenDaysToExpiry`, served as a JSON snapshot at `GET /metrics`. Labels stay bounded: never a `client_id`. Prometheus exposition per worker is **planned, not yet built**, and is required before the beta step.
+- **Health:** `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, plus `/__exception__` (throws at most once a minute, to prove the error pipeline is wired). `/__version__` reports the real `version` read from `package.json` at startup, falling back to `0.0.0` if the manifest cannot be read, and the `commit` from the `GIT_COMMIT` environment variable. Stamp `GIT_COMMIT` at image build or deploy time; left unset it reports `dev`, and a deployed build cannot be identified from the outside. None of these endpoints needs a proxy token. nginx keeps them off the public surface, which matters because `__heartbeat__` also reports the state of the state Valkey, Postgres, each token minter and the Apple Music token expiry, as checks that never fail the heartbeat (see "Security Hardening").
 - **Errors:** Sentry via `@sentry/nestjs` (`SENTRY_DSN`; disabled when the DSN is set nowhere). Errors only by default (`SENTRY_TRACES_SAMPLE_RATE=0`).
   - **A `SENTRY_DSN` in `.env` is now honoured, and demonstrably was not before.** `instrument.ts` is preloaded with `node --import` so the OpenTelemetry instrumentation has something left to patch, which means it runs *before* `ConfigModule` copies `.env` into the environment. Reading `process.env` there could not see a DSN configured the way `.env.example` documents it: `Sentry.init` received `undefined`, the SDK stayed disabled, and every scrubber in the file was dead code. Anyone who configured a DSN in `.env` had been running with Sentry silently inert. Each setting is now resolved through `readSetting` ([`instrument.ts:80`](../src/instrument.ts)), which reads the environment first and falls back to parsing the env file by hand. The precedence deliberately matches `ConfigModule`'s, so the file only ever fills a gap and a real environment variable still wins in both places; a blank value counts as unset, because a compose file rendering `SENTRY_DSN: ${SENTRY_DSN:-}` puts an empty string in the environment and letting that shadow a configured file value would reintroduce the bug. The file is *parsed*, never loaded into `process.env`, so nothing here can seed a value the app never validated. It is skipped entirely under `NODE_ENV=test`, matching the `ignoreEnvFile` the app module passes. Outgoing events and breadcrumbs are scrubbed against the live secret values before sending, matching the app's log-redaction policy. The scrub is a recursive walk over the whole event rather than a fixed list of fields, because the app is not the only thing that assembles these payloads: Sentry's own `requestDataIntegration` populates `request.url`, `request.query_string` and `request.headers` from the raw request, and secrets are equally reachable through exception messages, http breadcrumbs, span descriptions and nested `extra`/`contexts` objects. Matching is on the secret *values*, not on parameter names, so a credential is caught wherever it surfaces and under whatever name. Request cookies are deleted rather than scrubbed: nothing here needs them to debug a proxy error. Each field is scrubbed under its own guard and the event is sent even if a field cannot be walked, since losing the error report is the worse outcome; a *breadcrumb* that cannot be walked is dropped instead, because it carries no error of its own.
   - **Transactions are scrubbed too, and no trace headers leave the process.** The SDK applies `beforeSend` to error events only and routes transactions through `beforeSendTransaction`, so both run `scrubEvent`. Without the second hook, any non-zero `SENTRY_TRACES_SAMPLE_RATE` shipped every outbound fetch span with the real upstream URL in `url.full`; Sentry's own key-name filter masks `api_key` but not AcoustID's `client`. `tracePropagationTargets` is empty, so no `sentry-trace` or `baggage` header, which carries the DSN public key and org id, is added to upstream requests. The options are built by `buildSentryOptions` so the wiring itself is under test.

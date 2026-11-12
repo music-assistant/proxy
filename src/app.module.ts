@@ -21,6 +21,8 @@ import { canonicalizePath } from './proxy/cache-key.service.js'
 import { findPathCredentials, redactPathCredentials } from './proxy/credential-guard.js'
 import { RedisModule } from './redis/redis.module.js'
 import { RedisCacheService } from './redis/redis-cache.service.js'
+import { StateRedisService } from './redis/state-redis.service.js'
+import { DbModule } from './db/db.module.js'
 import { ProxyModule } from './proxy/proxy.module.js'
 import { MetricsModule } from './metrics/metrics.module.js'
 import { HealthControllerConfigParams, HealthModule } from './health/health.module.js'
@@ -352,6 +354,35 @@ export function createHttpAdapter(): ExpressAdapter {
 }
 
 /**
+ * Deadline for each heartbeat check. Well inside the container health probe's
+ * 10-second timeout, so a store that hangs (socket open, nothing answering) is
+ * reported as down instead of failing the probe.
+ */
+export const HEARTBEAT_CHECK_TIMEOUT_MS = 2000
+
+/**
+ * Settles with the promise's value, or with a fallback once the deadline
+ * passes, whichever comes first. The original promise is left to settle on
+ * its own; its result is then ignored.
+ * @param promise - The work to wait for.
+ * @param ms - The deadline in milliseconds.
+ * @param fallback - The value to settle with on timeout.
+ * @returns The value or the fallback.
+ */
+export async function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<T>((resolve): void => {
+    timer = setTimeout((): void => resolve(fallback), ms)
+    timer.unref()
+  })
+  try {
+    return await Promise.race([promise, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
  * Strips the `X-Powered-By` header Express announces itself with.
  *
  * Nothing here needs the header and it only tells a scanner which stack to aim
@@ -418,19 +449,32 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
       }),
     }),
     RedisModule,
+    // Lazy pools: the app starts and serves cached traffic with Postgres down.
+    DbModule,
     ProxyModule,
     MetricsModule,
     HealthModule.forRootAsync({
       imports: [RedisModule],
-      inject: [RedisCacheService, ConfigService],
+      inject: [RedisCacheService, StateRedisService, ConfigService],
       useFactory: (
         redis: RedisCacheService,
+        stateRedis: StateRedisService,
         configService: ConfigService,
       ): HealthControllerConfigParams => ({
         version: buildVersionInfo(configService.get<string>('GIT_COMMIT')),
-        extraHealthData: async (): Promise<Record<string, string>> => ({
-          redis: (await redis.ping()) ? 'ok' : 'down',
-        }),
+        // Reported, never failing: the heartbeat answers 200 whatever these
+        // say. A cache or state-store outage degrades the proxy, it does not
+        // take it out of rotation.
+        extraHealthData: async (): Promise<Record<string, string>> => {
+          const [cache, state] = await Promise.all([
+            withDeadline(redis.ping(), HEARTBEAT_CHECK_TIMEOUT_MS, false),
+            withDeadline(stateRedis.ping(), HEARTBEAT_CHECK_TIMEOUT_MS, false),
+          ])
+          return {
+            redis: cache ? 'ok' : 'down',
+            stateRedis: state ? 'ok' : 'down',
+          }
+        },
       }),
     }),
   ],

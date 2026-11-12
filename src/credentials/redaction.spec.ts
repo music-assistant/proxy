@@ -34,6 +34,51 @@ describe('collectSecretValues', (): void => {
 
     expect(collectSecretValues(env)).toEqual(['same-value-everywhere'])
   })
+
+  it("registers the proxy's own signing key, as the raw setting and its private member", (): void => {
+    const jwk = JSON.stringify({ kty: 'OKP', crv: 'Ed25519', x: 'public-x', d: 'private-d-member' })
+
+    const values = collectSecretValues({ AUTH_SIGNING_JWK: jwk })
+
+    expect(values).toContain(jwk)
+    expect(values).toContain('private-d-member')
+    expect(values).not.toContain('public-x')
+  })
+
+  it('still registers a signing key that is not valid JSON, and does not throw', (): void => {
+    expect(collectSecretValues({ AUTH_SIGNING_JWK: '{not json' })).toEqual(['{not json'])
+  })
+
+  it('registers the address-hash salt', (): void => {
+    expect(collectSecretValues({ IP_HASH_SALT: 'salt-for-addresses' })).toEqual([
+      'salt-for-addresses',
+    ])
+  })
+
+  it.each([
+    'REDIS_URL',
+    'STATE_REDIS_URL',
+    'DATABASE_URL',
+    'DATABASE_REPLICA_URL',
+    'MIGRATE_DATABASE_URL',
+  ])('registers the password embedded in %s, raw and decoded', (setting): void => {
+    const values = collectSecretValues({ [setting]: 'postgres://user:p%40ssw0rd-x@host:5432/db' })
+
+    expect(values).toEqual(expect.arrayContaining(['p%40ssw0rd-x', 'p@ssw0rd-x']))
+    expect(values).not.toContain('user')
+  })
+
+  it('ignores connection URLs without a password and values that are not URLs', (): void => {
+    expect(
+      collectSecretValues({ REDIS_URL: 'redis://localhost:6379', DATABASE_URL: 'not a url' }),
+    ).toEqual([])
+  })
+
+  it('masks a configured database password in scrubbed text', (): void => {
+    const env = { DATABASE_URL: 'postgres://app:db-secret-pw@db.internal/proxy' }
+
+    expect(scrubText('auth failed with db-secret-pw', env)).toBe(`auth failed with ${REDACTED}`)
+  })
 })
 
 describe('buildRedactor', (): void => {
@@ -286,5 +331,57 @@ describe('scrubText', (): void => {
     expect(scrubText('holds temporarily-configured-value', env)).toBe(
       'holds temporarily-configured-value',
     )
+  })
+})
+
+describe('reserved token-exchange secrets', (): void => {
+  it.each(['SPOTIFY_CLIENT_SECRET', 'TIDAL_APP_CLIENT_ID', 'TIDAL_APP_CLIENT_SECRET'])(
+    'are collected for the log redactor when %s is set',
+    (envVar): void => {
+      expect(collectSecretValues({ [envVar]: 'reserved-secret-value' })).toEqual([
+        'reserved-secret-value',
+      ])
+      expect(
+        scrubText('log line reserved-secret-value', { [envVar]: 'reserved-secret-value' }),
+      ).toBe(`log line ${REDACTED}`)
+    },
+  )
+})
+
+describe('connection URL passwords', (): void => {
+  it('collects a password given in the query string', (): void => {
+    const values = collectSecretValues({
+      DATABASE_URL: 'postgres://app@db:5432/proxy?sslmode=verify-full&password=q%40ery-pw',
+    })
+
+    expect(values).toEqual(expect.arrayContaining(['q%40ery-pw', 'q@ery-pw']))
+  })
+
+  it('collects both when the query password overrides the userinfo one', (): void => {
+    const values = collectSecretValues({
+      DATABASE_URL: 'postgres://app:userinfo-pw@db/proxy?password=override-pw',
+    })
+
+    expect(values).toEqual(expect.arrayContaining(['userinfo-pw', 'override-pw']))
+  })
+
+  it('masks a query-string password in scrubbed text', (): void => {
+    const env = { DATABASE_REPLICA_URL: 'postgresql://app@replica/proxy?password=replica-pw' }
+
+    expect(scrubText('auth failed: replica-pw', env)).toBe(`auth failed: ${REDACTED}`)
+  })
+
+  it('does not treat other query parameters as passwords', (): void => {
+    expect(
+      collectSecretValues({ DATABASE_URL: 'postgres://app@db/proxy?sslmode=require&user=app' }),
+    ).toEqual([])
+  })
+
+  it('collects a query password whose parameter name is percent-encoded', (): void => {
+    const values = collectSecretValues({
+      DATABASE_URL: 'postgres://app@db/proxy?%70assword=encoded-name-pw',
+    })
+
+    expect(values).toContain('encoded-name-pw')
   })
 })
