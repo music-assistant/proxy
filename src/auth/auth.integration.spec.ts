@@ -151,9 +151,11 @@ describe('/register and /token', (): void => {
         grant_types: ['client_credentials'],
         software_id: 'music-assistant',
         software_version: '2.6.0',
-        client_name: 'Music Assistant',
       })
+      // Accepted, but not stored, so not echoed either.
+      expect(res.body.client_name).toBeUndefined()
       const row = await testApp.registrations.findByClientId(client.clientId)
+      expect(Math.floor((row?.createdAt.getTime() ?? 0) / 1000)).toBe(res.body.client_id_issued_at)
       expect(row?.softwareId).toBe('music-assistant')
       expect(row?.ipHash).toMatch(/^[0-9a-f]{64}$/)
       expect(JSON.stringify(row)).not.toContain('203.0.113.9')
@@ -166,6 +168,30 @@ describe('/register and /token', (): void => {
       const second = await register(registration(client)).expect(200)
 
       expect(second.body).toEqual(first.body)
+    })
+
+    it('answers a replay with what was stored, not with what the replay says', async (): Promise<void> => {
+      const client = newTestClient()
+      const first = await register(registration(client, { software_version: '2.5.0' })).expect(201)
+
+      const replay = await register(
+        registration(client, { software_id: 'other', software_version: '2.6.0' }),
+      ).expect(200)
+
+      expect(replay.body).toEqual(first.body)
+      expect(replay.body.software_version).toBe('2.5.0')
+    })
+
+    it('reports the registration time it wrote, so a replay matches across a second boundary', async (): Promise<void> => {
+      const client = newTestClient()
+      auth.now = (): number => 1_700_000_000_999
+      const first = await register(registration(client)).expect(201)
+      auth.now = (): number => 1_700_000_005_000
+
+      const replay = await register(registration(client)).expect(200)
+
+      expect(first.body.client_id_issued_at).toBe(1_700_000_000)
+      expect(replay.body.client_id_issued_at).toBe(1_700_000_000)
     })
 
     it('never clears a revocation on replay', async (): Promise<void> => {
@@ -337,6 +363,7 @@ describe('/register and /token', (): void => {
       const replay = await register(registration(client, { software_version: '2.6.0' })).expect(200)
 
       expect(replay.body.client_id_issued_at).toBe(queued.body.client_id_issued_at)
+      expect(replay.body.software_version).toBe('2.5.0')
       const row = await testApp.registrations.findByClientId(client.clientId)
       expect(row?.createdAt.getTime()).toBe(1_700_000_000_000)
       expect(row?.softwareVersion).toBe('2.5.0')

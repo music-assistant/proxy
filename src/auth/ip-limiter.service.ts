@@ -69,7 +69,11 @@ export function readIpLimitSettings(configService: ConfigService): IpLimitSettin
 
 /**
  * The limiters' shapes. Exceeding either registration limit blocks further
- * registrations from the address (or /48) for `registerBlockSeconds`.
+ * registrations from the address (or /48) for `registerBlockSeconds`. Only the
+ * hourly limiters carry the block: on a limiter, `blockDuration` replaces the
+ * key's expiry, so on the daily one it would end the 24-hour count after an
+ * hour. Exceeding the daily limit blocks the hourly limiter instead
+ * (`IpLimiterService.consumeDaily`).
  * @param settings - The numbers.
  * @returns Shapes keyed like IpLimiters.
  */
@@ -87,7 +91,6 @@ function shapes(settings: IpLimitSettings): Record<keyof IpLimiters, LimiterShap
       keyPrefix: 'auth:rl:register:d',
       points: settings.registerPerDay,
       duration: DAY,
-      blockDuration: block,
     },
     token: { keyPrefix: 'auth:rl:token:h', points: settings.tokenPerHour, duration: HOUR },
     registerHourWide: {
@@ -100,7 +103,6 @@ function shapes(settings: IpLimitSettings): Record<keyof IpLimiters, LimiterShap
       keyPrefix: 'auth:rl:register:d48',
       points: settings.registerPerDay * wide,
       duration: DAY,
-      blockDuration: block,
     },
     tokenWide: {
       keyPrefix: 'auth:rl:token:h48',
@@ -201,10 +203,14 @@ export class IpLimiterService {
    */
   async consumeRegister(hashes: ClientAddressHashes): Promise<void> {
     await this.consume(this.limiters.registerHour, hashes.address)
-    await this.consume(this.limiters.registerDay, hashes.address)
+    await this.consumeDaily(this.limiters.registerDay, this.limiters.registerHour, hashes.address)
     if (hashes.wide !== undefined) {
       await this.consume(this.limiters.registerHourWide, hashes.wide)
-      await this.consume(this.limiters.registerDayWide, hashes.wide)
+      await this.consumeDaily(
+        this.limiters.registerDayWide,
+        this.limiters.registerHourWide,
+        hashes.wide,
+      )
     }
   }
 
@@ -217,6 +223,30 @@ export class IpLimiterService {
     await this.consume(this.limiters.token, hashes.address)
     if (hashes.wide !== undefined) {
       await this.consume(this.limiters.tokenWide, hashes.wide)
+    }
+  }
+
+  /**
+   * Charges the daily limiter, leaving its 24-hour window intact. When it
+   * refuses, the hourly limiter is blocked for its block length, so the
+   * documented "blocked for an hour" holds even if the daily window happens
+   * to end sooner.
+   * @param day - The daily limiter.
+   * @param hour - The hourly limiter, which carries the block.
+   * @param key - The address hash.
+   */
+  private async consumeDaily(
+    day: RateLimiterAbstract,
+    hour: RateLimiterAbstract,
+    key: string,
+  ): Promise<void> {
+    try {
+      await this.consume(day, key)
+    } catch (error) {
+      if (error instanceof OAuthError && error.getStatus() === 429 && hour.blockDuration > 0) {
+        await hour.block(key, hour.blockDuration).catch((): undefined => undefined)
+      }
+      throw error
     }
   }
 

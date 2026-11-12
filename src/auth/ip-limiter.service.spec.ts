@@ -60,14 +60,23 @@ describe('IpLimiterService', (): void => {
     await expect(limiter.consumeRegister(v4('hash-c'))).resolves.toBeUndefined()
   })
 
-  it('applies the daily registration limit', async (): Promise<void> => {
-    const limiter = new IpLimiterService(
-      buildMemoryIpLimiters({ ...settings, registerPerHour: 100, registerPerDay: 2 }),
-    )
+  it('applies the daily limit for its whole window, and blocks the hourly limiter', async (): Promise<void> => {
+    const limiters = buildMemoryIpLimiters({ ...settings, registerPerHour: 100, registerPerDay: 2 })
+    const limiter = new IpLimiterService(limiters)
     await limiter.consumeRegister(v4('hash-d'))
     await limiter.consumeRegister(v4('hash-d'))
 
-    expect((await rejection(limiter.consumeRegister(v4('hash-d')))).getStatus()).toBe(429)
+    const error = await rejection(limiter.consumeRegister(v4('hash-d')))
+
+    expect(error.getStatus()).toBe(429)
+    // The daily window is not cut short to the one-hour block.
+    expect(Number(error.headers['Retry-After'])).toBeGreaterThan(80_000)
+    const daily = await limiters.registerDay.get('hash-d')
+    expect(daily?.msBeforeNext).toBeGreaterThan(80_000_000)
+    // And the documented hour-long block holds on the hourly limiter.
+    const hourly = await limiters.registerHour.get('hash-d')
+    expect(hourly?.consumedPoints).toBeGreaterThan(100)
+    expect(hourly?.msBeforeNext).toBeGreaterThan(3_500_000)
   })
 
   it('limits token requests separately from registrations', async (): Promise<void> => {

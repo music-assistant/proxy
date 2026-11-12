@@ -65,7 +65,6 @@ export interface RegistrationResponse {
   grant_types: ['client_credentials']
   software_id?: string
   software_version?: string
-  client_name?: string
 }
 
 /** The answer to a token request. */
@@ -79,7 +78,17 @@ export interface TokenResponse {
 interface RegistrationRequest {
   clientId: string
   publicJwk: PublicJwk
-  metadata: Pick<RegisterRequestDto, 'software_id' | 'software_version' | 'client_name'>
+  metadata: Pick<RegisterRequestDto, 'software_id' | 'software_version'>
+}
+
+/** What a registration stored: the answer to it and to every replay. */
+interface StoredRegistration {
+  /** True only for the request that created it. */
+  created: boolean
+  /** Epoch milliseconds. */
+  createdAtMs: number
+  softwareId: string | null
+  softwareVersion: string | null
 }
 
 /** When a client registered, and whether that came from the database. */
@@ -166,6 +175,11 @@ export class AuthService {
 
   /**
    * Registers a public key (RFC 7591), idempotently.
+   *
+   * A replay answers with exactly what was stored the first time, the
+   * registration time and the software metadata, whatever this request says:
+   * the same-body contract. `client_name` is accepted but not stored, so it is
+   * never echoed (RFC 7591 lets a server drop metadata it does not keep).
    * @param body - The parsed JSON body, untrusted.
    * @param ipHash - The caller's address hash, stored with the row. The
    *   address limits were already charged, before the body was parsed
@@ -178,16 +192,17 @@ export class AuthService {
     ipHash: string,
   ): Promise<{ status: 200 | 201; body: RegistrationResponse }> {
     const request = this.parseRegistration(body)
-    const result = await this.persistOrQueue(request, ipHash)
+    const stored = await this.persistOrQueue(request, ipHash)
     return {
-      status: result.created ? 201 : 200,
+      status: stored.created ? 201 : 200,
       body: {
         client_id: request.clientId,
-        client_id_issued_at: seconds(result.createdAtMs),
+        client_id_issued_at: seconds(stored.createdAtMs),
         jwks: { keys: [request.publicJwk] },
         token_endpoint_auth_method: 'private_key_jwt',
         grant_types: ['client_credentials'],
-        ...request.metadata,
+        ...(stored.softwareId === null ? {} : { software_id: stored.softwareId }),
+        ...(stored.softwareVersion === null ? {} : { software_version: stored.softwareVersion }),
       },
     }
   }
@@ -195,17 +210,24 @@ export class AuthService {
   /**
    * Writes the registration to Postgres, or queues it in the state store
    * while Postgres is unreachable (the id needs no database).
+   *
+   * The registration time is taken once, here, and written with the row, so
+   * the 201 and every later replay report the same `client_id_issued_at`
+   * whatever the database clock says or however long the insert takes.
    * @param request - The validated registration.
    * @param ipHash - The caller's address hash, stored with the row.
-   * @returns Whether it was new, and when the client registered.
+   * @returns Whether it was new, and what is stored.
    */
   private async persistOrQueue(
     request: RegistrationRequest,
     ipHash: string,
-  ): Promise<{ created: boolean; createdAtMs: number }> {
+  ): Promise<StoredRegistration> {
     const { clientId, publicJwk, metadata } = request
-    const softwareId = metadata.software_id ?? null
-    const softwareVersion = metadata.software_version ?? null
+    const asRequested: Omit<StoredRegistration, 'created'> = {
+      createdAtMs: this.now(),
+      softwareId: metadata.software_id ?? null,
+      softwareVersion: metadata.software_version ?? null,
+    }
 
     // Registered during an outage and not drained yet: that registration was
     // already acknowledged, so it is the one to write, with its time and
@@ -220,35 +242,54 @@ export class AuthService {
       created = await this.repository.insertIfAbsent({
         clientId,
         publicJwk,
-        softwareId,
-        softwareVersion,
+        softwareId: asRequested.softwareId,
+        softwareVersion: asRequested.softwareVersion,
         ipHash,
+        createdAt: new Date(asRequested.createdAtMs),
       })
       this.state.noteDatabase()
     } catch (error) {
       this.failClosedUnlessUnavailable(error)
       this.state.noteDatabase(error)
-      return this.queue(clientId, { publicJwk, softwareId, softwareVersion, ipHash })
+      return this.queue(clientId, { publicJwk, ipHash, ...asRequested })
     }
     if (created) {
-      return { created: true, createdAtMs: this.now() }
+      return { created: true, ...asRequested }
     }
+    return this.storedReplay(clientId, asRequested)
+  }
 
-    // A replay: answer with the original registration time. The row exists,
-    // so a failure here is not a reason to queue it again.
+  /**
+   * Reads what a replayed registration stored the first time.
+   * @param clientId - The key thumbprint.
+   * @param fallback - What to answer if the row cannot be read back.
+   * @returns The stored registration, as a replay.
+   */
+  private async storedReplay(
+    clientId: string,
+    fallback: Omit<StoredRegistration, 'created'>,
+  ): Promise<StoredRegistration> {
+    // The row exists, so a failure here is not a reason to queue it again.
     try {
       const existing = await this.repository.findByClientId(clientId, { primary: true })
-      return { created: false, createdAtMs: existing?.createdAt.getTime() ?? this.now() }
+      return existing === undefined
+        ? { created: false, ...fallback }
+        : {
+            created: false,
+            createdAtMs: existing.createdAt.getTime(),
+            softwareId: existing.softwareId,
+            softwareVersion: existing.softwareVersion,
+          }
     } catch (error) {
       this.failClosedUnlessUnavailable(error)
-      return { created: false, createdAtMs: this.now() }
+      return { created: false, ...fallback }
     }
   }
 
   /**
    * Answers a replay of a registration still waiting in the outage queue,
-   * writing the queued row now if Postgres takes it. The registration time is
-   * the queued one (or an older row's), never this request's, so the
+   * writing the queued row now if Postgres takes it. What is answered is the
+   * queued registration (or an older row's), never this request, so the
    * reputation ramp keeps counting from when the client first registered.
    * @param clientId - The key thumbprint.
    * @param queued - The waiting registration.
@@ -257,7 +298,12 @@ export class AuthService {
   private async persistQueued(
     clientId: string,
     queued: PendingRegistration,
-  ): Promise<{ created: boolean; createdAtMs: number }> {
+  ): Promise<StoredRegistration> {
+    const asQueued: Omit<StoredRegistration, 'created'> = {
+      createdAtMs: queued.createdAt,
+      softwareId: queued.softwareId,
+      softwareVersion: queued.softwareVersion,
+    }
     try {
       const created = await this.repository.insertIfAbsent({
         clientId,
@@ -269,32 +315,40 @@ export class AuthService {
       })
       this.state.noteDatabase()
       await this.state.dropQueuedRegistration(clientId)
-      if (created) {
-        return { created: false, createdAtMs: queued.createdAt }
-      }
-      const existing = await this.repository.findByClientId(clientId, { primary: true })
-      return { created: false, createdAtMs: existing?.createdAt.getTime() ?? queued.createdAt }
+      return created ? { created: false, ...asQueued } : this.storedReplay(clientId, asQueued)
     } catch (error) {
       // Still down (or down again): the queue keeps it for the drain.
       this.failClosedUnlessUnavailable(error)
       this.state.noteDatabase(error)
-      return { created: false, createdAtMs: queued.createdAt }
+      return { created: false, ...asQueued }
     }
   }
 
   /**
    * Queues a registration while Postgres is unreachable.
    * @param clientId - The key thumbprint.
-   * @param row - The registration's columns.
-   * @returns Whether it was new, and when the client registered.
+   * @param row - The registration as it would have been written.
+   * @returns Whether it was new, and what is queued (the earlier entry when
+   *   one was already waiting).
    */
   private async queue(
     clientId: string,
-    row: Omit<Parameters<AuthStateService['queueRegistration']>[1], 'createdAt'>,
-  ): Promise<{ created: boolean; createdAtMs: number }> {
+    row: Omit<StoredRegistration, 'created'> & { publicJwk: PublicJwk; ipHash: string },
+  ): Promise<StoredRegistration> {
     try {
-      const queued = await this.state.queueRegistration(clientId, { ...row, createdAt: this.now() })
-      return { created: queued.created, createdAtMs: queued.registration.createdAt }
+      const queued = await this.state.queueRegistration(clientId, {
+        publicJwk: row.publicJwk,
+        softwareId: row.softwareId,
+        softwareVersion: row.softwareVersion,
+        ipHash: row.ipHash,
+        createdAt: row.createdAtMs,
+      })
+      return {
+        created: queued.created,
+        createdAtMs: queued.registration.createdAt,
+        softwareId: queued.registration.softwareId,
+        softwareVersion: queued.registration.softwareVersion,
+      }
     } catch (error) {
       if (error instanceof PendingQueueFullError) {
         this.logger.warn('Registration refused: the outage queue is full')
@@ -325,7 +379,7 @@ export class AuthService {
   /**
    * Validates a registration body.
    * @param body - The parsed body.
-   * @returns The client id, public key and the metadata to echo.
+   * @returns The client id, public key and the metadata to store.
    */
   private parseRegistration(body: unknown): RegistrationRequest {
     const invalid = (description: string): OAuthError =>
@@ -358,7 +412,6 @@ export class AuthService {
       metadata: {
         ...(dto.software_id === undefined ? {} : { software_id: dto.software_id }),
         ...(dto.software_version === undefined ? {} : { software_version: dto.software_version }),
-        ...(dto.client_name === undefined ? {} : { client_name: dto.client_name }),
       },
     }
   }
