@@ -8,7 +8,7 @@ import {
 import * as Sentry from '@sentry/nestjs'
 import type { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
-import { isDatabaseUnavailable } from '../db/database-errors.js'
+import { classifyDatabaseError, isDatabaseUnavailable } from '../db/database-errors.js'
 import type { PublicJwk } from '../db/database.types.js'
 import {
   type LastSeen,
@@ -27,6 +27,7 @@ export const AUTH_KEYS = {
   lastSeen: 'auth:last_seen',
   lastSeenWork: 'auth:last_seen:work',
   pendingRegistrations: 'auth:pending_reg',
+  revokedInitialized: 'auth:revoked:initialized',
   deadRegistrations: 'auth:pending_reg:dead',
   flushLock: 'auth:flush:lock',
   reconcileLock: 'auth:reconcile:lock',
@@ -64,6 +65,36 @@ const MIRROR_CHUNK = 1000
 
 /** HSCAN batch size when draining the registration queue. */
 const RECONCILE_BATCH = 100
+
+/** Results of QUEUE_REGISTRATION_SCRIPT. */
+const QUEUE_EXISTING = 0
+const QUEUE_ADDED = 1
+const QUEUE_FULL = -1
+
+/**
+ * Queues one registration atomically: return the waiting entry if there is
+ * one, refuse when the queue is at its cap, otherwise add it and refresh the
+ * queue's expiry. KEYS[1] the queue; ARGV client id, entry, cap, TTL seconds.
+ */
+const QUEUE_REGISTRATION_SCRIPT = `
+local existing = redis.call('HGET', KEYS[1], ARGV[1])
+if existing then return { ${QUEUE_EXISTING}, existing } end
+if redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[3]) then return { ${QUEUE_FULL} } end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+return { ${QUEUE_ADDED} }
+`
+
+/** The client, with the queue script registered as a command. */
+type QueueingRedis = Redis & {
+  queueRegistration(
+    key: string,
+    clientId: string,
+    entry: string,
+    cap: string,
+    ttlSeconds: string,
+  ): Promise<[number, string?]>
+}
 
 /** Raised when the registration queue is full. */
 export class PendingQueueFullError extends Error {
@@ -265,29 +296,39 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     clientId: string,
     registration: PendingRegistration,
   ): Promise<{ created: boolean; registration: PendingRegistration }> {
-    const existing = parsePendingRegistration(
-      await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId),
-    )
-    if (existing !== undefined) {
-      return { created: false, registration: existing }
-    }
-    if ((await this.redis.hlen(AUTH_KEYS.pendingRegistrations)) >= MAX_PENDING_REGISTRATIONS) {
-      throw new PendingQueueFullError()
-    }
-    const added = await this.redis.hsetnx(
+    // One script, so the lookup, the capacity check, the insert and the expiry
+    // are atomic: concurrent registrations cannot all pass the check at 9,999
+    // and push the queue past its cap.
+    const result = await this.queueingRedis().queueRegistration(
       AUTH_KEYS.pendingRegistrations,
       clientId,
       JSON.stringify(registration),
+      String(MAX_PENDING_REGISTRATIONS),
+      String(PENDING_TTL_SECONDS),
     )
-    await this.redis.expire(AUTH_KEYS.pendingRegistrations, PENDING_TTL_SECONDS)
-    if (added === 1) {
+    if (result[0] === QUEUE_FULL) {
+      throw new PendingQueueFullError()
+    }
+    if (result[0] === QUEUE_ADDED) {
       return { created: true, registration }
     }
-    // Queued by another request between the read and the write.
-    const raced = parsePendingRegistration(
-      await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId),
-    )
-    return { created: false, registration: raced ?? registration }
+    return { created: false, registration: parsePendingRegistration(result[1]) ?? registration }
+  }
+
+  /**
+   * The client with the queue script registered (once; ioredis sends it by
+   * SHA and reloads it if the server has forgotten it).
+   * @returns The client.
+   */
+  private queueingRedis(): QueueingRedis {
+    const client = this.redis as QueueingRedis
+    if (typeof client.queueRegistration !== 'function') {
+      this.redis.defineCommand('queueRegistration', {
+        numberOfKeys: 1,
+        lua: QUEUE_REGISTRATION_SCRIPT,
+      })
+    }
+    return client
   }
 
   /**
@@ -348,13 +389,7 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
       ids = await this.repository.listRevokedIds()
     } catch {
       this.logger.debug('Revoked set not refreshed from Postgres; using the mirror')
-      try {
-        const mirrored = await this.redis.smembers(AUTH_KEYS.revoked)
-        this.revoked = new Set([...this.revoked, ...mirrored])
-        this.revokedLoaded = true
-      } catch {
-        // Both stores down: keep what we have.
-      }
+      await this.loadMirror()
       return
     }
 
@@ -368,13 +403,41 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /**
+   * Joins the mirrored revoked set into the in-process one, while Postgres
+   * cannot be read.
+   *
+   * `SMEMBERS` answers `[]` for a key that does not exist, so an empty answer
+   * alone cannot tell "nobody is revoked" from "never mirrored" (a fresh or
+   * restored Valkey). The mirror counts as loaded only when the marker that
+   * every mirror write sets, atomically with the set, is present.
+   */
+  private async loadMirror(): Promise<void> {
+    try {
+      const replies = await this.redis
+        .multi()
+        .exists(AUTH_KEYS.revokedInitialized)
+        .smembers(AUTH_KEYS.revoked)
+        .exec()
+      const initialized = replies?.[0]?.[1] === 1
+      const mirrored = (replies?.[1]?.[1] as string[] | undefined) ?? []
+      this.revoked = new Set([...this.revoked, ...mirrored])
+      if (initialized) {
+        this.revokedLoaded = true
+      }
+    } catch {
+      // Both stores down: keep what we have.
+    }
+  }
+
+  /**
    * Replaces the mirrored set atomically: built under a temporary key, then
-   * renamed over the real one.
+   * renamed over the real one in the same transaction that sets the
+   * initialised marker (an empty snapshot deletes the set and sets the marker).
    * @param ids - The revoked client ids.
    */
   private async mirrorRevoked(ids: string[]): Promise<void> {
     if (ids.length === 0) {
-      await this.redis.del(AUTH_KEYS.revoked)
+      await this.redis.multi().del(AUTH_KEYS.revoked).set(AUTH_KEYS.revokedInitialized, '1').exec()
       return
     }
     const temp = `${AUTH_KEYS.revoked}:tmp:${randomUUID()}`
@@ -382,7 +445,11 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
       for (let start = 0; start < ids.length; start += MIRROR_CHUNK) {
         await this.redis.sadd(temp, ...ids.slice(start, start + MIRROR_CHUNK))
       }
-      await this.redis.rename(temp, AUTH_KEYS.revoked)
+      await this.redis
+        .multi()
+        .rename(temp, AUTH_KEYS.revoked)
+        .set(AUTH_KEYS.revokedInitialized, '1')
+        .exec()
     } catch (error) {
       await this.redis.del(temp).catch((): undefined => undefined)
       throw error
@@ -492,7 +559,8 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
    * Writes one queued registration.
    * @param clientId - The hash field.
    * @param raw - The hash value.
-   * @returns False when Postgres is unreachable and draining should stop.
+   * @returns False when Postgres is unreachable or overloaded and draining
+   *   should stop, keeping the entry for the next tick.
    */
   private async reconcileOne(clientId: string, raw: string): Promise<boolean> {
     const pending = parsePendingRegistration(raw)
@@ -514,7 +582,10 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
       this.noteDatabase()
     } catch (error) {
       this.noteDatabase(error)
-      if (isDatabaseUnavailable(error)) {
+      // Unreachable or saturated are transient: these registrations were
+      // already acknowledged, so keep them and stop until the next tick. Only
+      // a refusal of the row itself is permanent enough to move it aside.
+      if (classifyDatabaseError(error) !== undefined) {
         return false
       }
       this.logger.warn(

@@ -174,10 +174,15 @@ export class AuthKeyService {
   private readonly verificationKeys = new Map<string, VerificationKey>()
 
   constructor(configService: ConfigService) {
+    // The checked-in test key is public: it may sign OR verify only in the test
+    // suite (NODE_ENV=test with a loopback issuer). Accepting it as a rotation
+    // key would let anyone mint tokens just as surely as signing with it.
+    const testKeyAllowed =
+      configService.get<string>('NODE_ENV') === 'test' &&
+      isLoopbackIssuer(configService.get<string>('AUTH_ISSUER'))
     const signing = AuthKeyService.parseSigningKey(
       configService.getOrThrow<string>('AUTH_SIGNING_JWK'),
-      configService.get<string>('NODE_ENV'),
-      configService.get<string>('AUTH_ISSUER'),
+      testKeyAllowed,
     )
     this.signingKey = importKey(signing.jwk, 'AUTH_SIGNING_JWK')
     this.signingKid = signing.kid
@@ -189,7 +194,7 @@ export class AuthKeyService {
 
     const extra = configService.get<string>('AUTH_VERIFICATION_JWKS')
     if (extra !== undefined && extra.trim() !== '') {
-      for (const { kid, jwk } of AuthKeyService.parseVerificationKeys(extra)) {
+      for (const { kid, jwk } of AuthKeyService.parseVerificationKeys(extra, testKeyAllowed)) {
         this.addVerificationKey(kid, jwk, 'AUTH_VERIFICATION_JWKS')
       }
     }
@@ -217,16 +222,14 @@ export class AuthKeyService {
   /**
    * Validates the signing key setting.
    * @param raw - `AUTH_SIGNING_JWK`.
-   * @param nodeEnv - `NODE_ENV`.
-   * @param issuer - `AUTH_ISSUER`. The checked-in test key is accepted only
-   *   with `NODE_ENV=test` AND a loopback issuer, so a production deployment
-   *   that mistakenly sets `NODE_ENV=test` still refuses it.
+   * @param testKeyAllowed - Whether the checked-in test key may be used:
+   *   `NODE_ENV=test` AND a loopback issuer, so a production deployment that
+   *   mistakenly sets `NODE_ENV=test` still refuses it.
    * @returns The key and its `kid`.
    */
   private static parseSigningKey(
     raw: string,
-    nodeEnv: string | undefined,
-    issuer: string | undefined,
+    testKeyAllowed: boolean,
   ): { jwk: Ed25519PrivateJwk; kid: string } {
     const jwk = parseSetting(raw, 'AUTH_SIGNING_JWK')
     if (okpShape(jwk) === undefined) {
@@ -235,7 +238,7 @@ export class AuthKeyService {
     if (!isEd25519PrivateJwk(jwk)) {
       throw new AuthKeyConfigError('AUTH_SIGNING_JWK must be a private key (with "d")')
     }
-    if (jwk.x === TEST_SIGNING_KEY_X && !(nodeEnv === 'test' && isLoopbackIssuer(issuer))) {
+    if (jwk.x === TEST_SIGNING_KEY_X && !testKeyAllowed) {
       throw new AuthKeyConfigError(
         'AUTH_SIGNING_JWK is the public test key; generate a key for this deployment (script/setup)',
       )
@@ -246,9 +249,13 @@ export class AuthKeyService {
   /**
    * Validates the rotation key set.
    * @param raw - `AUTH_VERIFICATION_JWKS`, a JWKS document.
+   * @param testKeyAllowed - Whether the checked-in test key may be listed.
    * @returns Each key with its `kid`.
    */
-  private static parseVerificationKeys(raw: string): Array<{ jwk: Ed25519PublicJwk; kid: string }> {
+  private static parseVerificationKeys(
+    raw: string,
+    testKeyAllowed: boolean,
+  ): Array<{ jwk: Ed25519PublicJwk; kid: string }> {
     const doc = parseSetting(raw, 'AUTH_VERIFICATION_JWKS') as { keys?: unknown } | null
     if (typeof doc !== 'object' || doc === null || !Array.isArray(doc.keys)) {
       throw new AuthKeyConfigError(
@@ -261,6 +268,11 @@ export class AuthKeyService {
       }
       if (!isEd25519PublicJwk(key)) {
         throw new AuthKeyConfigError('AUTH_VERIFICATION_JWKS must not contain a private key')
+      }
+      if (key.x === TEST_SIGNING_KEY_X && !testKeyAllowed) {
+        throw new AuthKeyConfigError(
+          'AUTH_VERIFICATION_JWKS lists the public test key; anyone could sign tokens it accepts',
+        )
       }
       return { jwk: key, kid: key.kid ?? ed25519Thumbprint(key.x) }
     })

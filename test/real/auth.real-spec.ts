@@ -144,6 +144,26 @@ describe('auth against real Postgres and Valkey', (): void => {
     expect((await state.keys('auth:rl:register:h:*')).length).toBeGreaterThan(0)
   })
 
+  it('queues a registration atomically with the Lua script on real Valkey', async (): Promise<void> => {
+    const authState = app.get(AuthStateService)
+    const client = newTestClient()
+    const entry = {
+      publicJwk: client.publicJwk,
+      softwareId: null,
+      softwareVersion: null,
+      ipHash: null,
+      createdAt: 1_700_000_000_000,
+    }
+
+    const first = await authState.queueRegistration(client.clientId, entry)
+    const again = await authState.queueRegistration(client.clientId, { ...entry, createdAt: 1 })
+
+    expect(first.created).toBe(true)
+    expect(again).toEqual({ created: false, registration: entry })
+    expect(await state.ttl('auth:pending_reg')).toBeGreaterThan(0)
+    await state.del('auth:pending_reg')
+  })
+
   it('refuses a client revoked by SQL once the revoked set syncs, and mirrors it', async (): Promise<void> => {
     const client = newTestClient()
     await register(client).expect(201)

@@ -18,8 +18,6 @@ import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
 import { describeRedisError } from '../redis/redis-errors.js'
 import { AuthKeyService, ed25519Thumbprint, isEd25519PublicJwk } from './auth-key.service.js'
 import { AuthStateService, PendingQueueFullError } from './auth-state.service.js'
-import type { ClientAddressHashes } from './ip-hash.service.js'
-import { IpLimiterService } from './ip-limiter.service.js'
 import { OAuthError } from './oauth-error.js'
 import { RegisterRequestDto } from './register.dto.js'
 
@@ -152,7 +150,6 @@ export class AuthService {
   constructor(
     configService: ConfigService,
     private readonly keys: AuthKeyService,
-    private readonly limiter: IpLimiterService,
     private readonly state: AuthStateService,
     private readonly metrics: MetricsService,
     @Inject(REGISTRATIONS_REPOSITORY) private readonly repository: RegistrationsRepository,
@@ -166,19 +163,18 @@ export class AuthService {
   /**
    * Registers a public key (RFC 7591), idempotently.
    * @param body - The parsed JSON body, untrusted.
-   * @param address - The caller's address hashes.
+   * @param ipHash - The caller's address hash, stored with the row. The
+   *   address limits were already charged, before the body was parsed
+   *   (RegisterAddressLimitMiddleware).
    * @returns 201 with the registration when created, 200 with the same body on
    *   a replay.
    */
   async register(
     body: unknown,
-    address: ClientAddressHashes,
+    ipHash: string,
   ): Promise<{ status: 200 | 201; body: RegistrationResponse }> {
-    // Charged before anything is checked, so malformed requests count too.
-    await this.limiter.consumeRegister(address)
-
     const request = this.parseRegistration(body)
-    const result = await this.persistOrQueue(request, address.address)
+    const result = await this.persistOrQueue(request, ipHash)
     return {
       status: result.created ? 201 : 200,
       body: {
@@ -321,13 +317,12 @@ export class AuthService {
   /**
    * Issues a proxy token for a client-credentials grant authenticated by a
    * self-certifying private_key_jwt assertion (RFC 6749 §4.4, RFC 7523 §2.2).
+   * The address limit was already charged, before the body was parsed
+   * (TokenAddressLimitMiddleware).
    * @param form - The parsed form body, untrusted.
-   * @param address - The caller's address hashes.
    * @returns The token response.
    */
-  async issueToken(form: unknown, address: ClientAddressHashes): Promise<TokenResponse> {
-    await this.limiter.consumeToken(address)
-
+  async issueToken(form: unknown): Promise<TokenResponse> {
     const assertion = this.parseTokenForm(form)
     const { clientId, jti, exp } = await this.verifyAssertion(assertion)
 

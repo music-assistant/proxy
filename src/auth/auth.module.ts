@@ -6,6 +6,10 @@ import {
   RequestMethod,
 } from '@nestjs/common'
 import { APP_GUARD } from '@nestjs/core'
+import {
+  RegisterAddressLimitMiddleware,
+  TokenAddressLimitMiddleware,
+} from './address-limit.middleware.js'
 import { AuthKeyService } from './auth-key.service.js'
 import { AuthStateService } from './auth-state.service.js'
 import { AuthController } from './auth.controller.js'
@@ -41,7 +45,13 @@ export class AuthModule implements NestModule {
    * @param consumer - Nest's middleware consumer.
    */
   configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(registerBodyParser()).forRoutes({ path: 'register', method: RequestMethod.POST })
-    consumer.apply(tokenBodyParser()).forRoutes({ path: 'token', method: RequestMethod.POST })
+    // The address limit is charged first, so a body the parser refuses still
+    // counts, and a caller over its limit costs no parsing at all.
+    consumer
+      .apply(RegisterAddressLimitMiddleware, registerBodyParser())
+      .forRoutes({ path: 'register', method: RequestMethod.POST })
+    consumer
+      .apply(TokenAddressLimitMiddleware, tokenBodyParser())
+      .forRoutes({ path: 'token', method: RequestMethod.POST })
   }
 }

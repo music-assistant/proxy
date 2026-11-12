@@ -145,6 +145,19 @@ describe('AuthKeyService', (): void => {
     expect(failure({ AUTH_SIGNING_JWK: JSON.stringify(aliased) }).message).toMatch(/Ed25519/)
   })
 
+  it('refuses the test key as a rotation key outside the test suite', (): void => {
+    const { kty, crv, x } = TEST_AUTH_SIGNING_JWK
+
+    const error = failure({
+      AUTH_SIGNING_JWK: JSON.stringify(freshPrivateJwk()),
+      AUTH_VERIFICATION_JWKS: JSON.stringify({ keys: [{ kty, crv, x, kid: 'old' }] }),
+      AUTH_ISSUER: 'https://proxy.example.com',
+      NODE_ENV: 'production',
+    })
+
+    expect(error.message).toMatch(/public test key/)
+  })
+
   it('refuses one kid naming two different keys', (): void => {
     const other = freshPrivateJwk()
 

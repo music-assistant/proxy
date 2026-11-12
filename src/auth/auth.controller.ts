@@ -41,7 +41,7 @@ export class AuthController {
    */
   @Post('register')
   async register(@Req() req: Request, @Res() res: Response): Promise<void> {
-    const result = await this.auth.register(req.body as unknown, this.ipHash.hashes(req.ip))
+    const result = await this.auth.register(req.body as unknown, this.ipHash.hash(req.ip))
     sendNoStore(res, result.status, result.body)
   }
 
@@ -52,10 +52,6 @@ export class AuthController {
    */
   @Post('token')
   async token(@Req() req: Request, @Res() res: Response): Promise<void> {
-    sendNoStore(
-      res,
-      200,
-      await this.auth.issueToken(req.body as unknown, this.ipHash.hashes(req.ip)),
-    )
+    sendNoStore(res, 200, await this.auth.issueToken(req.body as unknown))
   }
 }

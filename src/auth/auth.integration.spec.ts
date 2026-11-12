@@ -327,11 +327,8 @@ describe('/register and /token', (): void => {
 
     it('answers 503 when Postgres and the state store are both down', async (): Promise<void> => {
       testApp.registrations.failure = 'unavailable'
-      const redis = testApp.stateRedis as unknown as {
-        hsetnx: (...args: unknown[]) => Promise<number>
-      }
-      const original = redis.hsetnx
-      redis.hsetnx = async (): Promise<number> => {
+      const original = state.queueRegistration.bind(state)
+      state.queueRegistration = async (): Promise<never> => {
         throw new Error('Connection is closed.')
       }
       try {
@@ -340,8 +337,35 @@ describe('/register and /token', (): void => {
         expect(res.body.error).toBe('temporarily_unavailable')
         expect(res.headers['retry-after']).toBe('30')
       } finally {
-        redis.hsetnx = original
+        state.queueRegistration = original
       }
+    })
+
+    it('counts requests the body parser refuses against the address limit', async (): Promise<void> => {
+      const address = nextAddress()
+      const malformed = (): request.Test =>
+        request(server())
+          .post('/register')
+          .set('X-Forwarded-For', address)
+          .set('Content-Type', 'application/json')
+          .send('{"not json')
+      for (let i = 0; i < 3; i += 1) {
+        await malformed().expect(400)
+      }
+      await register(registration(newTestClient(), { padding: 'x'.repeat(9000) }), address).expect(
+        413,
+      )
+      await request(server())
+        .post('/register')
+        .set('X-Forwarded-For', address)
+        .type('form')
+        .send({ a: 'b' })
+        .expect(400)
+
+      const res = await malformed().expect(429)
+
+      expect(res.body.error).toBe('slow_down')
+      expect(res.headers['cache-control']).toBe('no-store')
     })
 
     it('fails closed with 503 while Postgres is overloaded', async (): Promise<void> => {

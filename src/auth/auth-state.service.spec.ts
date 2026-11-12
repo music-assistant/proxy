@@ -224,6 +224,39 @@ describe('AuthStateService', (): void => {
       expect(await redis.ttl(AUTH_KEYS.pendingRegistrations)).toBeGreaterThan(0)
     })
 
+    it('lets only one of several concurrent writers take the last place', async (): Promise<void> => {
+      const fields: Record<string, string> = {}
+      for (let i = 0; i < MAX_PENDING_REGISTRATIONS - 1; i += 1) {
+        fields[`c${i}`] = JSON.stringify(pending)
+      }
+      await redis.hset(AUTH_KEYS.pendingRegistrations, fields)
+
+      const results = await Promise.allSettled(
+        ['w1', 'w2', 'w3', 'w4'].map((id) => state.queueRegistration(id, pending)),
+      )
+
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+      expect(
+        results.filter((r) => r.status === 'rejected' && r.reason instanceof PendingQueueFullError),
+      ).toHaveLength(3)
+      expect(await redis.hlen(AUTH_KEYS.pendingRegistrations)).toBe(MAX_PENDING_REGISTRATIONS)
+    })
+
+    it('keeps a queued registration while Postgres is overloaded', async (): Promise<void> => {
+      await state.queueRegistration('a', pending)
+      repository.failure = 'overloaded'
+
+      await state.reconcilePending()
+
+      expect(await redis.hexists(AUTH_KEYS.pendingRegistrations, 'a')).toBe(1)
+      expect(await redis.exists(AUTH_KEYS.deadRegistrations)).toBe(0)
+
+      repository.failure = undefined
+      await redis.del(AUTH_KEYS.reconcileLock)
+      await state.reconcilePending()
+      expect(await repository.findByClientId('a')).toBeDefined()
+    })
+
     it('drains under its own lock, not the flush lock', async (): Promise<void> => {
       await state.queueRegistration('a', pending)
       await redis.set(AUTH_KEYS.flushLock, 'other', 'EX', 300)
@@ -332,18 +365,49 @@ describe('AuthStateService', (): void => {
     it('knows the revoked set only once a store has answered', async (): Promise<void> => {
       expect(state.revokedSetLoaded()).toBe(false)
       repository.failure = 'unavailable'
-      const smembers = redis.smembers.bind(redis)
-      ;(redis as unknown as { smembers: () => Promise<string[]> }).smembers = async (): Promise<
-        string[]
-      > => {
-        throw new Error('Connection is closed.')
-      }
+
+      // A fresh or restored Valkey: SMEMBERS answers [] for the missing key,
+      // which must not read as "nobody is revoked".
       await state.syncRevoked()
       expect(state.revokedSetLoaded()).toBe(false)
 
-      ;(redis as unknown as { smembers: typeof smembers }).smembers = smembers
+      // Members without the marker are still joined, but do not count as a
+      // complete snapshot either.
+      await redis.sadd(AUTH_KEYS.revoked, 'partial')
+      await state.syncRevoked()
+      expect(state.isRevoked('partial')).toBe(true)
+      expect(state.revokedSetLoaded()).toBe(false)
+
+      repository.failure = undefined
       await state.syncRevoked()
       expect(state.revokedSetLoaded()).toBe(true)
+    })
+
+    it('marks even an empty mirror as initialised, so another worker can trust it', async (): Promise<void> => {
+      await state.syncRevoked()
+      expect(await redis.exists(AUTH_KEYS.revoked)).toBe(0)
+      expect(await redis.exists(AUTH_KEYS.revokedInitialized)).toBe(1)
+
+      const freshWorker = new AuthStateService(repository, redis as unknown as Redis, metrics)
+      repository.failure = 'unavailable'
+      await freshWorker.syncRevoked()
+
+      expect(freshWorker.revokedSetLoaded()).toBe(true)
+    })
+
+    it('treats the mirror as unknown when the state store cannot be read either', async (): Promise<void> => {
+      repository.failure = 'unavailable'
+      const multi = redis.multi.bind(redis)
+      ;(redis as unknown as { multi: () => never }).multi = (): never => {
+        throw new Error('Connection is closed.')
+      }
+      try {
+        await state.syncRevoked()
+      } finally {
+        ;(redis as unknown as { multi: typeof multi }).multi = multi
+      }
+
+      expect(state.revokedSetLoaded()).toBe(false)
     })
 
     it('never runs two ticks at once', async (): Promise<void> => {
