@@ -85,11 +85,14 @@ run = "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage"
 [tasks."test:real"]
 description = "Run the real-service suite against Postgres and the state Valkey (needs `docker compose up -d postgres state`)"
 # Builds first so the suite migrates with the same dist/migrate.js a deploy runs.
+# The suite deletes data, so it uses its own `proxy_test` database (created on
+# first run) and Valkey logical database 15, never the dev `proxy` database.
 # REAL_DATABASE_URL / REAL_STATE_REDIS_URL default to the loopback ports the dev
 # compose file publishes.
 run = [
   "./node_modules/.bin/nest build",
-  "MIGRATE_DATABASE_URL=${REAL_DATABASE_URL:-postgres://proxy:proxy-dev-password@127.0.0.1:5432/proxy} node dist/migrate.js",
+  "node test/real/ensure-test-db.mjs ${REAL_DATABASE_URL:-postgres://proxy:proxy-dev-password@127.0.0.1:5432/proxy_test}",
+  "MIGRATE_DATABASE_URL=${REAL_DATABASE_URL:-postgres://proxy:proxy-dev-password@127.0.0.1:5432/proxy_test} node dist/migrate.js",
   "node --experimental-vm-modules node_modules/jest/bin/jest.js --config ./test/jest-real.json --runInBand",
 ]
 

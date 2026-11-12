@@ -106,15 +106,7 @@ export function collectProxyOwnSecretValues(env: Record<string, string | undefin
     if (url === undefined || url.trim() === '') {
       continue
     }
-    try {
-      const password = new URL(url).password
-      if (password !== '') {
-        values.push(password)
-        values.push(decodeURIComponent(password))
-      }
-    } catch {
-      // Not a URL: config validation refuses it, and there is no password to find.
-    }
+    values.push(...connectionUrlPasswords(url))
   }
 
   return values
@@ -350,4 +342,48 @@ export function scrubText(
   } catch {
     return REDACTED
   }
+}
+
+/**
+ * Every password a connection URL carries, raw and percent-decoded.
+ *
+ * Two places: the userinfo (`postgres://user:pw@host`) and the query string,
+ * which libpq and `pg` both accept (`postgres://user@host/db?password=pw`) and
+ * which takes precedence over the userinfo when both are present. Both are
+ * collected, so whichever one the driver uses is masked.
+ * @param url - The connection string.
+ * @returns The passwords found; empty for a URL without one or a value that
+ * is not a URL. Never throws.
+ */
+function connectionUrlPasswords(url: string): string[] {
+  const found: string[] = []
+  const addBoth = (raw: string): void => {
+    if (raw === '') {
+      return
+    }
+    found.push(raw)
+    try {
+      found.push(decodeURIComponent(raw.replace(/\+/g, ' ')))
+      found.push(decodeURIComponent(raw))
+    } catch {
+      // A malformed escape: the raw spelling above is still masked.
+    }
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return found
+  }
+  addBoth(parsed.password)
+  // Read the raw query rather than URLSearchParams, which only yields the
+  // decoded value; the raw spelling is what appears in an echoed URL.
+  for (const pair of parsed.search.replace(/^\?/, '').split('&')) {
+    const separator = pair.indexOf('=')
+    if (separator !== -1 && pair.slice(0, separator).toLowerCase() === 'password') {
+      addBoth(pair.slice(separator + 1))
+    }
+  }
+  return found
 }

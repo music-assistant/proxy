@@ -12,6 +12,9 @@
  *
  * Exit status: 0 when every migration applied (or none was pending), 1
  * otherwise. The connection string is never printed.
+ *
+ * `pnpm migrate` adds `--env-file-if-exists=.env` for local use; a deploy runs
+ * `node dist/migrate.js` with the environment it is given.
  */
 import { Logger } from '@nestjs/common'
 import { createKysely } from './db/kysely-factory.js'

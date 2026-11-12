@@ -8,6 +8,9 @@ import { describeRedisError } from './redis-errors.js'
 
 const logger = new Logger('RedisModule')
 
+/** Deadline for any one state-store command. */
+export const STATE_COMMAND_TIMEOUT_MS = 1000
+
 /**
  * Builds an ioredis client with the options both stores share.
  *
@@ -20,9 +23,16 @@ const logger = new Logger('RedisModule')
  * @returns A client that connects immediately.
  */
 function createClient(url: string, store: 'cache' | 'state'): Redis {
+  // The state store holds small counters and markers, so every command should
+  // answer within milliseconds. A deadline turns a hung server (socket open,
+  // nothing answering) into a prompt error: callers fall back to their
+  // insurance limiters and the heartbeat reports it, instead of waiting forever.
+  // maxRetriesPerRequest bounds reconnects only, not a command in flight. The
+  // cache gets none: a large body may legitimately take longer to read.
   const client = new Redis(url, {
     lazyConnect: false,
     maxRetriesPerRequest: 2,
+    ...(store === 'state' ? { commandTimeout: STATE_COMMAND_TIMEOUT_MS } : {}),
   })
   let lastLogged: string | undefined
   client.on('error', (error: unknown): void => {

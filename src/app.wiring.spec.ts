@@ -1,6 +1,7 @@
 import { Kysely } from 'kysely'
 import request from 'supertest'
 import { createTestApp, type TestApp } from '../test/app-factory.js'
+import { HEARTBEAT_CHECK_TIMEOUT_MS, withDeadline } from './app.module.js'
 import { KYSELY_PRIMARY, KYSELY_REPLICA } from './db/db.constants.js'
 import { REGISTRATIONS_REPOSITORY } from './db/registrations.repository.js'
 import type { FetchFn } from './proxy/upstream-client.js'
@@ -62,5 +63,38 @@ describe('AppModule wiring', (): void => {
     } finally {
       stateRedis.ping = originalPing
     }
+  })
+
+  it('reports a hung state store as down instead of hanging the heartbeat', async (): Promise<void> => {
+    const stateRedis = testApp.stateRedis as unknown as { ping: () => Promise<string> }
+    const originalPing = stateRedis.ping
+    stateRedis.ping = (): Promise<string> => new Promise<string>((): void => undefined)
+    try {
+      const started = Date.now()
+      const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
+
+      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down' })
+      expect(Date.now() - started).toBeLessThan(HEARTBEAT_CHECK_TIMEOUT_MS + 2000)
+    } finally {
+      stateRedis.ping = originalPing
+    }
+  })
+})
+
+describe('withDeadline', (): void => {
+  it('settles with the value when it arrives in time', async (): Promise<void> => {
+    await expect(withDeadline(Promise.resolve('ok'), 1000, 'late')).resolves.toBe('ok')
+  })
+
+  it('settles with the fallback when the deadline passes first', async (): Promise<void> => {
+    await expect(
+      withDeadline(new Promise<string>((): void => undefined), 10, 'late'),
+    ).resolves.toBe('late')
+  })
+
+  it('passes a rejection through', async (): Promise<void> => {
+    await expect(withDeadline(Promise.reject(new Error('boom')), 1000, 'late')).rejects.toThrow(
+      'boom',
+    )
   })
 })

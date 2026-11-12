@@ -347,3 +347,33 @@ describe('reserved token-exchange secrets', (): void => {
     },
   )
 })
+
+describe('connection URL passwords', (): void => {
+  it('collects a password given in the query string', (): void => {
+    const values = collectSecretValues({
+      DATABASE_URL: 'postgres://app@db:5432/proxy?sslmode=verify-full&password=q%40ery-pw',
+    })
+
+    expect(values).toEqual(expect.arrayContaining(['q%40ery-pw', 'q@ery-pw']))
+  })
+
+  it('collects both when the query password overrides the userinfo one', (): void => {
+    const values = collectSecretValues({
+      DATABASE_URL: 'postgres://app:userinfo-pw@db/proxy?password=override-pw',
+    })
+
+    expect(values).toEqual(expect.arrayContaining(['userinfo-pw', 'override-pw']))
+  })
+
+  it('masks a query-string password in scrubbed text', (): void => {
+    const env = { DATABASE_REPLICA_URL: 'postgresql://app@replica/proxy?password=replica-pw' }
+
+    expect(scrubText('auth failed: replica-pw', env)).toBe(`auth failed: ${REDACTED}`)
+  })
+
+  it('does not treat other query parameters as passwords', (): void => {
+    expect(
+      collectSecretValues({ DATABASE_URL: 'postgres://app@db/proxy?sslmode=require&user=app' }),
+    ).toEqual([])
+  })
+})

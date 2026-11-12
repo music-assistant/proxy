@@ -354,6 +354,35 @@ export function createHttpAdapter(): ExpressAdapter {
 }
 
 /**
+ * Deadline for each heartbeat check. Well inside the container health probe's
+ * 10-second timeout, so a store that hangs (socket open, nothing answering) is
+ * reported as down instead of failing the probe.
+ */
+export const HEARTBEAT_CHECK_TIMEOUT_MS = 2000
+
+/**
+ * Settles with the promise's value, or with a fallback once the deadline
+ * passes, whichever comes first. The original promise is left to settle on
+ * its own; its result is then ignored.
+ * @param promise - The work to wait for.
+ * @param ms - The deadline in milliseconds.
+ * @param fallback - The value to settle with on timeout.
+ * @returns The value or the fallback.
+ */
+export async function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<T>((resolve): void => {
+    timer = setTimeout((): void => resolve(fallback), ms)
+    timer.unref()
+  })
+  try {
+    return await Promise.race([promise, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
  * Strips the `X-Powered-By` header Express announces itself with.
  *
  * Nothing here needs the header and it only tells a scanner which stack to aim
@@ -437,7 +466,10 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
         // say. A cache or state-store outage degrades the proxy, it does not
         // take it out of rotation.
         extraHealthData: async (): Promise<Record<string, string>> => {
-          const [cache, state] = await Promise.all([redis.ping(), stateRedis.ping()])
+          const [cache, state] = await Promise.all([
+            withDeadline(redis.ping(), HEARTBEAT_CHECK_TIMEOUT_MS, false),
+            withDeadline(stateRedis.ping(), HEARTBEAT_CHECK_TIMEOUT_MS, false),
+          ])
           return {
             redis: cache ? 'ok' : 'down',
             stateRedis: state ? 'ok' : 'down',
