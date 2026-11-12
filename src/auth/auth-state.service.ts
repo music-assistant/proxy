@@ -447,7 +447,11 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     this.revoked = new Set(ids)
     this.revokedLoaded = true
     try {
-      await this.mirrorRevoked(ids, takenAt)
+      if (!(await this.mirrorRevoked(ids, takenAt))) {
+        // Another worker mirrored a newer snapshot: it may hold revocations
+        // this older read missed, so join them rather than wait a minute.
+        await this.loadMirror()
+      }
     } catch (error) {
       this.logger.debug(`Revoked set not mirrored: ${describeRedisError(error)}`)
     }

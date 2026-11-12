@@ -85,6 +85,8 @@ describe('AuthStateService', (): void => {
 
       expect(await redis.smembers(AUTH_KEYS.revoked)).toEqual(['a'])
       expect(await redis.get(AUTH_KEYS.revokedInitialized)).toBe('2000000')
+      // The slow worker does not keep its stale view locally either.
+      expect(slowWorker.isRevoked('a')).toBe(true)
       expect(await redis.keys(`${AUTH_KEYS.revoked}:tmp:*`)).toEqual([])
 
       // A newer snapshot still replaces it.
