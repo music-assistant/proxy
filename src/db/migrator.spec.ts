@@ -1,4 +1,4 @@
-import type { MigrationResult } from 'kysely'
+import type { MigrationResult } from 'kysely/migration'
 import { describeMigrationError, describeMigrationResult } from './migrator.js'
 
 /**
