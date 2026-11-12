@@ -68,6 +68,31 @@ describe('AuthStateService', (): void => {
       expect(await redis.exists(AUTH_KEYS.revoked)).toBe(0)
     })
 
+    it('never lets an older snapshot replace a newer one written first', async (): Promise<void> => {
+      await add('a')
+      repository.revoke('a')
+      state.now = (): number => 2_000_000
+      await state.syncRevoked()
+
+      // A worker whose read started earlier, before 'a' was revoked, writes last.
+      const slowWorker = new AuthStateService(
+        new InMemoryRegistrationsRepository(),
+        redis as unknown as Redis,
+        metrics,
+      )
+      slowWorker.now = (): number => 1_000_000
+      await slowWorker.syncRevoked()
+
+      expect(await redis.smembers(AUTH_KEYS.revoked)).toEqual(['a'])
+      expect(await redis.get(AUTH_KEYS.revokedInitialized)).toBe('2000000')
+      expect(await redis.keys(`${AUTH_KEYS.revoked}:tmp:*`)).toEqual([])
+
+      // A newer snapshot still replaces it.
+      slowWorker.now = (): number => 3_000_000
+      await slowWorker.syncRevoked()
+      expect(await redis.exists(AUTH_KEYS.revoked)).toBe(0)
+    })
+
     it('keeps the last set and joins the mirror while Postgres is down', async (): Promise<void> => {
       await add('a')
       repository.revoke('a')

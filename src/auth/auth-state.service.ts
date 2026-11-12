@@ -85,8 +85,30 @@ redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
 return { ${QUEUE_ADDED} }
 `
 
-/** The client, with the queue script registered as a command. */
-type QueueingRedis = Redis & {
+/**
+ * Replaces the revoked mirror only with a newer snapshot. KEYS[1] the mirror,
+ * KEYS[2] the freshly built snapshot (absent when empty), KEYS[3] the
+ * initialised marker, which holds the mirrored snapshot's time; ARGV[1] this
+ * snapshot's time, ARGV[2] '1' when it has members. Returns 1 when replaced,
+ * 0 (and drops the snapshot) when the mirror already holds a newer one.
+ */
+const REPLACE_REVOKED_MIRROR_SCRIPT = `
+local current = tonumber(redis.call('GET', KEYS[3]) or '0') or 0
+if tonumber(ARGV[1]) < current then
+  redis.call('DEL', KEYS[2])
+  return 0
+end
+if ARGV[2] == '1' then
+  redis.call('RENAME', KEYS[2], KEYS[1])
+else
+  redis.call('DEL', KEYS[1])
+end
+redis.call('SET', KEYS[3], ARGV[1])
+return 1
+`
+
+/** The client, with auth's scripts registered as commands. */
+type ScriptedRedis = Redis & {
   queueRegistration(
     key: string,
     clientId: string,
@@ -94,6 +116,13 @@ type QueueingRedis = Redis & {
     cap: string,
     ttlSeconds: string,
   ): Promise<[number, string?]>
+  replaceRevokedMirror(
+    mirror: string,
+    snapshot: string,
+    marker: string,
+    takenAt: string,
+    hasMembers: string,
+  ): Promise<number>
 }
 
 /** Raised when the registration queue is full. */
@@ -299,7 +328,7 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     // One script, so the lookup, the capacity check, the insert and the expiry
     // are atomic: concurrent registrations cannot all pass the check at 9,999
     // and push the queue past its cap.
-    const result = await this.queueingRedis().queueRegistration(
+    const result = await this.scriptedRedis().queueRegistration(
       AUTH_KEYS.pendingRegistrations,
       clientId,
       JSON.stringify(registration),
@@ -316,16 +345,22 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /**
-   * The client with the queue script registered (once; ioredis sends it by
+   * The client with auth's scripts registered (once; ioredis sends each by
    * SHA and reloads it if the server has forgotten it).
    * @returns The client.
    */
-  private queueingRedis(): QueueingRedis {
-    const client = this.redis as QueueingRedis
+  private scriptedRedis(): ScriptedRedis {
+    const client = this.redis as ScriptedRedis
     if (typeof client.queueRegistration !== 'function') {
       this.redis.defineCommand('queueRegistration', {
         numberOfKeys: 1,
         lua: QUEUE_REGISTRATION_SCRIPT,
+      })
+    }
+    if (typeof client.replaceRevokedMirror !== 'function') {
+      this.redis.defineCommand('replaceRevokedMirror', {
+        numberOfKeys: 3,
+        lua: REPLACE_REVOKED_MIRROR_SCRIPT,
       })
     }
     return client
@@ -398,6 +433,9 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
    */
   async syncRevoked(): Promise<void> {
     let ids: string[]
+    // When this snapshot was taken, before the read, so a slower read on
+    // another worker cannot claim to be newer than it is.
+    const takenAt = this.now()
     try {
       ids = await this.repository.listRevokedIds()
     } catch {
@@ -409,7 +447,7 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     this.revoked = new Set(ids)
     this.revokedLoaded = true
     try {
-      await this.mirrorRevoked(ids)
+      await this.mirrorRevoked(ids, takenAt)
     } catch (error) {
       this.logger.debug(`Revoked set not mirrored: ${describeRedisError(error)}`)
     }
@@ -443,26 +481,35 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /**
-   * Replaces the mirrored set atomically: built under a temporary key, then
-   * renamed over the real one in the same transaction that sets the
-   * initialised marker (an empty snapshot deletes the set and sets the marker).
+   * Replaces the mirrored set, but only with a newer snapshot.
+   *
+   * The set is built under a temporary key, then one script compares this
+   * snapshot's time with the one the mirror holds (the initialised marker
+   * stores it) and, only if this one is newer, renames it over the mirror (or
+   * deletes the mirror, for an empty snapshot) and records the time. Every
+   * worker mirrors every minute, so without the comparison an older snapshot
+   * whose write lands last would replace a newer one and could drop a fresh
+   * revocation until the next sync, the window in which an outage would let
+   * fail-open admit that client. Snapshot times come from the workers' clocks,
+   * which are assumed NTP-synchronised.
    * @param ids - The revoked client ids.
+   * @param takenAt - When the snapshot was read, epoch milliseconds.
+   * @returns True when the mirror was replaced, false when a newer one stands.
    */
-  private async mirrorRevoked(ids: string[]): Promise<void> {
-    if (ids.length === 0) {
-      await this.redis.multi().del(AUTH_KEYS.revoked).set(AUTH_KEYS.revokedInitialized, '1').exec()
-      return
-    }
+  private async mirrorRevoked(ids: string[], takenAt: number): Promise<boolean> {
     const temp = `${AUTH_KEYS.revoked}:tmp:${randomUUID()}`
     try {
       for (let start = 0; start < ids.length; start += MIRROR_CHUNK) {
         await this.redis.sadd(temp, ...ids.slice(start, start + MIRROR_CHUNK))
       }
-      await this.redis
-        .multi()
-        .rename(temp, AUTH_KEYS.revoked)
-        .set(AUTH_KEYS.revokedInitialized, '1')
-        .exec()
+      const replaced = await this.scriptedRedis().replaceRevokedMirror(
+        AUTH_KEYS.revoked,
+        temp,
+        AUTH_KEYS.revokedInitialized,
+        String(takenAt),
+        ids.length === 0 ? '0' : '1',
+      )
+      return replaced === 1
     } catch (error) {
       await this.redis.del(temp).catch((): undefined => undefined)
       throw error
