@@ -401,7 +401,7 @@ A fresh `2xx` replaces the entry, and a `404`/`410` replaces it with a negative 
 
 Per-instance request coalescing: concurrent requests for the same cache key share a single in-flight upstream fetch, so a cold key under a thundering herd produces one upstream call, not N.
 
-**Only the leader pays.** The budget is charged *before* a flight exists: a request first tries to join an existing flight (free), and only otherwise is charged and starts one. A budget `429` therefore belongs to the caller that was refused and can never be handed to the callers waiting on a shared promise. The cost is a single Redis round trip during which another worker may store the entry. The leader then rechecks the cache, gets a hit it has already paid for, and is not refunded.
+**Only the leader pays.** The request that starts a flight claims it at once and is charged inside it, so requests for the same key that arrive while the charge is in progress join the flight and pay nothing. A budget refusal belongs to the leader alone: a joiner whose leader was refused is not handed that `429`. It tries again and leads its own flight, and pays, unless a newer flight has started meanwhile. The flight slot is freed before its promise settles, so the retry finds either nothing in flight or a newer flight. After three refused leaders in a row the joiner answers `503` rather than another client's `429`, which in practice does not happen. One cost is accepted: if another worker stores the entry during the leader's charge, the leader's recheck answers a hit it has already paid for, and it is not refunded.
 
 > Cross-replica note: single-flight is per-instance. In the bare-metal deployment nginx sends each request URI to one worker (`hash $request_uri consistent`). It hashes the **raw** URI, though, while the cache key is canonical: `?a=1&b=2` and `?b=2&a=1`, or two percent-encodings of one path, share a cache key but can reach different workers. So the bound is one in-flight fetch per distinct spelling's worker: one per node when every caller spells a request the same way (MA does, since it builds its URLs one way), and at worst one per worker per node (4–6) for a key requested under several spellings. Across nodes that multiplies by the node count. The amplification is bounded and acceptable. A cross-node lock (for example a short Redis `SET NX` lease, which would also cover differently spelled requests) is **planned, not yet built**, if metrics show duplicates.
 
@@ -460,11 +460,17 @@ The budget is **two fixed windows**, not a token bucket (rate-limiter-flexible's
 - **sustained:** 60 points per 60 seconds;
 - **burst:** 300 points per 600 seconds, used only once the sustained window is exhausted, with a 600-second block when it runs out.
 
+The block covers **both** windows. rate-limiter-flexible's `blockDuration` only blocks the limiter it is set on, and `BurstyRateLimiter` tries the sustained window first. On its own the burst block would therefore let the client spend 60 points again as soon as the next sustained minute began. So when the burst window refuses, `BudgetService` also blocks the sustained window for the rest of the burst block. This is the same pattern as the daily address limit blocking the hourly one.
+
 That shape has consequences. A client can spend up to 360 points in its first minute. The burst allowance refills all at once when its 10-minute window ends, not gradually. Fixed windows allow up to about twice the rate across a window boundary. Each limiter has an in-memory insurance limiter, so the budget keeps working per worker while the state Valkey is down (limits then loosen by the worker count).
 
 **Reputation ramp.** A new key gets less, determined only by the token's `created_at` claim, with no lookup: each miss costs 4× for the first 24 hours (25% budget), 2× until day 3 (50%), and 1× after that. A missing or future `created_at` counts as brand new. A key that keeps its identity reaches the full budget after three days; a client that rotates keys stays at 25% and is bounded by the per-address `/register` limit.
 
-**Exhaustion** answers `429` with a body naming the budget, not the provider, and the proxy's **own** `Retry-After`. That value is read from the window that actually rejected: during the burst block it is the remaining block time, not the sustained window's shorter lower bound.
+**Exhaustion** answers `429` with a body naming the budget, not the provider (`{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}`), `Cache-Control: no-store` and the proxy's **own** `Retry-After`. That value is read from the window that actually rejected: during the burst block it is the remaining block time, not the sustained window's shorter lower bound. If neither the state Valkey nor the insurance limiter answers, the miss goes ahead uncharged and a warning is logged, because the budget is abuse control, not access control.
+
+**Refused clients are remembered per worker.** After a refusal, the worker answers that client from memory until the wait it was given has passed (at most 10,000 clients, oldest dropped first). A flood of refused requests therefore costs no state-store round trips, and a block stays in force on that worker even if the state Valkey stops answering and the insurance limiter, which knows nothing of the block, takes over.
+
+**What is charged.** A miss is charged before its flight starts, so only the leader pays (see "Request coalescing"). A Range request always reaches the upstream, so it is charged the same way before the fetch. Until the cache policy gives each row its own miss cost, every miss costs `DEFAULT_MISS_COST = 2`. Points charged and refusals are counted per provider, never per client; insurance-limiter use is counted globally (`budget.insurance` in `/metrics`), once per limiter call that the insurance limiter answers.
 
 ## Security Hardening
 
@@ -542,6 +548,7 @@ The two answers are the shape of the remedy in each case: move the check earlier
 - **Each worker mints its own provider token.** That is 4–6 token requests per node per refresh. A provider that invalidates older tokens when it issues a new one would cause `401` churn. The forced refresh and single retry absorb it; watch `minterForcedRefresh`, and share the token through the state Valkey if it climbs.
 - **One fleet-shared signing key.** A leak forges tokens fleet-wide. The key and its private member are redacted everywhere, and rotation uses a `kid` overlap.
 - **Insurance limiters are per process.** While the state Valkey is down, budgets and address limits loosen by the number of workers. Acceptable for a short outage.
+- **Many established keys add up.** The budget is per `client_id`, and the ramp only slows down young keys. A site that registers keys at the per-address `/register` limit and waits three days gets that many full budgets, with nothing capping the total per address or per provider. The upstream credential is then protected only by the upstream's own limits. A second budget keyed by the registration's address hash, or a global per-provider cap on upstream misses, is a follow-up.
 
 ### Open questions
 

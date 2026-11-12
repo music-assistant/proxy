@@ -1,5 +1,17 @@
-import { BadRequestException, Controller, Get, Head, Logger, Param, Req, Res } from '@nestjs/common'
+import {
+  BadRequestException,
+  Controller,
+  Get,
+  Head,
+  Logger,
+  Param,
+  Req,
+  Res,
+  UnauthorizedException,
+  UseFilters,
+} from '@nestjs/common'
 import type { Request, Response } from 'express'
+import { BudgetExhaustedFilter } from '../budget/budget-exhausted.exception.js'
 import { ProxyService } from './proxy.service.js'
 
 /** The scheme and authority of an absolute-form request target, if present. */
@@ -16,6 +28,7 @@ const ABSOLUTE_FORM_PREFIX = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
  * disagree; see `stripCredentialParams`.
  */
 @Controller('v1')
+@UseFilters(BudgetExhaustedFilter)
 export class ProxyController {
   private readonly logger = new Logger(ProxyController.name)
 
@@ -64,6 +77,13 @@ export class ProxyController {
    * the raw request URL.
    */
   private async proxy(provider: string, req: Request, res: Response): Promise<void> {
+    // Set by the global ProxyTokenGuard on every route that is not @Public().
+    // Absent only if this route were made public by mistake: refuse rather
+    // than proxy a miss that nobody can be charged for.
+    const client = req.proxyClient
+    if (client === undefined) {
+      throw new UnauthorizedException()
+    }
     const { path, query } = this.splitRemainder(req.originalUrl, provider)
 
     const result = await this.proxyService.handle({
@@ -72,6 +92,7 @@ export class ProxyController {
       query,
       method: req.method as 'GET' | 'HEAD',
       headers: req.headers,
+      client,
     })
 
     res.status(result.status)

@@ -8,6 +8,11 @@ import {
   readIpLimitSettings,
 } from '../src/auth/ip-limiter.service.js'
 import { ConfigService } from '@nestjs/config'
+import {
+  BUDGET_LIMITERS,
+  buildMemoryBudgetLimiters,
+  readBudgetSettings,
+} from '../src/budget/budget-limiters.js'
 import { InMemoryRegistrationsRepository } from '../src/db/in-memory-registrations.repository.js'
 import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
@@ -77,6 +82,12 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
     .useFactory({
       factory: (configService: ConfigService) =>
         buildMemoryIpLimiters(readIpLimitSettings(configService)),
+      inject: [ConfigService],
+    })
+    .overrideProvider(BUDGET_LIMITERS)
+    .useFactory({
+      factory: (configService: ConfigService) =>
+        buildMemoryBudgetLimiters(readBudgetSettings(configService)),
       inject: [ConfigService],
     })
     .compile()
