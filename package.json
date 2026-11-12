@@ -41,7 +41,7 @@
     "class-validator": "^0.15.0",
     "ioredis": "^6.0.0",
     "jose": "6.2.15",
-    "kysely": "0.28.18",
+    "kysely": "0.29.8",
     "nestjs-pino": "^5.0.0",
     "pg": "8.23.1",
     "pino-http": "^11.0.0",
