@@ -154,23 +154,63 @@ describe('BudgetService', (): void => {
     ).resolves.toBe(2)
   })
 
-  it('falls back to the combined wait when the windows cannot be read', async (): Promise<void> => {
-    // One point each, so a cost-2 miss is refused at once by both windows.
-    const tiny = buildMemoryBudgetLimiters({ ...SETTINGS, pointsPerMinute: 1, burstPoints: 1 })
-    const unreadable = (): Promise<never> => Promise.reject(new Error('store down'))
-    tiny.sustained.get = unreadable
-    tiny.burst.get = unreadable
-    const service = new BudgetService(tiny, metrics)
+  it('takes the wait and the block from the limiters that refused, never from a read', async (): Promise<void> => {
+    // A full noeviction Valkey: writes fail, so the insurance limiters answer
+    // the consumes, while reads still reach the store and find nothing.
+    const sustained = new RateLimiterMemory({ points: 60, duration: 60 })
+    const burst = new RateLimiterMemory({ points: 300, duration: 600 })
+    sustained.consume = (): Promise<never> =>
+      Promise.reject(new RateLimiterRes(0, 30_000, 62, false))
+    burst.consume = (): Promise<never> => Promise.reject(new RateLimiterRes(0, 500_000, 302, false))
+    const absent = (): Promise<null> => Promise.resolve(null)
+    sustained.get = absent
+    burst.get = absent
+    const blocks: number[] = []
+    sustained.block = (
+      _key: string | number,
+      seconds: number,
+    ): ReturnType<typeof sustained.block> => {
+      blocks.push(seconds)
+      return Promise.resolve(new RateLimiterRes(0, seconds * 1000, 61, false))
+    }
+    const service = new BudgetService({ sustained, burst }, metrics)
     service.now = (): number => NOW_MS
 
     const refusal: unknown = await service
       .charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib')
       .catch((error: unknown) => error)
 
-    // The combined value is the sooner reset: the sustained minute, not the
-    // ten-minute burst block, which could not be read.
     expect(refusal).toBeInstanceOf(BudgetExhaustedException)
-    expect((refusal as BudgetExhaustedException).retryAfterSec).toBeLessThanOrEqual(60)
+    expect((refusal as BudgetExhaustedException).retryAfterSec).toBe(500)
+    expect(blocks).toEqual([500])
+  })
+
+  it('remembers a refusal from when its wait was measured, not from before the round trips', async (): Promise<void> => {
+    const sustained = new RateLimiterMemory({ points: 60, duration: 60 })
+    const burst = new RateLimiterMemory({ points: 300, duration: 600 })
+    let clock = NOW_MS
+    // Each store call takes 2 s, measured by the service clock.
+    sustained.consume = (): Promise<never> => {
+      clock += 2000
+      return Promise.reject(new RateLimiterRes(0, 600_000, 62, false))
+    }
+    burst.consume = (): Promise<never> => {
+      clock += 2000
+      return Promise.reject(new RateLimiterRes(0, 600_000, 302, false))
+    }
+    const service = new BudgetService({ sustained, burst }, metrics)
+    service.now = (): number => clock
+    const client = clientAged('client-a', 30 * DAY)
+    await service.charge(client, DEFAULT_MISS_COST, 'lrclib').catch((): undefined => undefined)
+
+    // 599 s after the refusal was sent, the client must still be refused.
+    clock += 599_000
+    const again: unknown = await service
+      .charge(client, DEFAULT_MISS_COST, 'lrclib')
+      .catch((error: unknown) => error)
+
+    expect(again).toBeInstanceOf(BudgetExhaustedException)
+    expect((again as BudgetExhaustedException).retryAfterSec).toBe(1)
   })
 
   it('lets the miss through, uncharged, when no limiter answers at all', async (): Promise<void> => {

@@ -455,18 +455,18 @@ The unverified issuer only chooses between `400` and `401`; access is granted on
 
 Module `src/budget/`. Each upstream miss costs the caller points, set by the policy row's miss cost. Hits, coalesced waits and stale answers cost nothing.
 
-The budget is **two fixed windows**, not a token bucket (rate-limiter-flexible's `BurstyRateLimiter` on the state Valkey, keyed by `client_id`):
+The budget is **two fixed windows**, not a token bucket (two rate-limiter-flexible limiters on the state Valkey, keyed by `client_id`, spent in the order `BurstyRateLimiter` uses: the burst window only once the sustained one is exhausted):
 
 - **sustained:** 60 points per 60 seconds;
 - **burst:** 300 points per 600 seconds, used only once the sustained window is exhausted, with a 600-second block when it runs out.
 
-The block covers **both** windows. rate-limiter-flexible's `blockDuration` only blocks the limiter it is set on, and `BurstyRateLimiter` tries the sustained window first. On its own the burst block would therefore let the client spend 60 points again as soon as the next sustained minute began. So when the burst window refuses, `BudgetService` also blocks the sustained window for the rest of the burst block. This is the same pattern as the daily address limit blocking the hourly one.
+The block covers **both** windows. rate-limiter-flexible's `blockDuration` only blocks the limiter it is set on, and the sustained window is tried first. On its own the burst block would therefore let the client spend 60 points again as soon as the next sustained minute began. So when the burst window refuses, `BudgetService` also blocks the sustained window for the rest of the burst block. This is the same pattern as the daily address limit blocking the hourly one.
 
 That shape has consequences. A client can spend up to 360 points in its first minute. The burst allowance refills all at once when its 10-minute window ends, not gradually. Fixed windows allow up to about twice the rate across a window boundary. Each limiter has an in-memory insurance limiter, so the budget keeps working per worker while the state Valkey is down (limits then loosen by the worker count).
 
 **Reputation ramp.** A new key gets less, determined only by the token's `created_at` claim, with no lookup: each miss costs 4× for the first 24 hours (25% budget), 2× until day 3 (50%), and 1× after that. A missing or future `created_at` counts as brand new. A key that keeps its identity reaches the full budget after three days; a client that rotates keys stays at 25% and is bounded by the per-address `/register` limit.
 
-**Exhaustion** answers `429` with a body naming the budget, not the provider (`{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}`), `Cache-Control: no-store` and the proxy's **own** `Retry-After`. That value is read from the window that actually rejected: during the burst block it is the remaining block time, not the sustained window's shorter lower bound. If neither the state Valkey nor the insurance limiter answers, the miss goes ahead uncharged and a warning is logged, because the budget is abuse control, not access control.
+**Exhaustion** answers `429` with a body naming the budget, not the provider (`{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}`), `Cache-Control: no-store` and the proxy's **own** `Retry-After`. That value is the burst limiter's own refusal: during the burst block it is the remaining block time, not the sustained window's shorter lower bound. It is never re-read from the store afterwards, because a full `noeviction` Valkey can refuse writes (so the insurance limiter answered the consume) while still serving reads that would find nothing. If neither the state Valkey nor the insurance limiter answers, the miss goes ahead uncharged and a warning is logged, because the budget is abuse control, not access control.
 
 **Refused clients are remembered per worker.** After a refusal, the worker answers that client from memory until the wait it was given has passed (at most 10,000 clients, oldest dropped first). A flood of refused requests therefore costs no state-store round trips, and a block stays in force on that worker even if the state Valkey stops answering and the insurance limiter, which knows nothing of the block, takes over.
 
