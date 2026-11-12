@@ -23,6 +23,10 @@ import { RedisModule } from './redis/redis.module.js'
 import { RedisCacheService } from './redis/redis-cache.service.js'
 import { StateRedisService } from './redis/state-redis.service.js'
 import { DbModule } from './db/db.module.js'
+import { AuthModule } from './auth/auth.module.js'
+import { AuthStateService } from './auth/auth-state.service.js'
+import { loadExpress } from './shared/express.js'
+import { parseTrustProxy } from './shared/trust-proxy.js'
 import { ProxyModule } from './proxy/proxy.module.js'
 import { MetricsModule } from './metrics/metrics.module.js'
 import { HealthControllerConfigParams, HealthModule } from './health/health.module.js'
@@ -345,13 +349,28 @@ export function buildVersionInfo(commit?: string): Version {
  * exercises is the routing production runs.
  * @returns A configured Express adapter.
  */
-export function createHttpAdapter(): ExpressAdapter {
-  const fromNest = createRequire(resolveFromHere.resolve('@nestjs/platform-express'))
-  const express = fromNest('express') as () => Express
-  const instance = express()
+export function createHttpAdapter(
+  trustProxy: string | undefined = process.env.TRUST_PROXY,
+): ExpressAdapter {
+  const instance: Express = loadExpress()()
   instance.set('case sensitive routing', true)
+  // The client address (`req.ip`) is the one nginx forwards in
+  // X-Forwarded-For, believed only from the peers TRUST_PROXY names (default
+  // loopback): any other peer is the client itself, and a header it sends is
+  // just a header. Auth's per-address limits key on this. Read from
+  // process.env because the adapter is built before ConfigModule loads; the
+  // config schema validates the same setting with the same rules.
+  instance.set('trust proxy', parseTrustProxy(trustProxy))
   return new ExpressAdapter(instance)
 }
+
+/**
+ * Options every Nest app in this repo is created with (`bootstrap()` and the
+ * test factory alike). `bodyParser: false`: the proxy routes take no body, so
+ * the only parsers are the 8 kB ones AuthModule mounts on `/register` and
+ * `/token`.
+ */
+export const HTTP_APP_OPTIONS = { bodyParser: false } as const
 
 /**
  * Deadline for each heartbeat check. Well inside the container health probe's
@@ -451,14 +470,18 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
     RedisModule,
     // Lazy pools: the app starts and serves cached traffic with Postgres down.
     DbModule,
+    // Registers the global token guard: every route below needs a proxy token
+    // unless it is marked @Public().
+    AuthModule,
     ProxyModule,
     MetricsModule,
     HealthModule.forRootAsync({
       imports: [RedisModule],
-      inject: [RedisCacheService, StateRedisService, ConfigService],
+      inject: [RedisCacheService, StateRedisService, AuthStateService, ConfigService],
       useFactory: (
         redis: RedisCacheService,
         stateRedis: StateRedisService,
+        authState: AuthStateService,
         configService: ConfigService,
       ): HealthControllerConfigParams => ({
         version: buildVersionInfo(configService.get<string>('GIT_COMMIT')),
@@ -473,6 +496,9 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
           return {
             redis: cache ? 'ok' : 'down',
             stateRedis: state ? 'ok' : 'down',
+            // From auth's outage clock, refreshed by its once-a-minute sync:
+            // no query of its own, so the heartbeat cannot be slowed by it.
+            postgres: authState.postgresDownSeconds() === 0 ? 'ok' : 'down',
           }
         },
       }),

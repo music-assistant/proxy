@@ -130,6 +130,14 @@ export function classifyDatabaseError(error: unknown): DatabaseFailure | undefin
   if (error === null || typeof error !== 'object') {
     return undefined
   }
+  // Already classified by withAvailability (or the in-memory repository),
+  // possibly with no code to classify by.
+  if (error instanceof DatabaseUnavailableError) {
+    return 'unavailable'
+  }
+  if (error instanceof DatabaseOverloadedError) {
+    return 'overloaded'
+  }
   // Connecting to `localhost` tries ::1 and 127.0.0.1; both refusing surfaces
   // as an AggregateError whose members carry the codes.
   if (membersOf(error).some((member) => classifyDatabaseError(member) === 'unavailable')) {

@@ -8,10 +8,13 @@ import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger'
 import { HEALTH_CONFIG } from './health.constants.js'
 import type { HealthControllerConfigParams } from './health.module.js'
 import { Version } from './health.models.js'
+import { Public } from '../auth/public.decorator.js'
 
 let lastTrigger = Date.now() - 60_000
 
 /** Exposes load-balancer, heartbeat, version and test-exception health endpoints. */
+// Public: nginx keeps these paths off the public hostname.
+@Public()
 @ApiTags('Health')
 @Controller()
 export class HealthController {

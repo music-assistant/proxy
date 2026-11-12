@@ -4,6 +4,7 @@ import {
   DatabaseUnavailableError,
 } from './database-errors.js'
 import type {
+  FindOptions,
   LastSeen,
   NewRegistration,
   Registration,
@@ -23,6 +24,12 @@ import type {
 export class InMemoryRegistrationsRepository implements RegistrationsRepository {
   /** Set to simulate a Postgres outage or overload; undefined means healthy. */
   failure: DatabaseFailure | undefined = undefined
+
+  /**
+   * Set to simulate a replica that has not caught up: replica reads see no
+   * rows at all, primary reads see everything.
+   */
+  replicaLagging = false
 
   private readonly rows = new Map<string, Registration>()
 
@@ -46,10 +53,18 @@ export class InMemoryRegistrationsRepository implements RegistrationsRepository 
   }
 
   /** @inheritdoc */
-  async findByClientId(clientId: string): Promise<Registration | undefined> {
+  async findByClientId(clientId: string, options?: FindOptions): Promise<Registration | undefined> {
     this.assertAvailable()
+    if (this.replicaLagging && options?.primary !== true) {
+      return undefined
+    }
     const row = this.rows.get(clientId)
     return row === undefined ? undefined : { ...row, publicJwk: { ...row.publicJwk } }
+  }
+
+  /** @inheritdoc */
+  async pingPrimary(): Promise<void> {
+    this.assertAvailable()
   }
 
   /** @inheritdoc */

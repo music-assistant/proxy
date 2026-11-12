@@ -49,6 +49,14 @@ describe('InMemoryRegistrationsRepository', (): void => {
     expect((await repository.findByClientId('c1'))?.lastSeenAt).toEqual(later)
   })
 
+  it('hides every row from replica reads while lagging, but not from the primary', async (): Promise<void> => {
+    await repository.insertIfAbsent({ clientId: 'lagged', publicJwk: JWK })
+    repository.replicaLagging = true
+
+    await expect(repository.findByClientId('lagged')).resolves.toBeUndefined()
+    expect((await repository.findByClientId('lagged', { primary: true }))?.clientId).toBe('lagged')
+  })
+
   it('throws DatabaseUnavailableError from every method during a simulated outage', async (): Promise<void> => {
     repository.failure = 'unavailable'
 

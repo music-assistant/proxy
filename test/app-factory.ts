@@ -1,17 +1,28 @@
-import type { INestApplication } from '@nestjs/common'
+import type { INestApplication, Type } from '@nestjs/common'
 import { Test, type TestingModule } from '@nestjs/testing'
 import RedisMock from 'ioredis-mock'
-import { AppModule, createHttpAdapter } from '../src/app.module.js'
+import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS } from '../src/app.module.js'
+import {
+  buildMemoryIpLimiters,
+  IP_LIMITERS,
+  readIpLimitSettings,
+} from '../src/auth/ip-limiter.service.js'
+import { ConfigService } from '@nestjs/config'
 import { InMemoryRegistrationsRepository } from '../src/db/in-memory-registrations.repository.js'
 import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
 import { UPSTREAM_FETCH } from '../src/proxy/upstream-client.js'
 import { REDIS_CLIENT, STATE_REDIS_CLIENT } from '../src/redis/redis.constants.js'
 
+/** The last ioredis-mock port pair handed out. */
+let mockPort = 16_000
+
 /** What a spec may supply in place of the defaults. */
 export interface TestAppOptions {
   /** The fake upstream. Required: nothing may reach a real provider. */
   upstreamFetch: FetchFn
+  /** Extra controllers mounted beside AppModule's, e.g. to probe the global guard. */
+  controllers?: Type<unknown>[]
 }
 
 /** A running app on fakes, plus handles to every fake. */
@@ -41,11 +52,18 @@ export interface TestApp {
  * @returns The initialised app and its fakes; close `app` in afterAll.
  */
 export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
-  const redis = new RedisMock()
-  const stateRedis = new RedisMock({ port: 6380 })
+  // A port pair of its own per app: ioredis-mock shares one keyspace per
+  // host:port, so two apps in one file would otherwise share jti, queue and
+  // revoked state without anyone noticing.
+  mockPort += 2
+  const redis = new RedisMock({ port: mockPort })
+  const stateRedis = new RedisMock({ port: mockPort + 1 })
   const registrations = new InMemoryRegistrationsRepository()
 
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleRef = await Test.createTestingModule({
+    imports: [AppModule],
+    controllers: options.controllers ?? [],
+  })
     .overrideProvider(REDIS_CLIENT)
     .useValue(redis)
     .overrideProvider(STATE_REDIS_CLIENT)
@@ -54,11 +72,18 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
     .useValue(registrations)
     .overrideProvider(UPSTREAM_FETCH)
     .useValue(options.upstreamFetch)
+    // The same limits, in process memory: the state store here is ioredis-mock.
+    .overrideProvider(IP_LIMITERS)
+    .useFactory({
+      factory: (configService: ConfigService) =>
+        buildMemoryIpLimiters(readIpLimitSettings(configService)),
+      inject: [ConfigService],
+    })
     .compile()
 
   // The production adapter, so specs exercise the routing production runs
   // (case-sensitive), not Express's default.
-  const app = moduleRef.createNestApplication(createHttpAdapter())
+  const app = moduleRef.createNestApplication(createHttpAdapter(), HTTP_APP_OPTIONS)
   await app.init()
 
   return { app, moduleRef, redis, stateRedis, registrations }

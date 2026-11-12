@@ -23,6 +23,8 @@ type CounterName = keyof ProviderCounters
 @Injectable()
 export class MetricsService {
   private readonly counters = new Map<string, ProviderCounters>()
+  private readonly authCounters = { failOpenTokens: 0 }
+  private readonly authGauges = new Map<string, () => number>()
 
   /**
    * Increments the named counter for a provider, creating its entry if absent.
@@ -152,8 +154,26 @@ export class MetricsService {
   }
 
   /**
+   * Records a token issued without a registration lookup because Postgres
+   * could not be reached (the fail-open path).
+   */
+  failOpenToken(): void {
+    this.authCounters.failOpenTokens += 1
+  }
+
+  /**
+   * Registers a value read at snapshot time, reported under `auth`.
+   * @param name - The key in the snapshot.
+   * @param read - Returns the current value.
+   */
+  registerAuthGauge(name: string, read: () => number): void {
+    this.authGauges.set(name, read)
+  }
+
+  /**
    * Aggregates all counters for the metrics endpoint.
-   * @returns A JSON snapshot of per-provider counters plus aggregated totals.
+   * @returns A JSON snapshot of per-provider counters plus aggregated totals, and the
+   *   auth counters and gauges.
    */
   snapshot(): Record<string, unknown> {
     const totals = this.empty()
@@ -169,6 +189,11 @@ export class MetricsService {
       }
     }
 
-    return { totals, providers }
+    const auth: Record<string, number> = { ...this.authCounters }
+    for (const [name, read] of this.authGauges) {
+      auth[name] = read()
+    }
+
+    return { totals, providers, auth }
   }
 }
