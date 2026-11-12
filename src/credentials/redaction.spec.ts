@@ -376,4 +376,12 @@ describe('connection URL passwords', (): void => {
       collectSecretValues({ DATABASE_URL: 'postgres://app@db/proxy?sslmode=require&user=app' }),
     ).toEqual([])
   })
+
+  it('collects a query password whose parameter name is percent-encoded', (): void => {
+    const values = collectSecretValues({
+      DATABASE_URL: 'postgres://app@db/proxy?%70assword=encoded-name-pw',
+    })
+
+    expect(values).toContain('encoded-name-pw')
+  })
 })

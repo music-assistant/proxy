@@ -19,3 +19,27 @@ describe('assertTestDatabaseUrl', (): void => {
     },
   )
 })
+
+describe('assertTestDatabaseUrl overrides and parse failures', (): void => {
+  it.each(['database', 'dbname', 'DATABASE'])(
+    'refuses a %s= query override of the path',
+    (key): void => {
+      expect(() =>
+        assertTestDatabaseUrl(`postgres://proxy@127.0.0.1/proxy_test?${key}=proxy`),
+      ).toThrow(/would override the path/)
+    },
+  )
+
+  it('allows unrelated query parameters', (): void => {
+    const url = 'postgres://proxy@127.0.0.1/proxy_test?sslmode=disable'
+
+    expect(assertTestDatabaseUrl(url)).toBe(url)
+  })
+
+  it('refuses an unparsable URL with a fixed message that carries no part of it', (): void => {
+    const url = 'postgres://proxy:parse-guard-pw@127.0.0.1:54x32/proxy_test'
+
+    expect(() => assertTestDatabaseUrl(url)).toThrow('the test database URL does not parse')
+    expect(() => assertTestDatabaseUrl(url)).not.toThrow(/parse-guard-pw/)
+  })
+})

@@ -378,12 +378,27 @@ function connectionUrlPasswords(url: string): string[] {
   }
   addBoth(parsed.password)
   // Read the raw query rather than URLSearchParams, which only yields the
-  // decoded value; the raw spelling is what appears in an echoed URL.
+  // decoded value; the raw spelling is what appears in an echoed URL. The name
+  // is compared decoded, as the driver parses it, so `%70assword` counts too.
   for (const pair of parsed.search.replace(/^\?/, '').split('&')) {
     const separator = pair.indexOf('=')
-    if (separator !== -1 && pair.slice(0, separator).toLowerCase() === 'password') {
+    if (separator !== -1 && decodeQueryName(pair.slice(0, separator)) === 'password') {
       addBoth(pair.slice(separator + 1))
     }
   }
   return found
+}
+
+/**
+ * Decodes a raw query parameter name the way a URL query parser does
+ * (`+` as space, percent escapes), lower-cased for comparison.
+ * @param raw - The name as it appears in the query string.
+ * @returns The decoded name, or the raw one lower-cased if it cannot be decoded.
+ */
+function decodeQueryName(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, ' ')).toLowerCase()
+  } catch {
+    return raw.toLowerCase()
+  }
 }
