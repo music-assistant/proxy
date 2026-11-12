@@ -337,11 +337,16 @@ describe('Budget through the proxy', (): void => {
 
     const leader = getAs(newClientId(), path).then((res) => res)
     await until(() => upstream.calls === 1, 'the leader reaching the upstream')
+    // Measured from here: the metrics are shared with earlier tests.
+    const coalescedBefore = lrclib().coalesced
     const joiner = getAs(broke, path).then((res) => res)
-    await until(() => lrclib().coalesced > 0, 'the exhausted client joining')
+    await until(() => lrclib().coalesced === coalescedBefore + 1, 'the exhausted client joining')
     upstream.hold.open()
 
-    expect((await joiner).status).toBe(200)
+    const joined = await joiner
+    expect(joined.status).toBe(200)
+    // A MISS, not a hit served after the leader stored the entry.
+    expect(joined.headers['x-cache']).toBe('MISS')
     expect((await leader).status).toBe(200)
     expect(upstream.calls).toBe(1)
   })
