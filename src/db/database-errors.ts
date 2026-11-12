@@ -74,13 +74,18 @@ const OVERLOADED_SQLSTATES = new Set([
 ])
 
 /**
- * `pg` raises these without a code when a connection cannot be opened or drops
- * mid-query. (A new connection that times out while connecting is reported as
- * "Connection terminated due to connection timeout".)
+ * `pg` raises these without a code when a connection cannot be opened, drops
+ * mid-query, or stops answering on an open socket. (A new connection that
+ * times out while connecting is reported as "Connection terminated due to
+ * connection timeout".) "Query read timeout" is the client-side query_timeout,
+ * set one second past the server statement_timeout: a merely slow statement is
+ * cancelled by the server first (57014, overload), so reaching this one means
+ * the server or the network went silent.
  */
 const UNAVAILABLE_MESSAGES = [
   /^Connection terminated/i,
   /^Client has encountered a connection error/i,
+  /^Query read timeout/i,
 ]
 
 /**

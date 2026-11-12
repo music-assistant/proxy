@@ -1,5 +1,9 @@
 import { type Kysely, sql } from 'kysely'
-import { DatabaseUnavailableError } from '../../src/db/database-errors.js'
+import {
+  DatabaseOverloadedError,
+  DatabaseUnavailableError,
+  withAvailability,
+} from '../../src/db/database-errors.js'
 import type { Database, PublicJwk } from '../../src/db/database.types.js'
 import { KyselyRegistrationsRepository } from '../../src/db/kysely-registrations.repository.js'
 import { createKysely } from '../../src/db/kysely-factory.js'
@@ -135,5 +139,45 @@ describe('KyselyRegistrationsRepository against real Postgres', (): void => {
     await expect(failure).rejects.not.toBeInstanceOf(DatabaseUnavailableError)
     // invalid_text_representation: a data error (class 22), reported as such.
     await expect(failure).rejects.toMatchObject({ code: '22P02' })
+  })
+
+  it('turns a server that stops answering into DatabaseUnavailableError, not a hang', async (): Promise<void> => {
+    // Server-side deadline 300 ms, so the client read timeout is 1300 ms. The
+    // statement switches the server deadline off for its own session and then
+    // sleeps, so only the client-side timeout can end it: exactly the case of a
+    // server or network that has gone silent.
+    const silent = createKysely({
+      connectionString: REAL_DATABASE_URL,
+      max: 1,
+      statementTimeoutMs: 300,
+      onIdleError: (): void => undefined,
+    })
+    try {
+      const started = Date.now()
+      await expect(
+        withAvailability(() =>
+          sql.raw('set statement_timeout = 0; select pg_sleep(3)').execute(silent),
+        ),
+      ).rejects.toBeInstanceOf(DatabaseUnavailableError)
+      expect(Date.now() - started).toBeLessThan(2500)
+    } finally {
+      await silent.destroy()
+    }
+  })
+
+  it('reports a slow statement as overload, cancelled by the server', async (): Promise<void> => {
+    const slow = createKysely({
+      connectionString: REAL_DATABASE_URL,
+      max: 1,
+      statementTimeoutMs: 300,
+      onIdleError: (): void => undefined,
+    })
+    try {
+      await expect(
+        withAvailability(() => sql`select pg_sleep(2)`.execute(slow)),
+      ).rejects.toBeInstanceOf(DatabaseOverloadedError)
+    } finally {
+      await slow.destroy()
+    }
   })
 })

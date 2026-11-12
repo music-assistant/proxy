@@ -34,6 +34,7 @@ describe('classifyDatabaseError', (): void => {
   it.each([
     'Connection terminated unexpectedly',
     'Connection terminated due to connection timeout',
+    'Query read timeout',
   ])('treats the uncoded pg failure "%s" as an outage', (message): void => {
     expect(classifyDatabaseError(new Error(message))).toBe('unavailable')
   })

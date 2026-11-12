@@ -36,6 +36,12 @@ export const REQUEST_CONNECTION_TIMEOUT_MS = 2000
 /** Request-path cap on any one statement. */
 export const REQUEST_STATEMENT_TIMEOUT_MS = 3000
 
+/** How long past the server statement timeout the client waits for any answer. */
+export const QUERY_READ_GRACE_MS = 1000
+
+/** Idle time before TCP keep-alive probes start on a pooled connection. */
+const KEEPALIVE_INITIAL_DELAY_MS = 10_000
+
 /** Default pool size per worker. */
 const DEFAULT_POOL_MAX = 10
 
@@ -51,11 +57,25 @@ const DEFAULT_POOL_MAX = 10
  * @returns A Kysely instance; call `destroy()` to close its pool.
  */
 export function createKysely<DB = Database>(options: KyselyPoolOptions): Kysely<DB> {
+  const statementTimeoutMs = options.statementTimeoutMs ?? REQUEST_STATEMENT_TIMEOUT_MS
   const pool = new Pool({
     connectionString: options.connectionString,
     max: options.max ?? DEFAULT_POOL_MAX,
     connectionTimeoutMillis: options.connectionTimeoutMs ?? REQUEST_CONNECTION_TIMEOUT_MS,
-    statement_timeout: options.statementTimeoutMs ?? REQUEST_STATEMENT_TIMEOUT_MS,
+    statement_timeout: statementTimeoutMs,
+    // statement_timeout is enforced by the server, so it cannot fire when the
+    // server or the network stops answering on an open connection. The client
+    // side read timeout covers that: one second past the server deadline, so a
+    // slow statement is still reported by the server (overload) and only a
+    // silent connection trips this one (outage). Off when statements are
+    // unlimited (migrations). Kysely returns a timed-out client to the pool with
+    // its query still pending, so later queries on it queue and time out too:
+    // bounded, and classified as an outage. TCP keep-alive, probing after 10 s
+    // idle rather than the OS default of hours, lets the OS drop a dead peer so
+    // the pool replaces the connection.
+    query_timeout: statementTimeoutMs > 0 ? statementTimeoutMs + QUERY_READ_GRACE_MS : undefined,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: KEEPALIVE_INITIAL_DELAY_MS,
   })
   pool.on('error', options.onIdleError)
   return new Kysely<DB>({ dialect: new PostgresDialect({ pool }) })
