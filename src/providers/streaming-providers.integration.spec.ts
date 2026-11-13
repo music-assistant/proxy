@@ -390,6 +390,28 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     expect(hit.headers['age']).toBe('240')
   })
 
+  it('ages a page MISS by the cached snapshot behind it', async (): Promise<void> => {
+    const playlist = `pl${(seq += 1)}`
+    await authedRequest(app).get(`/v1/spotify/v1/playlists/${playlist}/items?offset=0`).expect(200)
+    minutes(4)
+
+    const next = await authedRequest(app).get(
+      `/v1/spotify/v1/playlists/${playlist}/items?offset=100`,
+    )
+
+    expect(next.headers['x-cache']).toBe('MISS')
+    expect(next.headers['cache-control']).toBe('private, max-age=600')
+    expect(next.headers['age']).toBe('240')
+    expect(lookups).toHaveLength(1)
+  })
+
+  it('sends no Age on a plain MISS', async (): Promise<void> => {
+    const res = await authedRequest(app).get(`/v1/spotify/v1/albums/al${(seq += 1)}`)
+
+    expect(res.headers['x-cache']).toBe('MISS')
+    expect(res.headers['age']).toBeUndefined()
+  })
+
   it.each([
     ['a body that is not JSON', (): Response => new Response('<html>', { status: 200 })],
     ['a snapshot id with a separator', snapshotIs('AAAA\nvariant=x')],

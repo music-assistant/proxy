@@ -316,7 +316,7 @@ A lookup fetched from upstream is charged at the page's miss cost (2) to the cal
 The upstream's `Cache-Control` is no longer the truth once a row can override it, so the proxy generates its own and never copies the upstream's:
 
 - a stored entry served as `HIT` or `STALE`: `Cache-Control: private, max-age=<freshUntil − storedAt>` and `Age: <now − storedAt>`. A stale answer therefore shows `Age` greater than `max-age`, as RFC 9111 requires. `private` because each response goes to one registered client;
-- a `MISS` that was stored: the same `max-age`, no `Age`;
+- a `MISS` that was stored: the same `max-age`, no `Age`, except a Spotify playlist page behind a cached snapshot, which carries the snapshot's age (see "Spotify playlist pages");
 - anything not stored (`BYPASS`, errors, responses too large to store): `Cache-Control: no-store`. It is the default, set by a global middleware before the token guard runs, so a refused token (`400`/`401`) and anything an exception filter answers carry it too; the proxy replaces it only on an answer it stored.
 
 A stored answer also carries `Vary: Accept, Accept-Language`, because the cache key includes both (bounded), so a client cache must not reuse an English JSON answer for a German XML request to the same URL.
