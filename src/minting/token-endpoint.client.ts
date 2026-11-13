@@ -34,8 +34,13 @@ export class TokenEndpointError extends Error {
   }
 }
 
-/** Visible ASCII only: what RFC 6750 allows in a bearer token, and safe in a header. */
-const TOKEN_CHARS = /^[\x21-\x7e]+$/
+/**
+ * RFC 6750 b64token: what a bearer token may contain. Narrower than visible
+ * ASCII on purpose: a quote or backslash would be escaped when an upstream
+ * echoes the token inside JSON, and the redactor, which matches the literal
+ * bytes, would then miss the echo.
+ */
+const TOKEN_CHARS = /^[A-Za-z0-9\-._~+/]+=*$/
 
 /**
  * The token length believed. Real app tokens are a few hundred characters. A

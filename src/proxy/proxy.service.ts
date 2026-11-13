@@ -518,22 +518,33 @@ export class ProxyService {
     this.logger.debug(
       `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
     )
+    const minter = this.mintedBy(resolved)
+    // The token this attempt carries: fetchUpstream reads the same current()
+    // synchronously as it starts, before anything can replace it.
+    const sent = minter === undefined ? undefined : this.minters.current(minter)
     let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
 
-    // A 401 on a minted app token may only mean the token went stale before its
-    // stated expiry (revoked, or superseded by another worker's refresh). One
-    // forced refresh and one retry; whatever comes back then takes the normal
-    // path, so a second 401 is the proxy-owned 502 below. A 403 is about what
-    // the token may do, not whether it is valid, and is not retried. The minter
-    // skips a forced refresh right after a successful one, so a path that
-    // answers 401 to any app token cannot make the proxy hammer the endpoint.
-    const minter = this.mintedBy(resolved)
-    if (minter !== undefined && raw.status === 401 && (await this.minters.forceRefresh(minter))) {
-      this.metrics.minterForcedRefresh(request.provider)
-      this.logger.debug(
-        `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, token refreshed)`,
-      )
-      raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+    // A 401 on a minted app token may only mean that token went stale before its
+    // stated expiry. Retry once, and only with a token this request has not
+    // tried: if another request already replaced it, use that; if it is still
+    // current, force a refresh (rate-limited by the minter) and use the result,
+    // unless the endpoint handed back the same token. Whatever the retry gets
+    // takes the normal path, so a second 401 is the proxy-owned 502 below. A 403
+    // is about what the token may do, not whether it is valid, and is not retried.
+    if (minter !== undefined && sent !== undefined && raw.status === 401) {
+      let current = this.minters.current(minter)
+      if (current === sent) {
+        if (await this.minters.forceRefresh(minter)) {
+          this.metrics.minterForcedRefresh(request.provider)
+        }
+        current = this.minters.current(minter)
+      }
+      if (current !== undefined && current !== sent) {
+        this.logger.debug(
+          `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, newer token)`,
+        )
+        raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+      }
     }
 
     if (this.isCredentialStateOracle(resolved, raw.status)) {
