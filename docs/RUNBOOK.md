@@ -123,39 +123,50 @@ defaults to `DATABASE_URL`) and `MIGRATE_DATABASE_URL` only at boot.
 
 1. Make sure the old primary is down and stays down (fence it), so two
    primaries never take writes.
-2. Note how far the replica got, for step 5: on the replica,
+2. **Close `/token` at the edge** on every node, until step 6 is verified.
+   Workers read revocations from the replica (`/token` checks the row there
+   first, and the revoked set is re-read from it every minute), so a
+   revocation the old primary took but never replicated is already missing
+   on the workers while the replica serves reads, and stays missing after
+   promotion. Closing `/token` stops a revoked client from getting a new
+   token in that window; tokens already issued still expire within
+   `AUTH_TOKEN_TTL_SECONDS`, and proxy traffic is unaffected. In the nginx
+   site, replace the `location = /token` block's body with
+   `add_header Retry-After 60 always; return 503;` and reload nginx
+   (`nginx -s reload`). Skip this step only if no client was revoked in the
+   hours before the outage.
+3. Note how far the replica got, for step 6: on the replica,
    `SELECT pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();`.
-3. Promote the replica: `SELECT pg_promote();` on it, as a superuser or a role
+4. Promote the replica: `SELECT pg_promote();` on it, as a superuser or a role
    granted `EXECUTE` on `pg_promote` (or `pg_ctl promote` on its host).
-4. Confirm it took: `SELECT pg_is_in_recovery();` answers `false`.
-5. Before any worker reads the new primary, re-apply what it lost. Compare
-   against the replica's last replay (step 2), from the old primary's WAL or
+5. Confirm it took: `SELECT pg_is_in_recovery();` answers `false`.
+6. Re-apply what the new primary lost. Compare
+   against the replica's last replay (step 3), from the old primary's WAL or
    logs if they can be read, otherwise from your record of recent operator
    actions:
    - **Revocations.** A revocation that had not replicated is gone from the
-     new primary. Workers re-read the revoked set from it once a minute and
-     mirror it to the state Valkey, so pointing them at it first would
-     **un-revoke** that client everywhere. Re-run the revocation `UPDATE` on
+     new primary, and the workers' revoked set (re-read from the replica
+     every minute and mirrored to the state Valkey) no longer has it either:
+     that client is **un-revoked** until this is done. Re-run the revocation `UPDATE` on
      the new primary for every client revoked around or after the outage
      started, and check them with `SELECT client_id, revoked_at FROM
      registrations WHERE client_id IN (...)`.
    - **Registrations.** Those clients get `401 invalid_client` and register
      again with the same key; nothing to do.
 
-   Until this step is done, leave the workers as they are: still pointed at
-   the dead primary, they keep their last revoked set and fail open as
-   described above.
-6. Point `DATABASE_URL` and `MIGRATE_DATABASE_URL` at the new primary. Point
+   Within a minute of the `UPDATE`, every worker's revoked set has it
+   again. Then reopen `/token` (restore the location block, reload nginx).
+7. Point `DATABASE_URL` and `MIGRATE_DATABASE_URL` at the new primary. Point
    `DATABASE_REPLICA_URL` at a new replica, or at the new primary until one
    exists. Check the new primary's `max_connections` covers the fleet: each
    worker opens up to 10 connections per pool, and with the replica URL
    pointing at the primary both pools land there (20 per worker, so 120 for a
    node of six workers, times the nodes).
-7. Restart the workers one at a time (rolling). Each worker boots fine even if
+8. Restart the workers one at a time (rolling). Each worker boots fine even if
    Postgres is still unreachable.
-8. Check: heartbeat `postgres: ok`, `auth.postgresDownSeconds` back to `0`,
+9. Check: heartbeat `postgres: ok`, `auth.postgresDownSeconds` back to `0`,
    `auth:pending_reg` empty.
-9. Rebuild the old primary as a replica of the new one (`pg_rewind`, or a
+10. Rebuild the old primary as a replica of the new one (`pg_rewind`, or a
    fresh `pg_basebackup`) before letting it run again. Never restart it as a
    primary.
 
