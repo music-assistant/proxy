@@ -338,6 +338,43 @@ describe('ClientCredentialsMinter', (): void => {
     expect(h.clock.timers.size).toBe(0)
   })
 
+  it('counts the lifetime from when the exchange started, not when it arrived', async (): Promise<void> => {
+    const h = harness()
+    // The response takes 100 s to arrive.
+    h.answers.push(async (): Promise<IssuedToken> => {
+      await h.clock.advance(100_000)
+      return token('slow', 3600)
+    })
+    const started = h.clock.now()
+
+    h.minter.start()
+    await settle()
+    await settle()
+
+    expect(h.minter.current()).toBeDefined()
+    expect(h.clock.pendingDelay()).toBe(3600 * 1000 * 0.8 - 100_000)
+    // Without refreshes, it stops being current an hour after the request
+    // went out, not an hour after the response came back.
+    h.minter.stop()
+    await h.clock.advance(started + 3600 * 1000 - h.clock.now())
+    expect(h.minter.current()).toBeUndefined()
+  })
+
+  it('refuses a token whose lifetime ran out before it arrived', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push(async (): Promise<IssuedToken> => {
+      await h.clock.advance(61_000)
+      return token('late', 60)
+    })
+
+    h.minter.start()
+    await settle()
+    await settle()
+
+    expect(h.minter.current()).toBeUndefined()
+    expect(h.reasons).toEqual(['token expired before it arrived'])
+  })
+
   it('does not force another exchange while a failed one is backing off', async (): Promise<void> => {
     const h = harness()
     h.answers.push(new TokenEndpointError('token endpoint answered 503'))

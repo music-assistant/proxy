@@ -209,7 +209,11 @@ export class ClientCredentialsMinter implements TokenMinter {
    * here cannot stop the refresh cycle or surface as an unhandled rejection.
    */
   private async exchangeOnce(): Promise<boolean> {
-    this.lastAttemptAt = this.deps.clock.now()
+    // The lifetime counts from when the endpoint issued the token, which is no
+    // earlier than the request was sent: anchoring there keeps a slow response
+    // from stretching the token past its real expiry.
+    const startedAt = this.deps.clock.now()
+    this.lastAttemptAt = startedAt
     let issued: IssuedToken
     try {
       const credentials = this.deps.readCredentials()
@@ -236,11 +240,16 @@ export class ClientCredentialsMinter implements TokenMinter {
     }
     const now = this.deps.clock.now()
     const lifetimeMs = Math.min(issued.expiresInSec * 1000, MAX_TOKEN_LIFETIME_MS)
-    this.token = { value: issued.accessToken, expiresAt: now + lifetimeMs }
+    const elapsedMs = now - startedAt
+    if (elapsedMs >= lifetimeMs) {
+      this.fail('token expired before it arrived')
+      return false
+    }
+    this.token = { value: issued.accessToken, expiresAt: startedAt + lifetimeMs }
     this.lastSuccessAt = now
     this.failures = 0
     this.report(true)
-    this.schedule(refreshDelayMs(lifetimeMs))
+    this.schedule(Math.max(MIN_REFRESH_DELAY_MS, refreshDelayMs(lifetimeMs) - elapsedMs))
     return true
   }
 

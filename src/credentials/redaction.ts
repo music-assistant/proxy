@@ -124,7 +124,11 @@ export class SecretValueSet {
    * @returns A snapshot.
    */
   values(): string[] {
-    return [...new Set([...this.entries, ...this.pinned.values()])]
+    return [
+      ...new Set(
+        [...this.entries, ...this.pinned.values()].flatMap((value) => echoSpellings(value)),
+      ),
+    ]
   }
 
   /**
@@ -135,6 +139,18 @@ export class SecretValueSet {
   get version(): number {
     return this.changes
   }
+}
+
+/**
+ * The spellings under which an upstream can echo a token back. Redactors match
+ * literal bytes, so each spelling has to be a value of its own: JSON may write
+ * `/` as `\\/` (RFC 8259 allows it, and some encoders always do), and a URL or
+ * form may percent-encode `+`, `/` and `=`.
+ * @param value - The token.
+ * @returns The token and every distinct escaped spelling of it.
+ */
+export function echoSpellings(value: string): string[] {
+  return [...new Set([value, value.replaceAll('/', '\\/'), encodeURIComponent(value)])]
 }
 
 /** How many minted tokens stay masked; see SecretValueSet. */
