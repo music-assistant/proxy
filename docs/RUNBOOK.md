@@ -4,7 +4,9 @@ Procedures for operating the proxy. Each section says what you will see, what
 recovers on its own, and what to do.
 
 Each worker runs with `LISTEN_HOST=127.0.0.1`, so only nginx and the node
-itself reach it. Where to look, on any node (these paths are kept off the
+itself reach it, and is started as the image starts it,
+`node --import ./dist/instrument.js dist/main.js`: without the preload,
+Sentry is off and the alerts below that go to Sentry never arrive. Where to look, on any node (these paths are kept off the
 public hostname by nginx; read them from the node, on a worker's loopback
 port):
 
