@@ -7,50 +7,69 @@ A transparent, shared caching reverse-proxy that sits in front of the public/ano
 
 ## What & Why
 
-Every Music Assistant install currently calls these third-party metadata APIs directly. With thousands of installs in the fleet, the same public endpoints get hammered independently and quickly rate-limited.
+Every Music Assistant install calls third-party metadata APIs directly. With thousands of installs, the same public endpoints get hammered independently and quickly rate-limited, and the providers that need an app key cannot be offered to everyone without handing that key out.
 
-This proxy lets the whole fleet share one cached payload. It is **transparent**: it never transforms, merges, or mixes payloads.
+This proxy lets the whole fleet share one cached payload per request and keeps the app keys server-side.
 
-- On a cache **HIT**, it replays the exact stored bytes, status, and content-headers.
-- On a cache **MISS**, it forwards the request to the real upstream, stores the response in Redis/Valkey, and returns it.
+- **One cache for the fleet.** A **HIT** replays the stored bytes, status and content headers. A **MISS** goes to the provider once (concurrent requests for the same key share the fetch), is stored in Valkey and returned. Payloads are never transformed or merged.
+- **Server-side credentials.** The proxy injects its own app-level keys and mints its own Spotify and Tidal app tokens. It refuses any credential a client sends, and never forwards a user's token.
+- **Every client is known.** Each install registers an Ed25519 key and exchanges a signed assertion for a 15-minute proxy token. Each upstream miss costs the client budget points; hits are free. New keys start with a smaller budget.
+- **Policy per endpoint.** A per-provider policy table sets how long each kind of answer is fresh, what a miss costs, how long a not-found is kept, and how long an expired entry may still be served when the provider fails.
 
-Only the cache TTL is managed: the proxy honors the upstream `Cache-Control`/`Expires`, and applies a per-provider floor when the upstream value is absent or too short.
+The client contract (routes, auth flow, status codes, headers, budget) is [docs/INTERFACE.md](docs/INTERFACE.md).
 
 ## Architecture
 
-See the C4 model in [docs/architecture/](docs/architecture/) (LikeC4 sources — render with [`likec4`](https://likec4.dev/)) and the full design document in [docs/DESIGN.md](docs/DESIGN.md) for system architecture documentation.
-
-Routing uses a path-prefix allowlist:
-
 ```
-GET /v1/<provider>/<upstream-path>?<query>
+MA install ──TLS──▶ nginx ──▶ 4–6 app workers per node ──▶ provider APIs
+                              │        │         │
+                              ▼        ▼         ▼
+                         cache Valkey  state Valkey  Postgres
+                         (allkeys-lfu) (noeviction)  (registrations)
 ```
 
-Health endpoints: `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`. Metrics: `GET /metrics`. Default port: `3002`.
+- **nginx** terminates TLS, spreads requests over the local workers with `hash $request_uri consistent` (so one URL lands on one worker and its single-flight), and keeps everything but `/register`, `/token` and `/v1/` off the public internet. Reference: [docs/deploy/nginx.reference.conf](docs/deploy/nginx.reference.conf).
+- **Cache Valkey** holds cached responses only. Losing it costs hit rate, never correctness.
+- **State Valkey** (`noeviction`) holds budgets, per-address limits, assertion replay ids, the revoked-client mirror and registrations queued during a Postgres outage.
+- **Postgres** holds the `registrations` table. The app reads it through a replica, writes the primary, and fails open when it is unreachable (see the runbook).
 
-`/__version__` reports the version from `package.json` and the commit from `GIT_COMMIT`; stamp that variable at build or deploy time or it reports `dev`. None of these endpoints is authenticated - the app has no guards at all, so the edge in front of it must keep `/metrics`, `/api` and the health endpoints off the public internet.
+More: the full design in [docs/DESIGN.md](docs/DESIGN.md) and the C4 model in [docs/architecture/](docs/architecture/) (LikeC4 sources, render with [`likec4`](https://likec4.dev/)).
+
+Routes:
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `POST /register` | public | Register a client key (RFC 7591) |
+| `POST /token` | public | Exchange a signed assertion for a proxy token |
+| `GET`/`HEAD /v1/<provider>/<upstream-path>?<query>` | proxy token | The proxy |
+| `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, `/__exception__`, `/metrics` | public | Operations; nginx denies them on the public edge |
+| `/api` | public | Swagger UI, in development or with `SWAGGER_ENABLED=true` |
+
+Every route is behind the token guard unless it is marked public; there is no switch that turns it off. `/__version__` reports the version from `package.json` and the commit from `GIT_COMMIT`; stamp that variable at build or deploy time or it reports `dev`. Default port: `3002`.
 
 ## Provider Allowlist (v1)
 
 > MusicBrainz is intentionally **excluded** - OHF runs its own dedicated mirror.
 
-| Provider key   | Upstream base URL                   | TTL floor | Injected key            |
-| -------------- | ----------------------------------- | --------- | ----------------------- |
-| `theaudiodb`   | https://www.theaudiodb.com          | 30d       | `X-API-KEY` header      |
-| `fanarttv`     | https://webservice.fanart.tv        | 30d       | `api_key` query         |
-| `lrclib`       | https://lrclib.net                  | 14d       | none                    |
-| `tunein`       | https://opml.radiotime.com          | 1h        | none                    |
-| `radioparadise`| https://api.radioparadise.com       | 7d        | none                    |
-| `itunes`       | https://itunes.apple.com            | 30d       | none                    |
-| `archive`      | https://archive.org                 | 7d        | none                    |
-| `phishin`      | https://phish.in                    | 7d        | none                    |
-| `radiobrowser` | https://all.api.radio-browser.info  | 1d        | none                    |
-| `applemusic`   | https://api.music.apple.com         | 24h       | `Authorization: Bearer` |
-| `lastfm`       | https://ws.audioscrobbler.com       | 7d        | `api_key` query         |
-| `acoustid`     | https://api.acoustid.org            | 90d       | `client` query          |
-| `qobuz`        | https://www.qobuz.com               | 30d       | `X-App-Id` header       |
-| `spotify`      | https://api.spotify.com             | 6h        | minted app token        |
-| `tidal`        | https://openapi.tidal.com           | 24h       | minted app token        |
+| Provider key   | Upstream base URL                   | Default TTL | Miss cost | Injected key            |
+| -------------- | ----------------------------------- | ----------- | --------- | ----------------------- |
+| `theaudiodb`   | https://www.theaudiodb.com          | 30d         | 3         | `X-API-KEY` header      |
+| `fanarttv`     | https://webservice.fanart.tv        | 30d         | 1         | `api_key` query         |
+| `lrclib`       | https://lrclib.net                  | 14d         | 1         | none                    |
+| `tunein`       | https://opml.radiotime.com          | 1h          | 1         | none                    |
+| `radioparadise`| https://api.radioparadise.com       | 7d          | 1         | none                    |
+| `itunes`       | https://itunes.apple.com            | 30d         | 1         | none                    |
+| `archive`      | https://archive.org                 | 7d          | 1         | none                    |
+| `phishin`      | https://phish.in                    | 7d          | 1         | none                    |
+| `radiobrowser` | https://all.api.radio-browser.info  | 1d          | 1         | none                    |
+| `applemusic`   | https://api.music.apple.com         | 24h         | 2         | `Authorization: Bearer` |
+| `lastfm`       | https://ws.audioscrobbler.com       | 7d          | 5         | `api_key` query         |
+| `acoustid`     | https://api.acoustid.org            | 90d         | 5         | `client` query          |
+| `qobuz`        | https://www.qobuz.com               | 30d         | 1         | `X-App-Id` header       |
+| `spotify`      | https://api.spotify.com             | 6h          | 2         | minted app token        |
+| `tidal`        | https://openapi.tidal.com           | 24h         | 2         | minted app token        |
+
+"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, playlists) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
 
 Injected keys are shared **app-level** keys, never per-user credentials. Eight of the fifteen providers are credentialed; the other seven are anonymous. `spotify` and `tidal` carry a bearer token the proxy mints for itself with the OAuth client-credentials grant (`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`, `TIDAL_APP_CLIENT_ID`/`TIDAL_APP_CLIENT_SECRET`), never a user's token. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
 
@@ -78,7 +97,7 @@ A provider whose key is not configured is treated as **unknown** and returns `40
 - **`Range` requests are never cached.** Anonymous providers forward them straight through, uncached; the eight credentialed providers refuse them with the same `404` as an unknown provider, so the refusal does not reveal which keys this deployment holds. Look for the `bypassRefused` counter in `/metrics` rather than for a distinct status.
 - **A Redis fault degrades, it does not fail the request.** A failed cache read is served as a miss; a failed cache write returns the response anyway. Both are logged (read at `warn`, write at `error`) and that log is the only signal - from the outside a broken cache looks like a cache with a poor hit rate.
 
-The proxy is also given eight further Music Assistant secrets (Deezer, Spotify, Tidal, and the Last.fm and Qobuz signing secrets) that it validates at startup and redacts from logs, but **never** injects into a request and never returns to a caller. See "Secret Custody" in [docs/DESIGN.md](docs/DESIGN.md).
+The proxy is also given seven further Music Assistant secrets (the Deezer decrypt key, MA's two Tidal device-login pairs, and the Last.fm and Qobuz signing secrets) that it validates at startup and redacts from logs, but **never** injects into a request and never returns to a caller. See "Secret Custody" in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Prerequisites
 
@@ -94,17 +113,23 @@ brew install mise
 ## Quick Start
 
 ```bash
-# First-time setup (installs Node.js via mise, dependencies via pnpm, creates .env)
+# First-time setup: installs Node.js via mise and dependencies via pnpm, creates
+# .env and fills in a local AUTH_SIGNING_JWK and IP_HASH_SALT
 mise setup
 
-# Edit .env with your configuration if needed
+# Edit .env with provider keys if needed
 
-# Start the cache store
-docker compose up -d redis
+# Start the cache Valkey, the state Valkey and Postgres
+docker compose up -d redis state postgres
+
+# Create the schema (builds first)
+mise migrate
 
 # Run in development
 mise dev
 ```
+
+The whole stack in containers: `docker compose up -d` starts four services (`redis`, `state`, `postgres`, `app`) plus the one-shot `migrate` job, which must exit 0 before `app` starts. Every port is bound to `127.0.0.1`.
 
 ## Docker
 
@@ -117,29 +142,46 @@ mise docker:build   # Build image manually
 
 ## Configuration
 
-All configuration is provided via environment variables. See [`.env.example`](.env.example) for the full list, including the Redis/Valkey connection, outbound behavior (timeouts, User-Agent, cache size cap), per-provider TTL floor overrides, `SWAGGER_ENABLED` (opt in to the `/api` docs from a production-mode process) and `GIT_COMMIT` (stamped at build or deploy time and reported by `/__version__`).
+All configuration is provided via environment variables. [`.env.example`](.env.example) lists every one with its default, grouped as:
 
-The 14 provider secrets are grouped there into two blocks: the six injected into upstream requests, and the eight that are only held (validated at startup and redacted from logs, never sent anywhere). All of them are optional; leaving an injected one unset simply takes that provider out of service (`404`).
+- **Application:** port, `LISTEN_HOST` (set `127.0.0.1` for a bare-metal worker behind nginx), logging, `SWAGGER_ENABLED`, Sentry.
+- **Stores:** `REDIS_URL` (cache), `STATE_REDIS_URL` (state, a separate `noeviction` instance), `DATABASE_URL`, `DATABASE_REPLICA_URL`, `MIGRATE_DATABASE_URL` (read only by `dist/migrate.js`).
+- **Authentication:** `AUTH_ISSUER`, `AUTH_SIGNING_JWK` (required), `AUTH_VERIFICATION_JWKS` (rotation), `AUTH_TOKEN_TTL_SECONDS`, `IP_HASH_SALT` (required), `TRUST_PROXY`, and the per-address limits `REGISTER_LIMIT_PER_HOUR`, `REGISTER_LIMIT_PER_DAY`, `REGISTER_BLOCK_SECONDS`, `TOKEN_LIMIT_PER_HOUR`.
+- **Budget:** `BUDGET_POINTS_PER_MINUTE`, `BUDGET_BURST_POINTS`, `BUDGET_BURST_WINDOW_SECONDS`, `BUDGET_BLOCK_SECONDS`.
+- **Outbound:** User-Agent, timeout, download and storage caps.
+- **Provider credentials,** in three groups: six injected into upstream requests, four used only to mint the proxy's own Spotify and Tidal app tokens, and seven held but never sent anywhere. All are optional; leaving an injected or minting one unset takes that provider out of service (`404`). `TIDAL_PLAYLISTS_ENABLED` adds Tidal playlists.
+- **TTL overrides:** `TTL_FLOOR_<KEY>` sets a provider's default policy row.
+- **Build metadata:** `GIT_COMMIT`.
 
-Error reporting is off unless `SENTRY_DSN` is set. Setting it **in `.env` now works**; it previously did not, because the Sentry preload runs before the config module reads that file, so a DSN configured there was silently ignored and the app ran with error reporting inert. If you set one in `.env` before, check that events are actually arriving.
+Error reporting is off unless `SENTRY_DSN` is set. It can be set in `.env`.
 
 ## Security & Operational Notes
 
+- Every `/v1/**` request needs a proxy token. Per-address limits guard `/register` and `/token`, and a per-client budget guards upstream misses. nginx in front may add its own `limit_req` as a second layer.
 - The proxy only ever talks to the allowlisted provider hosts; the client controls the path and query, never the host.
 - Routes are case-sensitive and the upstream path is read only from directly after `/v1/<provider>/`, so `/METRICS` or `/V1/...` do not route. Edge rules can match the documented spellings exactly.
-- All 14 configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key.
-- A request that carries credential material of its own is refused with `400`: a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
+- All configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key. Minted tokens are never stored.
+- A request that carries credential material of its own is refused with `400`: a provider or user bearer token, a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
+- An unknown provider, an unconfigured one and a path outside an allowlist all answer the same `404`, byte for byte.
 - For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and `Retry-After` is dropped from `429`, so callers cannot use the proxy to probe the state of a shared key.
 - Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB); `MAX_CACHEABLE_BYTES` separately caps what gets stored.
-- The app has **no built-in rate limiting** - run it behind an edge that enforces per-IP limits (in the OHF deployment: Cloudflare rate-limiting rules in front of a `cloudflared` tunnel).
-- Run the cache store with a memory bound and eviction (`maxmemory` + `allkeys-lru`, see `docker-compose.yml`) since cache keys derive from client-controlled URLs.
-- Never publish the Valkey or app port on a public interface: Docker's published ports bypass host firewalls. The dev compose binds both to `127.0.0.1`.
+- Run the cache Valkey with a memory bound and eviction (`maxmemory` + `allkeys-lfu`, see `docker-compose.yml`), since cache keys derive from client-controlled URLs. Run the state Valkey with `noeviction`: evicting a budget or a replay id would quietly lift a limit.
+- Never publish a Valkey, Postgres or app port on a public interface: Docker's published ports bypass host firewalls. The dev compose binds every port to `127.0.0.1`.
 
-See the "Security Hardening" section of [docs/DESIGN.md](docs/DESIGN.md) for details, and [SECURITY.md](SECURITY.md) for how to report vulnerabilities.
+Procedures for a Postgres or state Valkey outage, revoking a client, rotating the signing key or the Apple Music token, migrations and database roles are in [docs/RUNBOOK.md](docs/RUNBOOK.md). See the "Security Hardening" section of [docs/DESIGN.md](docs/DESIGN.md) for details, and [SECURITY.md](SECURITY.md) for how to report vulnerabilities.
 
 ## Available Tasks
 
-Run `mise run` to see all available tasks.
+Run `mise run` to see all tasks. The ones used most:
+
+| Task | What it does |
+| --- | --- |
+| `mise setup` | Install tools and dependencies, create `.env` |
+| `mise dev` | Run the app in watch mode |
+| `mise migrate` | Build, then apply pending database migrations (`node dist/migrate.js`) |
+| `mise test` | Default test suite (no external services) |
+| `mise run test:real` | Specs against real Postgres and Valkey (start them with compose first) |
+| `mise ci` | Lint, typecheck, test, build: what CI runs |
 
 ## Contributing
 

@@ -1,0 +1,388 @@
+# Music Assistant Proxy — Runbook
+
+Procedures for operating the proxy. Each section says what you will see, what
+recovers on its own, and what to do.
+
+Each worker runs with `LISTEN_HOST=127.0.0.1`, so only nginx and the node
+itself reach it. Where to look, on any node (these paths are kept off the
+public hostname by nginx; read them from the node, on a worker's loopback
+port):
+
+- `GET /__heartbeat__` — always `200`. Reports `redis` (cache Valkey),
+  `stateRedis`, `postgres` (`ok` or `down`), `minter.spotify` and
+  `minter.tidal` (`unconfigured`, `ok`, `refreshing` or `no-token`) and
+  `appleMusicToken` (`unconfigured`, `ok`, `expiring`, `expired` or
+  `unknown`). It never fails on these: a degraded dependency does not take a
+  worker out of rotation.
+- `GET /metrics` — a JSON snapshot for **this worker only**:
+  - `auth.postgresDownSeconds` and `auth.failOpenTokens`
+  - `budget.insurance` (how often the in-memory insurance limiter answered)
+  - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
+  - `credentials.appleMusicTokenDaysToExpiry`
+  - per-provider counters under `providers.<name>`, summed under `totals`
+- Logs. Messages quoted below are the exact text the app writes. A production
+  worker (`NODE_ENV=production`) writes `error`, `warn` and `log` lines;
+  `debug` and `verbose` are off.
+
+Commands below never put a password on the command line, where `ps` and the
+shell history would keep it: `valkey-cli --askpass` prompts for it, and
+`psql` and `node dist/migrate.js` read it from `~/.pgpass` (`PGPASSFILE`)
+when the URL leaves it out. Postgres URLs carry `sslmode=verify-full` in
+production.
+
+The reference nginx configuration is
+[`docs/deploy/nginx.reference.conf`](deploy/nginx.reference.conf).
+
+---
+
+## Postgres outage
+
+Postgres holds one table, `registrations`. Only `/register` and `/token` use
+it. Proxy requests never touch it: the guard checks the token's signature and
+claims, with no lookup.
+
+### What happens
+
+Every worker pings the primary once a minute (`select 1`), so the outage clock
+starts within a minute even when no client is registering.
+
+| Path | While the primary is unreachable |
+|---|---|
+| `/v1/...` proxy requests | Unaffected. |
+| `/token`, client found on the replica | Unaffected, if the replica is up. |
+| `/token`, client not on the replica | **Fails open**: the token is issued as if the key were brand new (`created_at` = now, so the 25% budget of the reputation ramp). Counted in `auth.failOpenTokens`. A client whose registration is queued (below) keeps its real `created_at`. |
+| `/register` | **Queued** in the state Valkey (`auth:pending_reg`, at most 10,000 entries, kept 7 days) and acknowledged. |
+| Revocation | The last revoked set read is kept in memory and mirrored in the state Valkey (`auth:revoked`). A revoked client stays refused. |
+| `last_seen_at` | Counted in the state Valkey (`auth:last_seen`); the hourly flush is deferred. |
+
+Limits on failing open:
+
+- A worker fails open only after it has loaded the revoked set at least once,
+  from Postgres or from the mirror. A worker that boots into an outage of
+  both Postgres and the state Valkey answers `/token` with `503
+  temporarily_unavailable` ("The service is starting; retry shortly") rather
+  than admit a revoked key.
+- Each worker issues at most 300 fail-open tokens per minute; beyond that,
+  `503` ("The service is degraded; retry later").
+- A saturated or timing-out database (as opposed to an unreachable one) fails
+  **closed** with `503`. Only "cannot connect" fails open.
+- `/register` answers `503` when the queue is full (log: `Registration
+  refused: the outage queue is full`) or when the state Valkey is down too
+  (log: `Registration refused: Postgres and the state store are both down
+  (...)`).
+
+### Signals
+
+- Heartbeat: `postgres: down`.
+- `/metrics`: `auth.postgresDownSeconds` climbs; `auth.failOpenTokens` climbs.
+- After 15 minutes, each worker logs once at `error`, and sends the same
+  message to Sentry once per outage. Expect one Sentry event per worker (4 to
+  6 per node), grouped as one issue:
+  `Postgres has been unreachable for over 15 minutes; auth is failing open`
+- On recovery: `Postgres reachable again`.
+
+### What recovers on its own
+
+When the primary answers again, within one minute:
+
+- The queued registrations are written (`insert ... on conflict do nothing`),
+  by one worker at a time under the `auth:reconcile:lock` lock. A row
+  Postgres refuses outright is moved to `auth:pending_reg:dead` (log: `A
+  queued registration was refused by Postgres (moved to the dead-letter
+  hash)`), kept 7 days.
+- The revoked set is re-read from the replica.
+- The next hourly `last_seen_at` flush writes the deferred counts.
+
+Fail-open tokens expire after one token lifetime (`AUTH_TOKEN_TTL_SECONDS`,
+default 900 s). A client that never registered then gets `401
+invalid_client` and must register.
+
+### What to do
+
+1. Confirm it is the primary: heartbeat `postgres: down` on every worker, and
+   the database host itself.
+2. If the primary will be back soon, wait. Nothing needs replaying by hand.
+3. If it will not, promote the replica (below).
+4. After recovery, check `auth:pending_reg` drained and look at the dead-letter
+   hash:
+
+   ```sh
+   valkey-cli -h <state-host> -p <port> --askpass HLEN auth:pending_reg
+   valkey-cli -h <state-host> -p <port> --askpass HLEN auth:pending_reg:dead
+   ```
+
+   A dead-letter entry is a registration that was acknowledged but could not
+   be stored. That client gets `401 invalid_client` on its next `/token` and
+   registers again; no action is needed beyond finding out why Postgres
+   refused the row.
+
+### Promoting the replica by hand
+
+The app reads `DATABASE_URL` (primary, writes), `DATABASE_REPLICA_URL` (reads;
+defaults to `DATABASE_URL`) and `MIGRATE_DATABASE_URL` only at boot.
+
+1. Make sure the old primary is down and stays down (fence it), so two
+   primaries never take writes.
+2. Note how far the replica got, for step 7: on the replica,
+   `SELECT pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();`.
+3. Promote the replica: `SELECT pg_promote();` on it, as a superuser or a role
+   granted `EXECUTE` on `pg_promote` (or `pg_ctl promote` on its host).
+4. Confirm it took: `SELECT pg_is_in_recovery();` answers `false`.
+5. Point `DATABASE_URL` and `MIGRATE_DATABASE_URL` at the new primary. Point
+   `DATABASE_REPLICA_URL` at a new replica, or at the new primary until one
+   exists. Check the new primary's `max_connections` covers the fleet: each
+   worker opens up to 10 connections per pool, and with the replica URL
+   pointing at the primary both pools land there (20 per worker, so 120 for a
+   node of six workers, times the nodes).
+6. Restart the workers one at a time (rolling). Each worker boots fine even if
+   Postgres is still unreachable.
+7. Re-apply anything the old primary accepted after the replica's last replay
+   (step 2). Two kinds of row matter:
+   - **Revocations.** A revocation that had not replicated is lost, and the
+     revoked set every worker reloads from the new primary no longer has it:
+     **that client is un-revoked.** Re-run the revocation `UPDATE` for every
+     client revoked around or after the outage started.
+   - **Registrations.** Those clients get `401 invalid_client` and register
+     again with the same key; nothing to do.
+8. Check: heartbeat `postgres: ok`, `auth.postgresDownSeconds` back to `0`,
+   `auth:pending_reg` empty.
+9. Rebuild the old primary as a replica of the new one (`pg_rewind`, or a
+   fresh `pg_basebackup`) before letting it run again. Never restart it as a
+   primary.
+
+---
+
+## Revoking a client
+
+A client is identified by `client_id`, the RFC 7638 thumbprint of its public
+key. To find one, filter `registrations` on what you know: `software_id`,
+`software_version`, `created_at`, or `ip_hash`.
+
+`ip_hash` is the hex HMAC-SHA256 of the registering address under
+`IP_HASH_SALT`. The address is written as an IPv4 address, or, for IPv6, as
+its /64: the first four groups, each as four lowercase hex digits, followed by
+`::/64` (`2001:db8:1:2::5` becomes `2001:0db8:0001:0002::/64`). To compute
+one without putting the salt on the command line:
+
+```sh
+read -rs IP_HASH_SALT   # paste the salt; not echoed, not in the history
+printf %s '203.0.113.7' | openssl dgst -sha256 -hmac "$IP_HASH_SALT" -r
+```
+
+Run on the **primary**, as an operator role, not the app's role:
+
+```sql
+UPDATE registrations
+   SET revoked_at = now()
+ WHERE client_id = '<client_id>'
+   AND revoked_at IS NULL;
+```
+
+What happens:
+
+- `/token` for that client answers `401 invalid_client` as soon as the replica
+  has the change (usually under a second; check replication lag if it does
+  not). Every worker also reloads the revoked set once a minute,
+  which is what keeps it refused if Postgres later becomes unreachable.
+- Tokens already issued keep working until they expire: the guard does no
+  lookup. With the default `AUTH_TOKEN_TTL_SECONDS=900`, the client loses
+  access within about 16 minutes (one token lifetime plus one sync).
+- Its cached responses are unaffected (they belong to no client).
+
+To lift a revocation, set `revoked_at = NULL`. The client can get a token
+again once the replica and the next sync have it.
+
+A client that is revoked can generate a new key and register again, subject to
+the per-address `/register` limits (`REGISTER_LIMIT_PER_HOUR`,
+`REGISTER_LIMIT_PER_DAY`). The new key starts at the 25% budget.
+
+---
+
+## Rotating the token signing key
+
+Every worker signs proxy tokens with `AUTH_SIGNING_JWK` (a private Ed25519 JWK
+with a `kid`) and verifies with that key plus any public keys listed in
+`AUTH_VERIFICATION_JWKS` (a JWKS document, `{"keys": [...]}`). Rotation is an
+overlap of one token lifetime. Two deploys are needed because workers are
+restarted one at a time and nginx spreads a client's requests across workers.
+
+1. Generate the new key, with a new `kid`, into a file only you can read
+   (not to the terminal, where scrollback and session recorders keep it):
+
+   ```sh
+   (umask 077; node -e "const {generateKeyPairSync:g,randomUUID:u}=require('crypto');console.log(JSON.stringify({...g('ed25519').privateKey.export({format:'jwk'}),kid:u()}))" > new-signing-key.json)
+   ```
+
+   Its public half is the same JSON without the `d` member. Load the file into
+   the secret store, then delete it (`shred -u new-signing-key.json`).
+2. **Deploy 1:** add the new **public** key to `AUTH_VERIFICATION_JWKS` on every
+   worker. Keep signing with the old key. Roll all workers.
+3. **Deploy 2:** set `AUTH_SIGNING_JWK` to the new private key, and replace the
+   entry in `AUTH_VERIFICATION_JWKS` with the old key's **public** half. Roll
+   all workers.
+4. Wait one token lifetime (`AUTH_TOKEN_TTL_SECONDS`, default 900 s) after the
+   last worker restarted.
+5. **Deploy 3:** remove the old public key from `AUTH_VERIFICATION_JWKS`.
+
+A worker refuses to boot (without quoting the key) when a key is malformed,
+when the signing key has no private part, when `AUTH_VERIFICATION_JWKS`
+contains a private key, or when one `kid` names two different keys.
+
+If the old key leaked, skip the overlap. Whoever holds it can mint a token for
+any `client_id`, with any `created_at` (so at the full budget, past the
+ramp), and the guard cannot tell those tokens from real ones. So:
+
+1. Set the new signing key and an empty `AUTH_VERIFICATION_JWKS`.
+2. Restart **every** worker on every node at once, not one at a time: while
+   any worker still runs with the old key, forged tokens work there.
+3. Every client then gets `401` once and fetches a new token from `/token`.
+   Registrations are not affected: they hold the clients' keys, not the
+   proxy's.
+
+---
+
+## Rotating the Apple Music token
+
+`APPLE_MUSIC_TOKEN` is an Apple developer token: an ES256 JWT signed with the
+MusicKit private key (`.p8`) outside the proxy, valid for at most six months.
+Nothing renews it. When it expires, every `applemusic` cache miss answers
+`502`; cached entries keep being served.
+
+Signals:
+
+- At boot, with fewer than 30 days left:
+  `APPLE_MUSIC_TOKEN expires in <n> day(s); mint a new one` (warning).
+- At boot, once expired:
+  `APPLE_MUSIC_TOKEN expired <n> day(s) ago; Apple Music requests will fail until it is replaced`
+  (`within the last day` when under a day; error).
+- At boot, when the value is not a JWT with a numeric `exp`:
+  `APPLE_MUSIC_TOKEN has no readable expiry; it is not a JWT with an exp claim`.
+- `/metrics` `credentials.appleMusicTokenDaysToExpiry` (whole days, negative
+  once expired, `null` when unknown) is recomputed on every read, so alert on
+  it rather than on the boot log: a worker that has been up for weeks logged
+  only once.
+- Heartbeat `appleMusicToken`: `expiring` under 30 days, `expired` after.
+
+Procedure:
+
+1. Mint a new token with the team's MusicKit key: header `alg: ES256`, `kid`
+   = the key ID; claims `iss` = the team ID, `iat` = now, `exp` = at most
+   six months later.
+2. Put it in the secret store as `APPLE_MUSIC_TOKEN`.
+3. Roll the workers. The value is read at boot only.
+4. Check: `credentials.appleMusicTokenDaysToExpiry` near 180 on every worker,
+   heartbeat `appleMusicToken: ok`, and `applemusic` misses answering `200`.
+
+The proxy never logs the token or any part of it, and never verifies it (it
+does not hold Apple's key). It only reads `exp`.
+
+---
+
+## State Valkey outage
+
+The state Valkey (`STATE_REDIS_URL`, `noeviction`, AOF on) holds the budget
+counters, the per-address `/register` and `/token` limits, assertion `jti`
+replay keys, the revoked-set mirror, the `last_seen_at` counts and the outage
+registration queue. It is separate from the cache Valkey (`REDIS_URL`).
+
+### What happens
+
+- **Budget and address limits** fall back to an in-memory insurance limiter in
+  each worker. Every worker counts on its own, so the effective limits loosen
+  by the number of workers per node, and again by the number of nodes. Counts
+  made during the outage are not carried back. `budget.insurance` in
+  `/metrics` climbs.
+- If a limiter cannot answer at all (the insurance limiter should make this
+  unreachable), the request is let through: `Budget limiter unavailable; miss
+  not charged` or `Address limiter unavailable; request not limited`. These
+  limits are abuse control, not access control.
+- **Assertion replay check** is skipped while the store is unreachable
+  (`Assertion replay check skipped: state store unavailable (...)`, once per
+  worker). An assertion lives at most five minutes, so the exposure is small.
+- `last_seen_at` counts are dropped (debug log only).
+- `/register` still works while Postgres is up. If Postgres is down too,
+  `/register` answers `503`.
+- Proxy requests and the cache are unaffected. Tokens are still issued.
+
+A store that answers but refuses writes (out of memory under `noeviction`) is
+not "down": the replay check then fails **closed** and `/token` answers `503`
+(`Assertion replay check refused a write (...)`). Give it memory; do not switch
+it to an evicting policy, which would silently drop budgets, limits and the
+registration queue.
+
+### Signals and recovery
+
+- Heartbeat `stateRedis: down`; `budget.insurance` climbing.
+- Nothing to replay when it returns. The limiters resume from what the store
+  held; with AOF the store keeps its data across a restart.
+
+---
+
+## Running migrations
+
+The app never migrates. Migrations are a deploy step, run once per release
+before the new workers start:
+
+```sh
+# The password comes from ~/.pgpass (or PGPASSFILE), not from the URL.
+MIGRATE_DATABASE_URL='postgres://<schema-role>@<primary>/<db>?sslmode=verify-full' node dist/migrate.js
+```
+
+Run it from one place (one node, or the deploy host), once. Concurrent runs are
+safe but pointless.
+
+Write migrations as expand, then contract. During a rolling deploy the old
+workers run against the new schema for a while, so a migration must not break
+them: add columns nullable or with a default, and never drop, rename or make a
+column `NOT NULL` in the release that stops using it. Do that in a later
+release, once no worker reads it.
+
+- It connects with `MIGRATE_DATABASE_URL`, falling back to `DATABASE_URL`
+  (local development only).
+- It does not load the app: it needs no provider secrets, Valkey or
+  `AUTH_*` settings.
+- Concurrent runs are safe: Kysely takes a Postgres advisory lock, and a
+  second runner waits, then finds nothing to apply.
+- It logs each migration it applied, or `nothing to apply`, and exits `0`.
+  On failure it logs `failed: <reason>` and exits `1`; the connection string
+  is never printed. Do not start new workers after a failed migration.
+- Kysely records applied migrations in `kysely_migration` and
+  `kysely_migration_lock`, created on the first run.
+
+In `docker compose`, the one-shot `migrate` service runs this before `app`
+starts.
+
+---
+
+## Database roles
+
+The deploy tooling creates two roles. Their names are not fixed by the app;
+they live in the deploy tooling.
+
+**Schema role** (used only by `dist/migrate.js` through
+`MIGRATE_DATABASE_URL`):
+
+- Connect to the database.
+- Create tables and indexes in the schema (`CREATE` on it). It owns
+  `registrations`, `kysely_migration` and `kysely_migration_lock`.
+
+**App role** (used by every worker through `DATABASE_URL` and
+`DATABASE_REPLICA_URL`):
+
+- Connect to the database, and `USAGE` on the schema (`public` grants it to
+  everyone by default; a dedicated schema needs it granted). No `CREATE`, no
+  ownership, no DDL.
+- On `registrations`:
+  - `SELECT` (lookups on `/token`, the revoked set),
+  - `INSERT` (`/register` and the queue drain, `on conflict do nothing`),
+  - `UPDATE` on `last_seen_at` (the hourly flush). A column grant,
+    `GRANT UPDATE (last_seen_at) ON registrations TO <app-role>`, is enough.
+- Nothing on the `kysely_migration*` tables.
+
+Because the schema role creates the tables, its grants to the app role must
+be applied after the migration that creates a table (or set with
+`ALTER DEFAULT PRIVILEGES FOR ROLE <schema-role>`, which covers table-level
+grants only, not the column grant above).
+
+Revocation (`UPDATE ... SET revoked_at`) is done by an operator with their own
+role, not with either of these.

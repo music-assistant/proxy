@@ -215,6 +215,19 @@ describe('validate', (): void => {
     expect(message).toContain('AUTH_ISSUER:')
   })
 
+  it.each(['127.0.0.1', '::1', '0.0.0.0', ''])('accepts LISTEN_HOST %p', (value): void => {
+    expect((): unknown => validate({ ...VALID_CONFIG, LISTEN_HOST: value })).not.toThrow()
+  })
+
+  it.each(['localhost', '127.0.0.1:3002', '256.0.0.1', 'all'])(
+    'refuses LISTEN_HOST %p',
+    (value): void => {
+      expect(messageFor({ ...VALID_CONFIG, LISTEN_HOST: value })).toContain(
+        'must be an IPv4 or IPv6 address',
+      )
+    },
+  )
+
   it('refuses a TIDAL_PLAYLISTS_ENABLED value other than true or false', (): void => {
     const message = messageFor({ ...VALID_CONFIG, TIDAL_PLAYLISTS_ENABLED: 'yes' })
 

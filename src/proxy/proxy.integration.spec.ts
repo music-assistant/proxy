@@ -1386,11 +1386,39 @@ describe('Proxy integration', (): void => {
     const res = await api().get('/v1/radiobrowser/json/stations/bytag/jazz')
 
     expect(res.status).toBe(502)
+    expect(res.body).toEqual({ error: 'Upstream request failed' })
     const after = (metrics.snapshot() as { totals: Record<string, number> }).totals.upstreamError
     expect(after).toBe(before + 1)
 
     // Nothing is cached for a failure, so the next request retries the upstream.
     expect((await redis.keys('mapx:v3:*')).length).toBe(0)
+  })
+
+  it('w2. answers a failed fetch and a refused key with the same 502 bytes', async (): Promise<void> => {
+    // Two bodies would tell a caller whether our key failed or the network did.
+    upstream.on(
+      (u): boolean => u.hostname === 'webservice.fanart.tv' && u.pathname.endsWith('/down'),
+      (): MockReply => {
+        throw new TypeError('fetch failed')
+      },
+    )
+    upstream.on(
+      (u): boolean => u.hostname === 'webservice.fanart.tv' && u.pathname.endsWith('/refused'),
+      (): MockReply => ({
+        status: 401,
+        body: JSON.stringify({ error: 'invalid api_key' }),
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+
+    const down = await api().get('/v1/fanarttv/v3/music/down')
+    const refused = await api().get('/v1/fanarttv/v3/music/refused')
+
+    expect(down.status).toBe(502)
+    expect(refused.status).toBe(502)
+    expect(down.text).toBe(refused.text)
+    expect(down.headers['content-type']).toBe(refused.headers['content-type'])
+    expect(down.headers['cache-control']).toBe(refused.headers['cache-control'])
   })
 
   it.each([

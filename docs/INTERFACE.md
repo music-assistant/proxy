@@ -1,0 +1,294 @@
+# Music Assistant Proxy — Client Interface
+
+This is the contract a Music Assistant (MA) build codes against. It covers how a client gets a token, how it calls a provider through the proxy, and what every answer means. The reasons behind each rule are in [DESIGN.md](DESIGN.md); this document only states the behaviour.
+
+All examples use `https://proxy.example` as the public base URL. In a deployment that URL is `AUTH_ISSUER`.
+
+## Contents
+
+- [Overview](#overview)
+- [1. Register a key: `POST /register`](#1-register-a-key-post-register)
+- [2. Get a token: `POST /token`](#2-get-a-token-post-token)
+- [3. Call a provider: `GET /v1/<provider>/...`](#3-call-a-provider-get-v1provider)
+- [Status codes](#status-codes)
+- [Cache headers](#cache-headers)
+- [Budget](#budget)
+- [Providers and paths](#providers-and-paths)
+- [What MA keeps calling directly](#what-ma-keeps-calling-directly)
+- [Client checklist](#client-checklist)
+
+## Overview
+
+```
+MA install                                proxy
+──────────                                ─────
+generate an Ed25519 key once, keep it
+POST /register   {jwks: {keys: [pub]}} ─▶ 201 {client_id, ...}          (once per key)
+POST /token      signed assertion       ─▶ 200 {access_token, expires_in: 900}
+GET  /v1/spotify/v1/albums/{id}
+     Authorization: Bearer <token>      ─▶ 200 + X-Cache: MISS | HIT | STALE
+```
+
+- The proxy adds its own provider credentials. The client never sends a provider key, app secret or user token through it.
+- Every `/v1/**` request needs a proxy token. There is no anonymous access and no switch that turns the check off.
+- Only `GET` and `HEAD` are proxied.
+
+## 1. Register a key: `POST /register`
+
+Each MA install generates one **Ed25519** key pair and stores the private key with its settings. It registers the public half once (RFC 7591).
+
+The private key is the install's identity: whoever holds it can get tokens charged to that install's budget. Keep it with MA's other secrets, readable only by MA, out of logs, diagnostics dumps and support bundles, and out of backups that leave the user's hands where MA has a choice. Never send it anywhere: neither `/register` nor `/token` ever needs it.
+
+```http
+POST /register HTTP/1.1
+Host: proxy.example
+Content-Type: application/json
+
+{
+  "jwks": { "keys": [ { "kty": "OKP", "crv": "Ed25519", "x": "<base64url, 32 bytes>" } ] },
+  "token_endpoint_auth_method": "private_key_jwt",
+  "grant_types": ["client_credentials"],
+  "software_id": "music-assistant",
+  "software_version": "2.6.0"
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `jwks.keys` | Exactly one key: `kty: OKP`, `crv: Ed25519`, `x` the canonical unpadded base64url of 32 bytes. No `d`. |
+| `token_endpoint_auth_method` | Must be `private_key_jwt`. |
+| `grant_types` | Optional. If present, exactly `["client_credentials"]`. |
+| `software_id` | Optional, printable ASCII, at most 128 characters. |
+| `software_version` | Optional, printable ASCII, at most 64 characters. |
+| `client_name` | Optional, printable ASCII, at most 128 characters. Accepted but not stored or echoed. |
+
+The body must be `application/json` and at most 8 kB.
+
+**Answer.** `201 Created` the first time, `200 OK` on any later request with the same key. Both carry the same body:
+
+```json
+{
+  "client_id": "<RFC 7638 thumbprint of the key>",
+  "client_id_issued_at": 1763000000,
+  "jwks": { "keys": [ { "kty": "OKP", "crv": "Ed25519", "x": "..." } ] },
+  "token_endpoint_auth_method": "private_key_jwt",
+  "grant_types": ["client_credentials"],
+  "software_id": "music-assistant",
+  "software_version": "2.6.0"
+}
+```
+
+- `client_id` is derived from the key, so the client can compute it itself and registering again is harmless.
+- A repeat registration returns what was stored the first time (time and software metadata), whatever the repeat says.
+- Registration still works while the proxy's database is down: the proxy queues it and writes it later.
+
+**Per-address limit.** 5 registrations per hour and 20 per day from one address (IPv6: one /64, and 16 times those numbers for one /48). Going over either blocks new registrations from that address for an hour. Keys that are already registered keep working. Register once per key, never once per start-up.
+
+## 2. Get a token: `POST /token`
+
+The client proves it holds the private key by signing a short-lived JWT (RFC 7523 §2.2) and exchanging it for a proxy token (RFC 6749 §4.4, client credentials).
+
+```http
+POST /token HTTP/1.1
+Host: proxy.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials
+&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&client_assertion=<compact JWS>
+```
+
+The body must be `application/x-www-form-urlencoded` and at most 8 kB.
+
+**The assertion:**
+
+| Part | Value |
+| --- | --- |
+| header `alg` | `EdDSA` |
+| header `jwk` | The registered **public** key: `{"kty":"OKP","crv":"Ed25519","x":"..."}` |
+| `iss`, `sub` | Both the `client_id` (the key's RFC 7638 thumbprint) |
+| `aud` | `AUTH_ISSUER` (`https://proxy.example`) or its token URL (`https://proxy.example/token`) |
+| `iat` | Now, as integer epoch seconds. Not in the future and not more than 300 s ago, each with a 60 s clock tolerance. |
+| `exp` | Integer, after `iat`, at most `iat + 300` |
+| `jti` | A fresh random string for every assertion (at most 256 characters). A reused `jti` is refused. |
+
+The whole `client_assertion` may be at most 4096 characters; an Ed25519 assertion is far shorter.
+
+The assertion carries its own public key, so the proxy needs no lookup to check the signature. The registration lookup only confirms the key is registered and not revoked, and supplies its registration time for the [budget ramp](#budget).
+
+Illustrative Python (PyJWT and `cryptography`). `client_id` is the RFC 7638 thumbprint: SHA-256 over the key's required members, in this exact order with no spaces, base64url-encoded without padding. It equals the `client_id` that `/register` returns.
+
+```python
+import time, uuid, jwt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+key = Ed25519PrivateKey.generate()          # once; persist it
+public_jwk = {"kty": "OKP", "crv": "Ed25519", "x": "<base64url of key.public_key() raw bytes>"}
+client_id = base64url(sha256(
+    f'{{"crv":"Ed25519","kty":"OKP","x":"{public_jwk["x"]}"}}'.encode()
+).digest())   # base64url = urlsafe_b64encode(...).rstrip(b"=").decode()
+
+now = int(time.time())
+assertion = jwt.encode(
+    {"iss": client_id, "sub": client_id, "aud": "https://proxy.example",
+     "iat": now, "exp": now + 60, "jti": str(uuid.uuid4())},
+    key, algorithm="EdDSA", headers={"jwk": public_jwk},
+)
+```
+
+**Answer:**
+
+```json
+{ "access_token": "<JWT>", "token_type": "Bearer", "expires_in": 900 }
+```
+
+The token lives 15 minutes (`AUTH_TOKEN_TTL_SECONDS`). Treat it as opaque. Fetch a new one shortly before `expires_in` runs out; there is no refresh token. Both auth endpoints answer with `Cache-Control: no-store`.
+
+**Per-address limit.** 120 token requests per hour from one address. One install needs about 4 an hour.
+
+**Errors** use the OAuth shape `{"error": "...", "error_description": "..."}`:
+
+| Status | `error` | Meaning | What to do |
+| --- | --- | --- | --- |
+| `400` | `invalid_request` | Missing or wrong field, wrong content type, malformed body | Fix the request |
+| `400` | `unsupported_grant_type` | `grant_type` is not `client_credentials` | Fix the request |
+| `400` | `invalid_grant` | This assertion's `jti` was already used | Sign a new assertion |
+| `400` | `invalid_client_metadata` | (`/register`) the body or key is not acceptable | Fix the request |
+| `413` | `invalid_request` | The body is over 8 kB | Fix the request |
+| `401` | `invalid_client` | "The client assertion is not valid": bad signature, claims, clock or audience | Check the clock and the claims |
+| `401` | `invalid_client` | "The client is not registered; register it again" | `POST /register`, then `/token` again |
+| `401` | `invalid_client` | "The client is not allowed": the key was revoked | Stop. Generating a new key starts again at the lowest budget. |
+| `429` | `slow_down` | Address limit reached | Wait `Retry-After` seconds |
+| `503` | `temporarily_unavailable` | A store is down or busy | Wait `Retry-After` seconds (5 or 30) and retry with a **new** assertion |
+
+## 3. Call a provider: `GET /v1/<provider>/...`
+
+```
+GET /v1/<provider>/<upstream path>?<upstream query>
+Authorization: Bearer <access_token>
+```
+
+`<upstream path>` and the query are the provider's own, exactly as MA would send them to that provider, minus any credential. Example:
+
+```
+direct:   GET https://api.spotify.com/v1/albums/4aawyAB9vmqN3uQ7FjRGTy?market=US
+          Authorization: Bearer <spotify token>
+proxied:  GET https://proxy.example/v1/spotify/v1/albums/4aawyAB9vmqN3uQ7FjRGTy?market=US
+          Authorization: Bearer <proxy token>
+```
+
+**Required header:** `Authorization: Bearer <proxy access token>`. The proxy removes it after checking it, and never forwards it.
+
+**Forbidden.** The proxy supplies the upstream credential and refuses any the client sends, with `400`:
+
+- any provider token in `Authorization`, including a user's Spotify, Tidal or Apple Music bearer;
+- a known key header (`X-API-KEY`, `X-App-Id`, `X-User-Auth-Token`, ...) or key parameter, in any letter case;
+- a key spelled into the path (TheAudioDB v1).
+
+The parameter list is the same for **every** provider, anonymous ones included, and holds generic names as well as provider ones: `api_key`, `apikey`, `app_id`, `client`, `client_id`, `client_secret`, `key`, `secret`, `token`, `access_token`, `sk`, `sig`, `signature`, `auth`, `password`, `arl` and similar (the full list is `DENIED_QUERY_PARAMS` in `src/credentials/credential-names.ts`). A provider endpoint that takes such a name as an ordinary parameter cannot be called through the proxy with it.
+
+When MA rewrites a direct URL to the proxy, it must drop the provider's key parameters and headers, not just change the host.
+
+**Forwarded from the client:** `Accept` and `Accept-Language` (both bounded, and part of the cache key), and `Range` (anonymous providers only, never cached). No other client header is forwarded, conditional headers included. The proxy sets its own `User-Agent`.
+
+**HEAD** is supported. A `HEAD` answered from the cache carries the stored `Content-Length` and validators; a `HEAD` miss is sent upstream as a `HEAD` and carries neither.
+
+## Status codes
+
+On `/v1/**`:
+
+| Status | When | Body | What MA should do |
+| --- | --- | --- | --- |
+| `2xx`, `3xx` from upstream | The provider's answer, relayed (stored or not) | The provider's bytes | Handle as if direct |
+| `4xx`/`5xx` from upstream | The provider's error status, relayed | The provider's bytes for an anonymous provider; `{"error":"Upstream request failed"}` for a credentialed one, so the shared key's state cannot be read through it | Handle as if direct |
+| `400` | A provider credential, or a bearer that is not this proxy's token (a user's token, a malformed header) | Names the offending header, parameter or path position; never the value | Fix the client. Do not retry. |
+| `400` `Malformed request URL` | The raw URL does not begin with `/v1/<provider>/` exactly as written (for example a percent-encoded provider key) | | Fix the client |
+| `401` + `WWW-Authenticate: Bearer` | No `Authorization` header | | Get a token |
+| `401` + `WWW-Authenticate: Bearer error="invalid_token"` | The proxy token is expired, badly signed or unknown | | `POST /token` once and retry. If `/token` answers `invalid_client` "not registered", `POST /register` first. |
+| `404` `{"statusCode":404,"message":"Unknown provider",...}` | Unknown provider, provider not configured on this deployment, path not on the provider's allowlist, or `Range` to a credentialed provider | Always the same bytes | Treat as "not available through the proxy". Call the provider directly if MA can. |
+| `429` + `Retry-After` | This client's [budget](#budget) is exhausted | `{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}` | Wait `Retry-After` seconds. Hits are still served while waiting, and a cached stale copy is returned instead of a `429` when there is one. |
+| `429` from upstream | The provider rate-limited the proxy and no stale copy was held | As other upstream errors; for a credentialed provider `Retry-After` is dropped too | Back off |
+| `502` | Timeout, network error, oversized answer, or the proxy's own credential for that provider failed (upstream `401`/`403`, no valid minted token) | Always the same bytes: `{"error":"Upstream request failed"}` | Retry later. Not the client's fault. |
+| `503` | Rare: every flight this request joined was led by a client whose budget was refused | `{"message":"Upstream request failed","error":"Service Unavailable","statusCode":503}` | Retry later |
+
+A request served from the cache never fails because the provider is down: see `STALE` below.
+
+## Cache headers
+
+| Header | Value |
+| --- | --- |
+| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now. `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; never older than the row's stale window (7 days by default, 1 hour for search and playlist rows). `BYPASS`: a `Range` request, never cached. |
+| `Cache-Control` | Stored answers: `private, max-age=<seconds the entry is fresh in total>`. Everything else: `no-store`. Never the provider's own header. |
+| `Age` | On `HIT` and `STALE`: seconds since the entry was stored. On a `STALE` answer it is larger than `max-age`. Also on a Spotify playlist page `MISS` whose freshness is vouched for by an older cached snapshot. |
+| `Vary` | `Accept, Accept-Language` on stored answers |
+
+A client cache may reuse a stored answer while `Age` is below `max-age`. Freshness per provider is listed in the [README](../README.md#provider-allowlist-v1) and in "TTL Policy" in [DESIGN.md](DESIGN.md). Not-found answers (`404`/`410`) are cached too, for between a minute and a week depending on the endpoint (an hour for most catalog lookups, 10 minutes for searches). Other errors are not stored.
+
+Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 10 minutes, so a changed playlist shows up within 10 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=600`.
+
+## Budget
+
+Each client has a budget of points, charged only when its request goes to the provider:
+
+| Answer | Cost |
+| --- | --- |
+| `HIT`, `STALE`, or a request that joined another client's in-flight fetch | 0 |
+| `MISS` or `BYPASS` | The provider's miss cost (see [Providers and paths](#providers-and-paths)) × the ramp multiplier |
+
+- **Sustained:** 60 points per 60 seconds.
+- **Burst:** a further 300 points per 600 seconds, used once the sustained window is spent. Spending it all blocks the client for 600 seconds.
+- **Ramp:** a key pays 4× for its first 24 hours after registration, 2× until 72 hours, then 1×. At a miss cost of 2, a new install leads at most 7 misses a minute in the sustained window and an established one 30.
+- The answer when the budget runs out is the `429` above, with the proxy's own `Retry-After`.
+
+Keep the key. A new key starts the ramp again.
+
+All numbers are configurable per deployment (`BUDGET_*`); the values above are the defaults.
+
+## Providers and paths
+
+The provider key is the first path segment after `/v1/`. Only the listed paths are served; anything else is the shared `404`.
+
+| Provider key | Upstream | Served paths | Miss cost |
+| --- | --- | --- | --- |
+| `theaudiodb` | https://www.theaudiodb.com | `/api/v2/` only (v1 puts the key in the path) | 3 |
+| `fanarttv` | https://webservice.fanart.tv | `/v3/` | 1 |
+| `lrclib` | https://lrclib.net | all | 1 |
+| `tunein` | https://opml.radiotime.com | all | 1 |
+| `radioparadise` | https://api.radioparadise.com | all | 1 |
+| `itunes` | https://itunes.apple.com | all | 1 |
+| `archive` | https://archive.org | all | 1 |
+| `phishin` | https://phish.in | all | 1 |
+| `radiobrowser` | https://all.api.radio-browser.info | all | 1 |
+| `applemusic` | https://api.music.apple.com | `/v1/catalog/` | 2 |
+| `lastfm` | https://ws.audioscrobbler.com | `/2.0/` | 5 |
+| `acoustid` | https://api.acoustid.org | `/v2/lookup` | 5 |
+| `qobuz` | https://www.qobuz.com | `/api.json/0.2/` minus login, logout, `track/getFileUrl` and the favorite/playlist mutations. **Not usable today:** Qobuz requires a user token. | 1 |
+| `spotify` | https://api.spotify.com | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/{id}` and its `/tracks`, `/items`, `/images` | 2 |
+| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults/`, `/v2/searchSuggestions/`; `/v2/playlists/` only where the deployment enables it | 2 |
+
+A prefix without a trailing slash matches at a path-segment boundary: `/v1/albums` serves `/v1/albums` and `/v1/albums/...`, not `/v1/albumsX`.
+
+A deployment that has no credential for a provider answers that provider with the shared `404`, the same as an unknown key.
+
+## What MA keeps calling directly
+
+The proxy holds only app-level credentials. Anything that needs a user, or that is not cacheable metadata, goes straight to the provider with the user's own credentials, exactly as today:
+
+- **User libraries and accounts:** Spotify `/v1/me/**` and `/v1/users/**`, Apple Music `/v1/me/**`, Tidal user collections, Qobuz `user/*` and `favorite/*`.
+- **Private or user-owned playlists.** A private Spotify playlist answers `404` to the proxy's app token (cached for an hour), so fall back to a direct call with the user's token.
+- **Playback and streams:** Spotify player endpoints, stream URLs, Qobuz `track/getFileUrl`, any audio download.
+- **Writes of any kind:** follow, favourite, playlist edits, scrobbling.
+- **Anything needing a user token or signature,** and any provider or path not in the table above (MusicBrainz: OHF runs its own mirror).
+
+Never send the user's token to the proxy as a fallback. It answers `400`, and the token would have crossed a service that has no use for it.
+
+## Client checklist
+
+1. Generate one Ed25519 key per install and persist it with MA's secrets. Compute `client_id` from it.
+2. `POST /register` once. On `401 invalid_client` "not registered" from `/token`, register again.
+3. Get a token before it is needed; renew it shortly before `expires_in`. On a `/v1` `401 invalid_token`, renew once and retry once.
+4. Rewrite provider URLs to `/v1/<provider>/<path>` and **strip every provider credential** (header, query, path) on the rewrite.
+5. Send `Authorization: Bearer <proxy token>` and nothing else credential-like.
+6. Respect `Retry-After` on `429` and `503`. Do not retry `400`.
+7. On the shared `404`, fall back to a direct call if MA can make one; otherwise treat it as "not available".
+8. Keep calling the provider directly for anything in [What MA keeps calling directly](#what-ma-keeps-calling-directly).
