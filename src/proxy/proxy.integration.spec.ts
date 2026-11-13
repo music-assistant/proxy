@@ -321,7 +321,7 @@ describe('Proxy integration', (): void => {
     expect(upstream.countForHost('webservice.fanart.tv')).toBe(1)
 
     // The stored audit URL must be redacted: the real key never lands in Redis.
-    const keys = await redis.keys('mapx:v2:*')
+    const keys = await redis.keys('mapx:v3:*')
     expect(keys.length).toBe(1)
     const storedUpstream = await redis.hget(keys[0], 'upstream')
     expect(storedUpstream).toContain('api_key=REDACTED')
@@ -338,7 +338,7 @@ describe('Proxy integration', (): void => {
     expect(variant.text).not.toContain('ATTACKER')
     expect(upstream.countForHost('webservice.fanart.tv')).toBe(1)
 
-    const keysAfter = await redis.keys('mapx:v2:*')
+    const keysAfter = await redis.keys('mapx:v3:*')
     expect(keysAfter.length).toBe(1)
     const storedCanon = await redis.hget(keysAfter[0], 'canon')
     expect(storedCanon).not.toContain('ATTACKER')
@@ -383,7 +383,7 @@ describe('Proxy integration', (): void => {
     expect(plain.status).toBe(200)
     expect(plain.headers['x-cache']).toBe('HIT')
 
-    expect((await redis.keys('mapx:v2:*')).length).toBe(1)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(1)
     expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
 
@@ -483,7 +483,7 @@ describe('Proxy integration', (): void => {
     expect(head.status).toBe(200)
     expect(head.headers['x-cache']).toBe('MISS')
     // Fetched, returned, dropped: nothing was written under the shared key.
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
 
     const get = await api().get('/v1/lrclib/api/get?artist=hf&track=t')
     expect(get.status).toBe(200)
@@ -536,7 +536,7 @@ describe('Proxy integration', (): void => {
 
     // Nothing reached the upstream and nothing was persisted.
     expect(upstream.calls.length).toBe(0)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 
   it('i2. D3: refuses near misses of a deny-listed parameter before a credentialed upstream sees them', async (): Promise<void> => {
@@ -565,7 +565,7 @@ describe('Proxy integration', (): void => {
     }
 
     expect(upstream.calls.length).toBe(0)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 
   it('i4. C2 (deny-list folding): refuses the spellings that reached Last.fm as the real key', async (): Promise<void> => {
@@ -594,7 +594,7 @@ describe('Proxy integration', (): void => {
     }
 
     expect(upstream.calls.length).toBe(0)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 
   it('i3. D3: still serves the legitimate parameters providers actually use', async (): Promise<void> => {
@@ -635,7 +635,7 @@ describe('Proxy integration', (): void => {
     const call = upstream.calls[0]
     expect(call.headers['x-api-key']).toBe('theaudiodbsecretvalue')
 
-    const keys = await redis.keys('mapx:v2:*')
+    const keys = await redis.keys('mapx:v3:*')
     expect(keys.length).toBe(1)
     // Both the audit URL and the canonical string are stored redacted. The copy
     // the key was hashed from is not redacted, so the entry is still reachable.
@@ -698,7 +698,7 @@ describe('Proxy integration', (): void => {
     expect(second.status).toBe(502)
     // Never cached: credential state can change at any moment.
     expect(upstream.countForHost('webservice.fanart.tv')).toBe(2)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 
   it('l2. H7: leaves 401 alone for a provider with no credentials of ours', async (): Promise<void> => {
@@ -986,7 +986,7 @@ describe('Proxy integration', (): void => {
     }
 
     expect(upstream.calls.length).toBe(0)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 
   it('P1. still serves the surface whose credential the proxy supplies itself', async (): Promise<void> => {
@@ -1119,7 +1119,7 @@ describe('Proxy integration', (): void => {
       const first = await api().get('/v1/archive/metadata/toolarge')
       expect(first.status).toBe(404)
       expect(first.headers['x-cache']).toBe('MISS')
-      expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+      expect((await redis.keys('mapx:v3:*')).length).toBe(0)
 
       const second = await api().get('/v1/archive/metadata/toolarge')
       expect(second.headers['x-cache']).toBe('MISS')
@@ -1161,7 +1161,7 @@ describe('Proxy integration', (): void => {
 
     const first = await api().get('/v1/lrclib/api/get?artist=nostore')
     expect(first.status).toBe(404)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
 
     const second = await api().get('/v1/lrclib/api/get?artist=nostore')
     expect(second.status).toBe(404)
@@ -1273,7 +1273,7 @@ describe('Proxy integration', (): void => {
     // would let the client steer the representation without steering the key.
     expect(upstream.calls[0].headers['accept']).toBe('application/json')
     expect(upstream.calls[0].headers['accept-language']).toBe('en')
-    expect((await redis.keys('mapx:v2:*')).length).toBe(1)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(1)
   })
 
   it('P6. still varies the cache entry where the representation genuinely differs', async (): Promise<void> => {
@@ -1297,7 +1297,7 @@ describe('Proxy integration', (): void => {
     expect(asXml.headers['x-cache']).toBe('MISS')
     expect(inGerman.headers['x-cache']).toBe('MISS')
     expect(upstream.countForHost('lrclib.net')).toBe(3)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(3)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(3)
   })
 
   it('P7. counts the post-queue cache re-check as a hit, not as coalescing', async (): Promise<void> => {
@@ -1366,7 +1366,7 @@ describe('Proxy integration', (): void => {
     expect(cacheHeaders).toEqual(['MISS', 'HIT', 'HIT', 'HIT', 'HIT'])
     expect(upstream.countForHost('lrclib.net')).toBe(1)
     expect(new URL(upstream.calls[0].url).pathname).toBe('/api/search')
-    expect((await redis.keys('mapx:v2:*')).length).toBe(1)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(1)
   })
   it('w. answers a counted 502 when the upstream is unreachable, not an uncounted 500', async (): Promise<void> => {
     // A mirror that refuses a connection is the upstream's problem, not ours.
@@ -1390,7 +1390,7 @@ describe('Proxy integration', (): void => {
     expect(after).toBe(before + 1)
 
     // Nothing is cached for a failure, so the next request retries the upstream.
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 
   it.each([
@@ -1503,7 +1503,7 @@ describe('Proxy integration', (): void => {
 
       await api().get('/v1/fanarttv/v3/music/some-mbid')
 
-      expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+      expect((await redis.keys('mapx:v3:*')).length).toBe(0)
     },
   )
 
@@ -1519,6 +1519,6 @@ describe('Proxy integration', (): void => {
 
     expect(res.status).toBe(404)
     expect(upstream.calls.length).toBe(0)
-    expect((await redis.keys('mapx:v2:*')).length).toBe(0)
+    expect((await redis.keys('mapx:v3:*')).length).toBe(0)
   })
 })

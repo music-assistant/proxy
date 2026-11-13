@@ -17,7 +17,8 @@ describe('ProxyController', (): void => {
     const controller = new ProxyController(service)
     const req = { originalUrl: '/v1/lrclib/api/get', method: 'GET', headers: {} } as Request
 
-    await expect(controller.proxyGet('lrclib', req, {} as Response)).rejects.toBeInstanceOf(
+    const res = { setHeader: (): undefined => undefined } as unknown as Response
+    await expect(controller.proxyGet('lrclib', req, res)).rejects.toBeInstanceOf(
       UnauthorizedException,
     )
     expect(handled).toBe(0)

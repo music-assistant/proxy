@@ -281,10 +281,10 @@ Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for e
 | theaudiodb · name search | 24 h | floor | 3 | 24 h | 1 h |
 | acoustid · lookup | 90 d | floor | 5 | 7 d | 7 d |
 | lastfm · artist info / similar | 7 d | floor | 5 | 24 h | 7 d |
-| lastfm · recommendations | 24 h | floor | 5 | 6 h | 7 d |
+| lastfm · lists (`chart.*`, `geo.*`, `tag.getTop*`, `user.*`; the last `method` decides) | 24 h | floor | 5 | 6 h | 7 d |
 | applemusic · catalog by id | 24 h | **fixed** | 2 | 1 h | 7 d |
 | applemusic · search | 6 h | **fixed** | 2 | 10 min | 1 h |
-| applemusic · `filter[isrc]` / `filter[upc]` | 7 d | **fixed** | 2 | 10 min | 7 d |
+| applemusic · `filter[isrc]` / `filter[upc]` on `songs`, `albums`, `music-videos` | 7 d | **fixed** | 2 | 10 min | 7 d |
 | phishin, archive, radioparadise · default | provider default | **fixed** | 1 | provider error TTL | 7 d |
 | lrclib, tunein, itunes, radiobrowser, qobuz · default | provider default | floor | 1 | provider error TTL | 7 d |
 | spotify · search with `isrc:`/`upc:` | 7 d | fixed | 2 | 10 min | 1 h |
@@ -393,11 +393,14 @@ An entry past `freshUntil` but inside its hard expiry is a **stale fallback**. A
 - the upstream answers `429` or `5xx`;
 - the fetch fails with the proxy-owned `502` (timeout, network error, or no valid minted token);
 - the upstream answer was replaced by the credential-state `502`;
-- the caller's own budget is exhausted. A stale answer costs no upstream call, so it is better than a `429`.
+- the caller's own budget is exhausted. A stale answer costs no upstream call, so it is better than a `429`;
+- every flight the caller joined was led by a refused client (the case that otherwise answers `503`, see "Only the leader pays").
 
 A fresh `2xx` replaces the entry, and a `404`/`410` replaces it with a negative entry. Serving stale never rewrites the entry or extends its expiry, and never emits `Warning` (obsolete since RFC 9111). Serving stale on `429` is outside RFC 5861, which defines `stale-if-error` for `500`, `502`, `503` and `504` only. It is a deliberate opt-in, the same one nginx offers as `proxy_cache_use_stale http_429`. `X-Cache: STALE` reveals nothing about the shared key that the upstream status the client would otherwise see does not already reveal.
 
 **Upstream cool-down.** When a provider answers `429` with `Retry-After`, the proxy remembers `coolUntil = now + min(Retry-After, 300 s)` for that provider in process memory. Until then, a request that holds a stale fallback is answered `STALE` with no upstream call and no charge, and a request without one proceeds as usual. The header itself is still never relayed. Tidal is the main case: it sends `Retry-After` and no other rate-limit headers.
+
+Two limits keep the cool-down from being steered. Only a `429` from the provider's own origin starts one: a followed redirect that ends on another host (any URL an upstream points at, such as a radio station's own site) says nothing about the provider. And for a credentialed provider the delay is rounded up to whole minutes, still capped at 300 s, because the moment `STALE` turns back into `MISS` is visible to any caller, and an exact delay would relay the `Retry-After` for our key that the `429` path suppresses. The cool-down is per worker and per provider, so the map holds at most one entry per provider.
 
 ## Single-flight
 

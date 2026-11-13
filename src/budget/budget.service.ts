@@ -7,8 +7,8 @@ import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
 
 /**
- * What a miss costs until the cache policy (Phase 5) gives each route its own
- * cost.
+ * A typical miss cost. The proxy charges the policy row's `missCost`; this is
+ * kept as the reference value for the budget specs.
  */
 export const DEFAULT_MISS_COST = 2
 

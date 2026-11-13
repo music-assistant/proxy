@@ -77,6 +77,9 @@ export class ProxyController {
    * the raw request URL.
    */
   private async proxy(provider: string, req: Request, res: Response): Promise<void> {
+    // Set first, so an error answered by an exception filter is not cacheable
+    // either; a successful answer replaces it below.
+    res.setHeader('Cache-Control', 'no-store')
     // Set by the global ProxyTokenGuard on every route that is not @Public().
     // Absent only if this route were made public by mistake: refuse rather
     // than proxy a miss that nobody can be charged for.
@@ -100,7 +103,16 @@ export class ProxyController {
       res.setHeader(name, value)
     }
     res.setHeader('X-Cache', result.cache)
-    if (result.cache === 'HIT') {
+    // The proxy's own caching headers, never the upstream's (they are not
+    // stored): a stored entry advertises its freshness lifetime, `private`
+    // because each answer goes to one registered client; anything not stored
+    // is `no-store`. `Age` on a HIT and on a STALE answer, where it exceeds
+    // `max-age` as RFC 9111 requires; not on a MISS, which is new.
+    res.setHeader(
+      'Cache-Control',
+      result.maxAgeSec === undefined ? 'no-store' : `private, max-age=${result.maxAgeSec}`,
+    )
+    if (result.cache === 'HIT' || result.cache === 'STALE') {
       res.setHeader('Age', String(result.ageSec))
     }
 
@@ -108,10 +120,11 @@ export class ProxyController {
       // A HEAD is answered from the cache when there is an entry and from a
       // real upstream HEAD when there is not, and an upstream HEAD returns no
       // body by design - the miss is deliberately not upgraded to a GET. So
-      // only a HIT has the bytes of the representation behind it, and only a
-      // HIT may describe them: on a miss, `Content-Length: 0` and a generated
-      // ETag are both claims about a resource this response never saw.
-      if (result.cache === 'HIT') {
+      // only a stored entry (HIT or STALE) has the bytes of the representation
+      // behind it, and only it may describe them: on a miss, `Content-Length: 0`
+      // and a generated ETag are both claims about a resource this response
+      // never saw.
+      if (result.cache === 'HIT' || result.cache === 'STALE') {
         res.setHeader('Content-Length', result.body.length)
         this.setGeneratedEtag(req, res, result.body)
       }

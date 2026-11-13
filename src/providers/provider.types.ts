@@ -1,4 +1,5 @@
 import type { MinterKey, SecretName } from '../credentials/credential.types.js'
+import type { PolicyTable } from './policy.types.js'
 
 export type { MinterKey }
 
@@ -38,7 +39,12 @@ export type CredentialInjection =
 export interface ProviderDefinition {
   key: ProviderKey
   baseUrl: string
-  defaultTtlFloorSec: number
+  /**
+   * The cache policy, first match wins; the last row has no match and is the
+   * provider's default. `TTL_FLOOR_<KEY>` overrides the default row's TTL only.
+   */
+  policies: PolicyTable
+  /** TTL of a stored 404/410 for rows that state no negative TTL. */
   errorTtlSec: number
   /** Secrets injected server-side. Absent for anonymous providers. */
   credentials?: CredentialInjection[]
@@ -105,12 +111,11 @@ export type AnonymousProvider = ProviderDefinition & { credentials?: undefined }
 export type RegisteredProvider = CredentialedProvider | AnonymousProvider
 
 /**
- * A provider definition resolved against runtime configuration.
+ * A provider definition resolved against runtime configuration: the same shape,
+ * with a `TTL_FLOOR_<KEY>` override already applied to the default policy row.
  *
  * Deliberately carries no secret values: the proxy reads them from the secret
  * registry at the moment of use, so plaintext never rides along in a
  * per-request object that gets logged, serialized or attached to an exception.
  */
-export interface ResolvedProvider extends ProviderDefinition {
-  ttlFloorSec: number
-}
+export type ResolvedProvider = ProviderDefinition

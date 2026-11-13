@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common'
 import { Redis } from 'ioredis'
+import RedisMock from 'ioredis-mock'
 import { CachedEntry } from '../proxy/proxy.models.js'
 import { RedisCacheService } from './redis-cache.service.js'
 
@@ -76,13 +77,14 @@ async function captureLogs(run: () => Promise<void>): Promise<string[]> {
   return emitted
 }
 
-const KEY = 'mapx:v2:0123456789abcdef'
+const KEY = 'mapx:v3:0123456789abcdef'
 
 const ENTRY: CachedEntry = {
   status: 200,
   headers: { 'content-type': 'application/json' },
   body: Buffer.from('{"artist":"radiohead"}', 'utf8'),
   storedAt: 1_700_000_000,
+  freshUntil: 1_700_003_600,
   upstreamUrl: 'https://ws.audioscrobbler.com/2.0/?api_key=REDACTED',
   canon: 'GET lastfm /2.0/',
 }
@@ -229,5 +231,57 @@ describe('RedisCacheService', (): void => {
 
       expect(logs.join('\n')).toContain('Redis ping failed')
     })
+  })
+})
+
+describe('RedisCacheService freshness schema (round trip)', (): void => {
+  // A port no other spec's ioredis-mock uses.
+  const redis = new RedisMock({ port: 15_980 }) as unknown as Redis
+  const service = new RedisCacheService(redis)
+
+  afterEach(async (): Promise<void> => {
+    await redis.flushall()
+  })
+
+  afterAll((): void => {
+    redis.disconnect()
+  })
+
+  it('writes freshUntil and expires the key after the TTL plus the stale window', async (): Promise<void> => {
+    await service.set(KEY, ENTRY, 3_600, 604_800)
+
+    const read = await service.get(KEY)
+    expect(read?.freshUntil).toBe(ENTRY.freshUntil)
+    const ttl = await redis.ttl(KEY)
+    expect(ttl).toBeGreaterThan(3_600 + 604_800 - 5)
+    expect(ttl).toBeLessThanOrEqual(3_600 + 604_800)
+  })
+
+  it('expires a key with no stale window after the TTL alone', async (): Promise<void> => {
+    await service.set(KEY, ENTRY, 60)
+
+    expect(await redis.ttl(KEY)).toBeLessThanOrEqual(60)
+  })
+
+  it.each([
+    ['missing', undefined],
+    ['unparsable', 'soon'],
+    ['empty', ''],
+  ])('reads a %s freshUntil as already stale (0)', async (_label, value): Promise<void> => {
+    await service.set(KEY, ENTRY, 60)
+    if (value === undefined) {
+      await redis.hdel(KEY, 'freshUntil')
+    } else {
+      await redis.hset(KEY, 'freshUntil', value)
+    }
+
+    expect((await service.get(KEY))?.freshUntil).toBe(0)
+  })
+
+  it('reads a corrupt storedAt as 0, never NaN', async (): Promise<void> => {
+    await service.set(KEY, ENTRY, 60)
+    await redis.hset(KEY, 'storedAt', 'yesterday')
+
+    expect((await service.get(KEY))?.storedAt).toBe(0)
   })
 })

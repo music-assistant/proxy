@@ -10,6 +10,7 @@ import type {
 import { SECRETS } from '../credentials/credential-catalog.js'
 import type { SecretDefinition, SecretName } from '../credentials/credential.types.js'
 import { type MinterDefinition, MINTERS, minterSecrets } from '../minting/minter-definitions.js'
+import type { PolicyRow, PolicyTable } from '../providers/policy.types.js'
 import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
 
 /**
@@ -139,9 +140,22 @@ export function credentialsConfigured(
 }
 
 /**
+ * Replaces the TTL of a table's default (last) row, leaving the rest alone.
+ * @param policies - The table.
+ * @param ttlSec - The default row's new TTL.
+ * @returns A new table.
+ */
+export function withDefaultTtl(policies: PolicyTable, ttlSec: number): PolicyTable {
+  const rows = [...policies]
+  const last = rows.pop() as PolicyRow
+  return [...rows, { ...last, ttlSec }]
+}
+
+/**
  * Resolves provider definitions against runtime configuration:
  * - validates the requested provider is allow-listed
- * - applies per-provider TTL floor overrides from TTL_FLOOR_<UPPER> env vars
+ * - applies TTL_FLOOR_<UPPER> to the TTL of the default (last) policy row only,
+ *   so one variable cannot flatten the per-path rows
  * - fails closed when a declared credential has no configured secret
  *
  * The resolved provider carries no secret values. The proxy reads them from
@@ -187,16 +201,11 @@ export class ProviderConfigService {
       return undefined
     }
 
-    const ttlFloorOverride = this.configService.get<string>(`TTL_FLOOR_${key.toUpperCase()}`)
-    const ttlFloorSec =
-      ttlFloorOverride !== undefined && ttlFloorOverride !== ''
-        ? Number(ttlFloorOverride)
-        : definition.defaultTtlFloorSec
-
-    return {
-      ...definition,
-      ttlFloorSec,
+    const ttlOverride = this.configService.get<string>(`TTL_FLOOR_${key.toUpperCase()}`)
+    if (ttlOverride === undefined || ttlOverride === '') {
+      return definition
     }
+    return { ...definition, policies: withDefaultTtl(definition.policies, Number(ttlOverride)) }
   }
 
   /**

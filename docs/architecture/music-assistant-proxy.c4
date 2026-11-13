@@ -130,7 +130,7 @@ model {
       }
 
       cacheKeyService = component 'CacheKeyService' {
-        description 'Canonicalizes provider+method+path+sorted query+Accept headers into a sha256 mapx:v1: key'
+        description 'Canonicalizes provider+method+path+sorted query+Accept headers into a sha256 mapx:v3: key; the policy row decides TTL, mode and stale window'
         technology 'NestJS Service'
         icon https://icons.terrastruct.com/essentials%2F071-data.svg
       }

@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common'
 interface ProviderCounters {
   cacheHit: number
   cacheMiss: number
+  cacheStale: number
   coalesced: number
   upstreamError: number
   rejected: number
@@ -54,6 +55,7 @@ export class MetricsService {
     return {
       cacheHit: 0,
       cacheMiss: 0,
+      cacheStale: 0,
       coalesced: 0,
       upstreamError: 0,
       rejected: 0,
@@ -75,6 +77,14 @@ export class MetricsService {
    */
   cacheHit(provider: string): void {
     this.bump(provider, 'cacheHit')
+  }
+
+  /**
+   * Records a stale fallback served in place of an upstream answer.
+   * @param provider - The provider key.
+   */
+  cacheStale(provider: string): void {
+    this.bump(provider, 'cacheStale')
   }
 
   /**

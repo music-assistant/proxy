@@ -185,14 +185,14 @@ describe('cache-key canonicalization', (): void => {
     expect(lrclib.key).not.toBe(itunes.key)
   })
 
-  it('namespaces the key with the mapx:v2: prefix', (): void => {
+  it('namespaces the key with the mapx:v3: prefix', (): void => {
     const { key } = service.build({
       provider: 'lrclib',
       method: 'GET',
       path: '/api/get',
       query: 'q=1',
     })
-    expect(key.startsWith('mapx:v2:')).toBe(true)
+    expect(key.startsWith('mapx:v3:')).toBe(true)
   })
 
   it('D2: hashes a leading-slash path and its plain form to one key', (): void => {
@@ -221,7 +221,7 @@ describe('cache-key canonicalization', (): void => {
     const canon = 'lrclib\nGET\n/api/get\nq=1\naccept=;accept-language='
     const key = cacheKeyFromCanon(canon)
     expect(key).toBe(cacheKeyFromCanon(canon))
-    expect(key).toMatch(/^mapx:v2:[0-9a-f]{64}$/)
+    expect(key).toMatch(/^mapx:v3:[0-9a-f]{64}$/)
   })
 })
 

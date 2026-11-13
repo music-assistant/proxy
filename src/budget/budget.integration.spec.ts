@@ -13,6 +13,12 @@ setupTestEnv()
 
 const DAY = 86_400
 
+/**
+ * What a miss costs on the providers these specs use (lrclib and itunes): their
+ * policy rows charge 1 point, before the reputation ramp.
+ */
+const MISS_COST = 1
+
 /** A promise with its resolver, to hold one side of a race until the other arrives. */
 interface Gate {
   promise: Promise<void>
@@ -193,7 +199,7 @@ describe('Budget through the proxy', (): void => {
 
     expect(res.status).toBe(200)
     expect(res.headers['x-cache']).toBe('MISS')
-    expect(await spent(client)).toBe(2)
+    expect(await spent(client)).toBe(MISS_COST)
   })
 
   it('charges a HEAD miss, which reaches the upstream too', async (): Promise<void> => {
@@ -203,7 +209,7 @@ describe('Budget through the proxy', (): void => {
 
     expect(res.status).toBe(200)
     expect(res.headers['x-cache']).toBe('MISS')
-    expect(await spent(client)).toBe(2)
+    expect(await spent(client)).toBe(MISS_COST)
   })
 
   it('does not charge a cache hit, nor ask the budget limiters about it', async (): Promise<void> => {
@@ -223,7 +229,7 @@ describe('Budget through the proxy', (): void => {
 
     expect(hit.headers['x-cache']).toBe('HIT')
     expect(consults).toBe(0)
-    expect(await spent(client)).toBe(2)
+    expect(await spent(client)).toBe(MISS_COST)
   })
 
   it('serves a hit to a client whose budget is exhausted', async (): Promise<void> => {
@@ -256,7 +262,7 @@ describe('Budget through the proxy', (): void => {
       expect(res.headers['x-cache']).toBe('MISS')
     }
     expect(upstream.calls).toBe(1)
-    expect(await Promise.all(clients.map(spent))).toEqual([2, 0, 0, 0])
+    expect(await Promise.all(clients.map(spent))).toEqual([MISS_COST, 0, 0, 0])
   })
 
   it('applies the reputation ramp to a new key', async (): Promise<void> => {
@@ -266,8 +272,8 @@ describe('Budget through the proxy', (): void => {
     await getAs(fresh, freshPath(), 3600)
     await getAs(middling, freshPath(), 2 * DAY)
 
-    expect(await spent(fresh)).toBe(8)
-    expect(await spent(middling)).toBe(4)
+    expect(await spent(fresh)).toBe(4 * MISS_COST)
+    expect(await spent(middling)).toBe(2 * MISS_COST)
   })
 
   it('answers an exhausted budget with 429, its own Retry-After and no upstream call', async (): Promise<void> => {
@@ -300,7 +306,7 @@ describe('Budget through the proxy', (): void => {
     await getAs(broke, freshPath())
 
     const after = lrclib()
-    expect(after.budgetPointsCharged).toBe(before.budgetPointsCharged + 2)
+    expect(after.budgetPointsCharged).toBe(before.budgetPointsCharged + MISS_COST)
     expect(after.budgetRejected).toBe(before.budgetRejected + 1)
     expect(JSON.stringify(metrics.snapshot())).not.toContain(broke)
   })
@@ -325,7 +331,7 @@ describe('Budget through the proxy', (): void => {
     expect(refused.status).toBe(429)
     expect(served.status).toBe(200)
     expect(served.body).toEqual({ ok: true })
-    expect(await spent(paying)).toBe(2)
+    expect(await spent(paying)).toBe(MISS_COST)
     expect(upstream.calls).toBe(1)
   })
 
@@ -359,7 +365,7 @@ describe('Budget through the proxy', (): void => {
 
     expect(res.status).toBe(500)
     expect(upstream.calls).toBe(1)
-    expect(await spent(client)).toBe(2)
+    expect(await spent(client)).toBe(MISS_COST)
   })
 
   it('charges a Range request, which always reaches the upstream', async (): Promise<void> => {
@@ -369,7 +375,7 @@ describe('Budget through the proxy', (): void => {
 
     expect(res.headers['x-cache']).toBe('BYPASS')
     expect(upstream.calls).toBe(1)
-    expect(await spent(client)).toBe(2)
+    expect(await spent(client)).toBe(MISS_COST)
   })
 
   it('refuses a Range request from an exhausted client before the fetch', async (): Promise<void> => {

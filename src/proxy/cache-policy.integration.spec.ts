@@ -1,0 +1,534 @@
+import { type INestApplication, ServiceUnavailableException } from '@nestjs/common'
+import type RedisMock from 'ioredis-mock'
+import request from 'supertest'
+import { createTestApp } from '../../test/app-factory.js'
+import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
+import { setupTestEnv } from '../../test/setup-env.js'
+import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
+import { BUDGET_LIMITERS, type BudgetLimiters } from '../budget/budget-limiters.js'
+import { MetricsService } from '../metrics/metrics.service.js'
+import type { CachedEntry, ProxyResult } from './proxy.models.js'
+import { ProxyService } from './proxy.service.js'
+import { RedisCacheService } from '../redis/redis-cache.service.js'
+import type { FetchFn } from './upstream-client.js'
+
+setupTestEnv()
+
+const HOUR = 3_600
+const DAY = 86_400
+/** LRCLIB's default row: fresh for two weeks. */
+const LRCLIB_TTL = 14 * DAY
+
+interface Reply {
+  status: number
+  body?: string
+  headers?: Record<string, string>
+  /** The fetch rejects, as on a connection failure. */
+  fails?: boolean
+  /** The final URL after redirects, as `Response.url` reports it. */
+  url?: string
+}
+
+/** An upstream answering from a script, one reply per call, the last repeating. */
+class ScriptedUpstream {
+  calls = 0
+  private script: Reply[] = []
+
+  /**
+   * Sets the replies.
+   * @param replies - In call order; the last one repeats.
+   */
+  answer(...replies: Reply[]): void {
+    this.script = replies
+    this.calls = 0
+  }
+
+  readonly fetch: FetchFn = async (): Promise<Response> => {
+    const reply = this.script[Math.min(this.calls, this.script.length - 1)] ?? { status: 200 }
+    this.calls += 1
+    if (reply.fails === true) {
+      throw new TypeError('fetch failed')
+    }
+    const response = new Response(reply.body ?? '{}', {
+      status: reply.status,
+      headers: { 'content-type': 'application/json', ...reply.headers },
+    })
+    if (reply.url !== undefined) {
+      Object.defineProperty(response, 'url', { value: reply.url })
+    }
+    return response
+  }
+}
+
+describe('cache policy through the proxy', (): void => {
+  let app: INestApplication
+  let redis: InstanceType<typeof RedisMock>
+  let proxy: ProxyService
+  const upstream = new ScriptedUpstream()
+  let clock = Date.now()
+  let pathSeq = 0
+
+  beforeAll(async (): Promise<void> => {
+    ;({ app, redis } = await createTestApp({ upstreamFetch: upstream.fetch }))
+    proxy = app.get(ProxyService)
+    proxy.now = (): number => clock
+  })
+
+  afterAll(async (): Promise<void> => {
+    proxy.now = (): number => Date.now()
+    if (app) await app.close()
+  })
+
+  beforeEach(async (): Promise<void> => {
+    await redis.flushall()
+    clock = Date.now()
+    // Cool-downs are per provider and outlive a test; start each one without.
+    ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    upstream.answer({ status: 200, body: '{"v":1}' })
+  })
+
+  const api = (): ReturnType<typeof authedRequest> => authedRequest(app)
+  const lrclib = (): string => `/v1/lrclib/api/get?track=${(pathSeq += 1)}`
+  const apple = (): string => `/v1/applemusic/v1/catalog/us/albums/${(pathSeq += 1)}`
+  const advance = (seconds: number): void => {
+    clock += seconds * 1000
+  }
+  const stale = (): number =>
+    (app.get(MetricsService).snapshot() as { totals: { cacheStale: number } }).totals.cacheStale
+
+  describe('fixed rows', (): void => {
+    it('stores an Apple Music catalog answer for its row TTL despite private, no-store', async (): Promise<void> => {
+      upstream.answer({
+        status: 200,
+        body: '{"album":1}',
+        headers: { 'cache-control': 'private, no-store', expires: '0' },
+      })
+      const path = apple()
+
+      const miss = await api().get(path)
+      const hit = await api().get(path)
+
+      expect(miss.headers['x-cache']).toBe('MISS')
+      expect(miss.headers['cache-control']).toBe(`private, max-age=${DAY}`)
+      expect(miss.headers['age']).toBeUndefined()
+      expect(hit.headers['x-cache']).toBe('HIT')
+      expect(hit.headers['cache-control']).toBe(`private, max-age=${DAY}`)
+      expect(upstream.calls).toBe(1)
+      const [key] = await redis.keys('mapx:v3:*')
+      const ttl = await redis.ttl(key)
+      // Fresh for a day, then kept a week as a stale fallback.
+      expect(ttl).toBeGreaterThan(DAY + 7 * DAY - 5)
+      expect(ttl).toBeLessThanOrEqual(DAY + 7 * DAY)
+    })
+
+    it('still honours no-store on a floor row', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{}', headers: { 'cache-control': 'no-store' } })
+
+      const res = await api().get(lrclib())
+
+      expect(res.headers['x-cache']).toBe('MISS')
+      expect(res.headers['cache-control']).toBe('no-store')
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+    })
+  })
+
+  describe('stale-if-error', (): void => {
+    it('serves an expired entry as STALE when the upstream fails, with Age past max-age', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 503, body: '{"error":"down"}', headers: { 'retry-after': '5' } })
+      const before = stale()
+
+      const res = await api().get(path)
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ v: 1 })
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.headers['cache-control']).toBe(`private, max-age=${LRCLIB_TTL}`)
+      expect(Number(res.headers['age'])).toBeGreaterThan(LRCLIB_TTL)
+      expect(res.headers['retry-after']).toBeUndefined()
+      expect(res.headers['warning']).toBeUndefined()
+      expect(stale()).toBe(before + 1)
+    })
+
+    it('replaces an expired entry when the upstream answers again', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      const res = await api().get(path)
+      const again = await api().get(path)
+
+      expect(res.headers['x-cache']).toBe('MISS')
+      expect(res.body).toEqual({ v: 2 })
+      expect(again.headers['x-cache']).toBe('HIT')
+      expect(again.body).toEqual({ v: 2 })
+    })
+
+    it('replaces an expired entry with a negative one on a 404', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 404, body: '{"error":"gone"}' })
+
+      const res = await api().get(path)
+      const again = await api().get(path)
+
+      expect(res.status).toBe(404)
+      expect(again.status).toBe(404)
+      expect(again.headers['x-cache']).toBe('HIT')
+      // A negative entry has no stale window: it expires with its TTL.
+      const [key] = await redis.keys('mapx:v3:*')
+      const ttl = await redis.ttl(key)
+      expect(ttl).toBeGreaterThan(0)
+      expect(ttl).toBeLessThanOrEqual(60)
+    })
+
+    it('answers the upstream error once the entry is gone (past its stale window)', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      // What the hard expiry does in real Redis at TTL + stale window.
+      await redis.flushall()
+      upstream.answer({ status: 503, body: '{}' })
+
+      const res = await api().get(path)
+
+      expect(res.status).toBe(503)
+      expect(res.headers['x-cache']).toBe('MISS')
+      expect(res.headers['cache-control']).toBe('no-store')
+    })
+
+    it('serves STALE in place of the credential-state 502, with nothing from the upstream', async (): Promise<void> => {
+      const path = apple()
+      await api().get(path).expect(200)
+      advance(DAY + HOUR)
+      upstream.answer({
+        status: 401,
+        body: '{"error":"key revoked for team X"}',
+        headers: { 'x-apple-detail': 'revoked' },
+      })
+
+      const res = await api().get(path)
+
+      expect(res.status).toBe(200)
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.text).toBe('{"v":1}')
+      expect(res.headers['x-apple-detail']).toBeUndefined()
+    })
+
+    it('serves STALE on a 429, and keeps serving it without asking during the cool-down', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '120' } })
+
+      const first = await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const cooling = await api().get(path)
+      advance(121)
+      const after = await api().get(path)
+
+      expect(first.headers['x-cache']).toBe('STALE')
+      expect(first.headers['retry-after']).toBeUndefined()
+      expect(cooling.headers['x-cache']).toBe('STALE')
+      // During the cool-down the upstream was not asked at all.
+      expect(upstream.calls).toBe(1)
+      expect(after.headers['x-cache']).toBe('MISS')
+      expect(after.body).toEqual({ v: 2 })
+    })
+
+    it('caps the cool-down at five minutes', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '86400' } })
+      await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":3}' })
+
+      advance(299)
+      const cooling = await api().get(path)
+      advance(2)
+      const res = await api().get(path)
+
+      expect(cooling.headers['x-cache']).toBe('STALE')
+      expect(res.headers['x-cache']).toBe('MISS')
+    })
+
+    it('serves STALE when the upstream cannot be reached at all', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 0, fails: true })
+
+      const res = await api().get(path)
+      upstream.answer({ status: 0, fails: true })
+      const gone = await api().get(lrclib())
+
+      expect(res.status).toBe(200)
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.body).toEqual({ v: 1 })
+      expect(gone.status).toBe(502)
+    })
+
+    it('treats an entry without freshUntil (written before v3 fields) as stale', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      const [key] = await redis.keys('mapx:v3:*')
+      await redis.hdel(key, 'freshUntil')
+      upstream.answer({ status: 503, body: '{}' })
+
+      const fallback = await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const refreshed = await api().get(path)
+
+      expect(fallback.headers['x-cache']).toBe('STALE')
+      expect(fallback.body).toEqual({ v: 1 })
+      expect(refreshed.headers['x-cache']).toBe('MISS')
+      expect(refreshed.body).toEqual({ v: 2 })
+    })
+
+    it('takes a cool-down from a Retry-After date', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      const at = new Date(clock + 60_000).toUTCString()
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': at } })
+      await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      advance(50)
+      const cooling = await api().get(path)
+      advance(11)
+      const after = await api().get(path)
+
+      expect(cooling.headers['x-cache']).toBe('STALE')
+      expect(after.headers['x-cache']).toBe('MISS')
+    })
+
+    it('starts no cool-down from a missing, zero or unparsable Retry-After', async (): Promise<void> => {
+      for (const headers of [
+        {} as Record<string, string>,
+        { 'retry-after': '0' },
+        { 'retry-after': 'soon' },
+      ]) {
+        const path = lrclib()
+        await api().get(path).expect(200)
+        advance(LRCLIB_TTL + HOUR)
+        upstream.answer({ status: 429, body: '{}', headers })
+        await api().get(path)
+        upstream.answer({ status: 200, body: '{"v":2}' })
+
+        const next = await api().get(path)
+
+        expect(next.headers['x-cache']).toBe('MISS')
+      }
+    })
+
+    it('ignores a Retry-After from a redirect target on another origin', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({
+        status: 429,
+        body: '{}',
+        headers: { 'retry-after': '300' },
+        url: 'https://elsewhere.example/limited',
+      })
+      const first = await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      const next = await api().get(path)
+
+      expect(first.headers['x-cache']).toBe('STALE')
+      expect(next.headers['x-cache']).toBe('MISS')
+    })
+
+    it('cools a credentialed provider down for whole minutes only', async (): Promise<void> => {
+      const path = apple()
+      await api().get(path).expect(200)
+      advance(DAY + HOUR)
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
+      await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      // Seven seconds would be the key's exact quota state; a minute is not.
+      advance(59)
+      const cooling = await api().get(path)
+      advance(2)
+      const after = await api().get(path)
+
+      expect(cooling.headers['x-cache']).toBe('STALE')
+      expect(after.headers['x-cache']).toBe('MISS')
+    })
+
+    it('keeps a cool-down to the provider that asked for it', async (): Promise<void> => {
+      const lyrics = lrclib()
+      const album = apple()
+      await api().get(lyrics).expect(200)
+      await api().get(album).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '120' } })
+      await api().get(lyrics)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      const other = await api().get(album)
+
+      expect(other.headers['x-cache']).toBe('MISS')
+    })
+
+    it('sets the hard expiry from the row stale window', async (): Promise<void> => {
+      await api().get('/v1/theaudiodb/api/v2/json/search/artist/coldplay').expect(200)
+
+      const [key] = await redis.keys('mapx:v3:*')
+      const ttl = await redis.ttl(key)
+
+      // Search rows: fresh a day, kept one more hour as a fallback.
+      expect(ttl).toBeGreaterThan(DAY + HOUR - 5)
+      expect(ttl).toBeLessThanOrEqual(DAY + HOUR)
+    })
+
+    it('answers a HEAD from a stale entry like a hit, with its length', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 503, body: '{}' })
+
+      const res = await api().head(path)
+
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.headers['content-length']).toBe(String('{"v":1}'.length))
+    })
+  })
+
+  describe('budget', (): void => {
+    const client = `cache-policy-${Math.random().toString(36).slice(2)}`
+    const asClient = (path: string): request.Test =>
+      request(app.getHttpServer() as Parameters<typeof request>[0])
+        .get(path)
+        .set('Authorization', bearer(mintTestToken({ clientId: client })))
+
+    beforeEach(async (): Promise<void> => {
+      const limiters = app.get<BudgetLimiters>(BUDGET_LIMITERS)
+      await limiters.burst.block(client, 600)
+      await limiters.sustained.block(client, 600)
+    })
+
+    it('serves STALE to an exhausted caller when a fallback exists', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 200, body: '{"v":9}' })
+      const calls = upstream.calls
+
+      const res = await asClient(path)
+
+      expect(res.status).toBe(200)
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.body).toEqual({ v: 1 })
+      expect(upstream.calls).toBe(calls)
+    })
+
+    it('serves STALE when every flight it joined was led by a refused client', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      const [key] = await redis.keys('mapx:v3:*')
+      const entry = (await app.get(RedisCacheService).get(key)) as CachedEntry
+      advance(LRCLIB_TTL + HOUR)
+      // Every flight this caller joins is someone else's, and is refused.
+      const internals = proxy as unknown as {
+        singleFlight: { run: (...args: unknown[]) => Promise<ProxyResult> }
+        leaderPays: (
+          key: string,
+          request: unknown,
+          onJoin: () => void,
+          load: () => Promise<ProxyResult>,
+          stale?: CachedEntry,
+        ) => Promise<ProxyResult>
+      }
+      const original = internals.singleFlight.run
+      internals.singleFlight.run = async (): Promise<ProxyResult> => {
+        throw new BudgetExhaustedException(60)
+      }
+      const request = { provider: 'lrclib', method: 'GET', safePath: 'x', policy: { missCost: 1 } }
+      const noLoad = async (): Promise<ProxyResult> => {
+        throw new Error('never loads')
+      }
+      try {
+        const served = await internals.leaderPays('k', request, () => {}, noLoad, entry)
+        const refused = internals.leaderPays('k', request, () => {}, noLoad)
+
+        expect(served.cache).toBe('STALE')
+        await expect(refused).rejects.toThrow(ServiceUnavailableException)
+      } finally {
+        internals.singleFlight.run = original
+      }
+    })
+
+    it('answers 429 to an exhausted caller without one', async (): Promise<void> => {
+      const res = await asClient(lrclib())
+
+      expect(res.status).toBe(429)
+      expect(res.headers['cache-control']).toBe('no-store')
+    })
+  })
+
+  describe('miss cost', (): void => {
+    let seq = 0
+    const spender = (): string =>
+      `cache-policy-cost-${(seq += 1)}-${Math.random().toString(36).slice(2)}`
+    const getAs = (client: string, path: string): request.Test =>
+      request(app.getHttpServer() as Parameters<typeof request>[0])
+        .get(path)
+        .set('Authorization', bearer(mintTestToken({ clientId: client })))
+    const spent = async (client: string): Promise<number> =>
+      (await app.get<BudgetLimiters>(BUDGET_LIMITERS).sustained.get(client))?.consumedPoints ?? 0
+
+    it.each([
+      ['lrclib', (): string => lrclib(), 1],
+      ['applemusic', (): string => apple(), 2],
+      ['lastfm', (): string => `/v1/lastfm/2.0/?method=artist.getInfo&artist=${(pathSeq += 1)}`, 5],
+    ] as const)(
+      'charges a %s miss its row cost, and a hit nothing',
+      async (_name, path, cost): Promise<void> => {
+        const client = spender()
+        const target = path()
+
+        await getAs(client, target).expect(200)
+        const afterMiss = await spent(client)
+        await getAs(client, target).expect(200)
+
+        expect(afterMiss).toBe(cost)
+        expect(await spent(client)).toBe(cost)
+      },
+    )
+  })
+
+  describe('response headers', (): void => {
+    it('marks a bypassed Range answer no-store', async (): Promise<void> => {
+      upstream.answer({ status: 206, body: '{}' })
+
+      const res = await api().get('/v1/itunes/preview/1.mp3').set('Range', 'bytes=0-1')
+
+      expect(res.headers['x-cache']).toBe('BYPASS')
+      expect(res.headers['cache-control']).toBe('no-store')
+    })
+
+    it('marks a refusal no-store', async (): Promise<void> => {
+      const res = await api().get('/v1/nope/x')
+
+      expect(res.status).toBe(404)
+      expect(res.headers['cache-control']).toBe('no-store')
+    })
+
+    it('marks an upstream error that is not stored no-store', async (): Promise<void> => {
+      upstream.answer({ status: 500, body: '{}' })
+
+      const res = await api().get(lrclib())
+
+      expect(res.status).toBe(500)
+      expect(res.headers['cache-control']).toBe('no-store')
+    })
+  })
+})
