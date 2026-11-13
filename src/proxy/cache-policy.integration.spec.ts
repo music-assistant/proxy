@@ -169,9 +169,10 @@ describe('cache policy through the proxy', (): void => {
       const afterRefresh = charged('lrclib')
       const again = await api().get(path)
 
-      // Refreshing an expired entry is a miss like any other: charged once,
+      // Refreshing an expired entry is a miss like any other: charged exactly
+      // once (lrclib costs 1 point, and the test client is past the ramp),
       // and the hit that follows is free.
-      expect(afterRefresh).toBeGreaterThan(before)
+      expect(afterRefresh).toBe(before + 1)
       expect(charged('lrclib')).toBe(afterRefresh)
       expect(res.headers['x-cache']).toBe('MISS')
       expect(res.body).toEqual({ v: 2 })
