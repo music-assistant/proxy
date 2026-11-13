@@ -5,7 +5,11 @@ import {
   isProviderKey,
   PROVIDER_KEYS,
   PROVIDERS,
+  TIDAL_PLAYLIST_PREFIX,
+  TIDAL_PLAYLIST_ROW,
+  withTidalPlaylists,
 } from './provider-registry.js'
+import { resolvePolicy, staleWindowOf } from './policy.types.js'
 import { ProviderDefinition, ProviderKey } from './provider.types.js'
 
 /**
@@ -27,6 +31,8 @@ const UNION_KEYS: Record<ProviderKey, true> = {
   lastfm: true,
   acoustid: true,
   qobuz: true,
+  spotify: true,
+  tidal: true,
 }
 
 describe('PROVIDERS', (): void => {
@@ -239,5 +245,216 @@ describe('isPathAllowed', (): void => {
     }
     expect(isPathAllowed(definition, '/api/admin/purge')).toBe(false)
     expect(isPathAllowed(definition, '/api/search')).toBe(true)
+  })
+})
+
+describe('spotify and tidal', (): void => {
+  /**
+   * Canonicalizes, then asks the allowlist, as the proxy does.
+   * @param definition - The provider.
+   * @param raw - The path as the client sent it.
+   * @returns Whether it is served; false when canonicalization refuses it.
+   */
+  const served = (definition: ProviderDefinition, raw: string): boolean => {
+    const canonical = canonicalizePath(raw)
+    return canonical.ok && isPathAllowed(definition, canonical.path)
+  }
+
+  it.each([
+    '/v1/albums/4aawyAB9vmqN3uQ7FjRGTy',
+    // A multi-get, `/v1/albums?ids=a,b`: the query is not part of the path.
+    '/v1/albums',
+    '/v1/artists/0OdUWJ0sBjDrqHygGUXeCF/top-tracks',
+    '/v1/tracks/11dFghVXANMlKmJXsNCbNl',
+    '/v1/search',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items',
+  ])('serves the spotify catalog path %s', (path: string): void => {
+    expect(served(PROVIDERS.spotify, path)).toBe(true)
+  })
+
+  it.each([
+    '/v1/me',
+    '/v1/me/tracks',
+    '/v1/me/player/currently-playing',
+    '/v1/users/someone/playlists',
+    '/v1/browse/new-releases',
+    '/v1/shows/38bS44xjbVVZ3No3ByF1dJ',
+    '/v1/audiobooks/7iHfbu1YPACw6oZPAFJtqe',
+    '/v1/playlists',
+    '/V1/ME/tracks',
+    '/v1/%6De/tracks',
+    '/v1/albums/../me/tracks',
+    '/v1/albums%2F..%2Fme/tracks',
+  ])('refuses the per-user or unlisted spotify path %s', (path: string): void => {
+    expect(served(PROVIDERS.spotify, path)).toBe(false)
+  })
+
+  it.each([
+    '/v2/albums/251380836',
+    '/v2/artists/1566',
+    '/v2/tracks',
+    '/v2/searchResults/radiohead',
+    '/v2/searchSuggestions/radio',
+  ])('serves the tidal catalog path %s', (path: string): void => {
+    expect(served(PROVIDERS.tidal, path)).toBe(true)
+  })
+
+  it.each([
+    '/v2/playlists/0b6c2a3f',
+    '/v2/userCollections/1',
+    '/v2/users/me',
+    '/v2/albums/../users/me',
+  ])('refuses the tidal path %s while playlists are off', (path: string): void => {
+    expect(served(PROVIDERS.tidal, path)).toBe(false)
+  })
+
+  it('adds the playlist path and row only through withTidalPlaylists', (): void => {
+    const withPlaylists = withTidalPlaylists(PROVIDERS.tidal)
+
+    expect(served(withPlaylists, '/v2/playlists/0b6c2a3f')).toBe(true)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlists/0b6c2a3f', '').id).toBe(
+      'tidal.playlist',
+    )
+    // Still the last row, and the shared registry is untouched.
+    expect(withPlaylists.policies.slice(-1)[0]).toBe(PROVIDERS.tidal.policies.slice(-1)[0])
+    expect(withPlaylists.policies.slice(-1)[0]?.match).toBeUndefined()
+    expect(PROVIDERS.tidal.allowedPathPrefixes).not.toContain(TIDAL_PLAYLIST_PREFIX)
+    expect(PROVIDERS.tidal.policies.map((row) => row.id)).not.toContain('tidal.playlist')
+  })
+
+  it.each([
+    ['spotify', '/v1/search', 'q=isrc:USUM71703861&type=track', 'spotify.search.code'],
+    ['spotify', '/v1/search', 'q=UPC:00602547924223&type=album', 'spotify.search.code'],
+    ['spotify', '/v1/search', 'q=radiohead&type=artist', 'spotify.search'],
+    // The last q wins, as it does for Spotify.
+    ['spotify', '/v1/search', 'q=isrc:USUM71703861&q=radiohead', 'spotify.search'],
+    // The code filter buys the week only on search.
+    ['spotify', '/v1/albums/x', 'q=isrc:USUM71703861', 'spotify.catalog'],
+    ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M', '', 'spotify.playlist.head'],
+    [
+      'spotify',
+      '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/',
+      'fields=snapshot_id',
+      'spotify.playlist.head',
+    ],
+    [
+      'spotify',
+      '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/tracks',
+      'offset=100',
+      'spotify.playlist.page',
+    ],
+    ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items', '', 'spotify.playlist.page'],
+    ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/images', '', 'spotify.catalog'],
+    ['spotify', '/v1/albums/4aawyAB9vmqN3uQ7FjRGTy', '', 'spotify.catalog'],
+    ['spotify', '/v1/artists/x/albums', 'limit=50', 'spotify.catalog'],
+    ['tidal', '/v2/searchResults/radiohead', 'countryCode=US', 'tidal.search'],
+    ['tidal', '/v2/searchSuggestions/radio', 'countryCode=US', 'tidal.search'],
+    ['tidal', '/v2/tracks', 'countryCode=US&filter[isrc]=USUM71703861', 'tidal.lookup.code'],
+    ['tidal', '/v2/albums', 'countryCode=US&filter[barcodeId]=00602547924223', 'tidal.lookup.code'],
+    // A code filter on any other path does not buy the week.
+    ['tidal', '/v2/artists', 'filter[isrc]=USUM71703861', 'tidal.catalog'],
+    ['tidal', '/v2/albums/251380836', 'countryCode=US&include=items', 'tidal.catalog'],
+  ])('resolves %s %s?%s to %s', (provider, path, query, expected): void => {
+    const definition = PROVIDERS[provider as ProviderKey]
+    expect(resolvePolicy(definition.policies, path, query).id).toBe(expected)
+  })
+
+  it('states the plan rows: fixed, cost 2, and the TTLs, negatives and stale windows', (): void => {
+    const rows = [...PROVIDERS.spotify.policies, ...PROVIDERS.tidal.policies].map((row) => [
+      row.id,
+      row.ttlSec,
+      row.mode,
+      row.missCost,
+      row.negativeTtlSec,
+      staleWindowOf(row),
+    ])
+    const h = 3600
+    expect(rows).toEqual([
+      ['spotify.search.code', 7 * 24 * h, 'fixed', 2, 600, h],
+      ['spotify.search', 6 * h, 'fixed', 2, 600, h],
+      ['spotify.playlist.head', 600, 'fixed', 2, h, h],
+      ['spotify.playlist.page', 600, 'fixed', 2, h, h],
+      ['spotify.catalog', 6 * h, 'fixed', 2, h, 7 * 24 * h],
+      ['tidal.search', 6 * h, 'fixed', 2, 600, h],
+      ['tidal.lookup.code', 7 * 24 * h, 'fixed', 2, 600, 7 * 24 * h],
+      ['tidal.catalog', 24 * h, 'fixed', 2, h, 7 * 24 * h],
+    ])
+    expect([
+      TIDAL_PLAYLIST_ROW.ttlSec,
+      TIDAL_PLAYLIST_ROW.mode,
+      TIDAL_PLAYLIST_ROW.missCost,
+      TIDAL_PLAYLIST_ROW.negativeTtlSec,
+      staleWindowOf(TIDAL_PLAYLIST_ROW),
+    ]).toEqual([h, 'fixed', 2, 600, h])
+  })
+
+  it('injects only the minted bearer, so no client query or header name is stripped by name', (): void => {
+    expect(PROVIDERS.spotify.credentials).toEqual([{ kind: 'minted-bearer', minter: 'spotify' }])
+    expect(PROVIDERS.tidal.credentials).toEqual([{ kind: 'minted-bearer', minter: 'tidal' }])
+    expect(injectedCredentialNames(PROVIDERS.spotify)).toEqual({ query: [], header: [] })
+  })
+})
+
+describe('allowlist matching at a segment boundary', (): void => {
+  const def = (allowedPathPrefixes: string[]): ProviderDefinition => ({
+    key: 'itunes',
+    baseUrl: 'https://example.test',
+    policies: [{ id: 'itunes.default', ttlSec: 1, mode: 'floor', missCost: 1 }],
+    errorTtlSec: 1,
+    allowedPathPrefixes,
+  })
+
+  it.each([
+    ['/v2/tracks', '/v2/tracks', true],
+    ['/v2/tracks', '/v2/tracks/1', true],
+    ['/v2/tracks', '/v2/trackStatistics/1', false],
+    ['/v2/tracks', '/v2/tracksX', false],
+    ['/v2/searchResults/', '/v2/searchResults/radiohead', true],
+    ['/v2/searchResults/', '/v2/searchResults', false],
+    ['/v2/lookup', '/v2/lookup', true],
+    ['/v2/lookup', '/v2/lookupx', false],
+  ])('prefix %s on %s is %s', (prefix, path, expected): void => {
+    expect(isPathAllowed(def([prefix]), path)).toBe(expected)
+  })
+
+  it.each([
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/tracks',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/images',
+    '/V1/Playlists/37i9dQZF1DXcBWIGoYBM5M/Items',
+  ])('serves the Spotify playlist shape %s', (path): void => {
+    expect(isPathAllowed(PROVIDERS.spotify, path)).toBe(true)
+  })
+
+  it.each([
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/followers',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/followers/contains',
+    '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items/extra',
+    '/v1/playlists/',
+  ])('refuses the Spotify playlist path %s', (path): void => {
+    expect(isPathAllowed(PROVIDERS.spotify, path)).toBe(false)
+  })
+
+  it('declares only anchored, case-insensitive, stateless path patterns', (): void => {
+    for (const definition of Object.values(PROVIDERS)) {
+      for (const pattern of definition.allowedPathPatterns ?? []) {
+        expect(pattern.source.startsWith('^')).toBe(true)
+        expect(pattern.source.endsWith('$')).toBe(true)
+        expect(pattern.ignoreCase).toBe(true)
+        expect(pattern.global || pattern.sticky).toBe(false)
+      }
+    }
+  })
+
+  it('sets snapshotKeyedTtlSec on the Spotify page row only, which the proxy reads for spotify only', (): void => {
+    const keyed = Object.values(PROVIDERS).flatMap((definition) =>
+      definition.policies
+        .filter((row) => row.snapshotKeyedTtlSec !== undefined)
+        .map((row) => row.id),
+    )
+    expect(keyed).toEqual(['spotify.playlist.page'])
   })
 })

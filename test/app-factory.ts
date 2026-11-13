@@ -18,6 +18,7 @@ import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
 import { UPSTREAM_FETCH } from '../src/proxy/upstream-client.js'
 import { MINTERS } from '../src/minting/minter-definitions.js'
+import { MinterRegistry } from '../src/minting/minter.registry.js'
 import { REDIS_CLIENT, STATE_REDIS_CLIENT } from '../src/redis/redis.constants.js'
 
 /** The last ioredis-mock port pair handed out. */
@@ -111,8 +112,26 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   // (case-sensitive), not Express's default.
   const app = moduleRef.createNestApplication(createHttpAdapter(), HTTP_APP_OPTIONS)
   await app.init()
+  await mintersSettled(app.get(MinterRegistry))
 
   return { app, moduleRef, redis, stateRedis, registrations }
+}
+
+/** How long createTestApp waits for the boot-time token exchanges. */
+const MINTERS_SETTLE_MS = 2000
+
+/**
+ * Waits for the boot-time token exchanges, so a spec's first request to spotify
+ * or tidal does not race the first token. Bounded by wall-clock time and
+ * silent: a spec whose fake token endpoint never answers gets its app after
+ * the deadline, and one that fails on purpose settles at once (`no-token`).
+ * @param minters - The app's minter registry.
+ */
+async function mintersSettled(minters: MinterRegistry): Promise<void> {
+  const deadline = Date.now() + MINTERS_SETTLE_MS
+  while (Object.values(minters.states()).includes('refreshing') && Date.now() < deadline) {
+    await new Promise((resolve): void => void setTimeout(resolve, 1))
+  }
 }
 
 /** The token endpoint URLs the minters POST to. */

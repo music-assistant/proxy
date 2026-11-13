@@ -9,6 +9,7 @@ import { LoggerModule } from 'nestjs-pino'
 import type { Options as PinoHttpOptions } from 'pino-http'
 import { validate } from './config/config-validation.js'
 import { CredentialsModule } from './credentials/credentials.module.js'
+import { AppleMusicTokenService } from './credentials/apple-music-token.service.js'
 import {
   DENIED_CLIENT_HEADERS,
   isDeniedClientHeader,
@@ -505,6 +506,7 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
         AuthStateService,
         ConfigService,
         MinterRegistry,
+        AppleMusicTokenService,
       ],
       useFactory: (
         redis: RedisCacheService,
@@ -512,6 +514,7 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
         authState: AuthStateService,
         configService: ConfigService,
         minters: MinterRegistry,
+        appleMusicToken: AppleMusicTokenService,
       ): HealthControllerConfigParams => ({
         version: buildVersionInfo(configService.get<string>('GIT_COMMIT')),
         // Reported, never failing: the heartbeat answers 200 whatever these
@@ -534,6 +537,9 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
             ...Object.fromEntries(
               Object.entries(minters.states()).map(([key, state]) => [`minter.${key}`, state]),
             ),
+            // unconfigured, ok, expiring (under 30 days), expired or unknown
+            // (not a readable JWT). Never the token or its date.
+            appleMusicToken: appleMusicToken.status(),
           }
         },
       }),

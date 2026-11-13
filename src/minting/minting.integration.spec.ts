@@ -1,37 +1,19 @@
 import { type INestApplication, Logger } from '@nestjs/common'
-import { ConfigService } from '@nestjs/config'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
 import { createTestApp, fakeTokenEndpoint } from '../../test/app-factory.js'
 import { authedRequest } from '../../test/auth-helper.js'
 import { setupTestEnv } from '../../test/setup-env.js'
-import { ProviderConfigService } from '../config/provider-config.js'
-import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
 import { MetricsService } from '../metrics/metrics.service.js'
-import type { ResolvedProvider } from '../providers/provider.types.js'
 import type { FetchFn } from '../proxy/upstream-client.js'
 import { UPSTREAM_DECODE_BYTES, UPSTREAM_EXCERPT_CHARS } from '../proxy/proxy.service.js'
 import { MAX_TOKEN_LENGTH } from './token-endpoint.client.js'
 import type { MinterClock } from './client-credentials.minter.js'
 import { ProxyService } from '../proxy/proxy.service.js'
-import { MINTER_CLOCK, MINTERS_IN_USE, MinterRegistry } from './minter.registry.js'
+import { MINTER_CLOCK, MinterRegistry } from './minter.registry.js'
 import { FORCED_REFRESH_MIN_INTERVAL_MS } from './client-credentials.minter.js'
 
 setupTestEnv()
-
-/**
- * The registry has no minted provider until Phase 6 adds spotify and tidal, so
- * this spec resolves `itunes` as one: a Spotify-minted bearer on an otherwise
- * ordinary provider. Everything from resolution on is the production path.
- */
-class MintedItunesConfig extends ProviderConfigService {
-  override get(key: string): ResolvedProvider | undefined {
-    const resolved = super.get(key)
-    return key === 'itunes' && resolved !== undefined
-      ? { ...resolved, credentials: [{ kind: 'minted-bearer', minter: 'spotify' }] }
-      : resolved
-  }
-}
 
 /** A clock that moves only when told to; its timers never fire. */
 class ManualClock implements MinterClock {
@@ -100,7 +82,7 @@ describe('minted app tokens through the proxy', (): void => {
   const logged: string[] = []
   const restoreLogger: Array<() => void> = []
   let pathSeq = 0
-  const freshPath = (): string => `/v1/itunes/lookup?id=${(pathSeq += 1)}`
+  const freshPath = (): string => `/v1/spotify/v1/albums/album${(pathSeq += 1)}`
 
   /**
    * Renders a logger argument the way a log line would carry it, objects
@@ -133,20 +115,7 @@ describe('minted app tokens through the proxy', (): void => {
     ;({ app, redis } = await createTestApp({
       upstreamFetch: upstream.fetch,
       tokenFetch: tokens.fetch,
-      overrides: (builder) =>
-        builder
-          .overrideProvider(MINTER_CLOCK)
-          .useValue(clock)
-          // No registered provider uses a minter until Phase 6 adds spotify
-          // and tidal; this spec does.
-          .overrideProvider(MINTERS_IN_USE)
-          .useValue(['spotify', 'tidal'])
-          .overrideProvider(ProviderConfigService)
-          .useFactory({
-            factory: (config: ConfigService, secrets: CredentialRegistryService) =>
-              new MintedItunesConfig(config, secrets),
-            inject: [ConfigService, CredentialRegistryService],
-          }),
+      overrides: (builder) => builder.overrideProvider(MINTER_CLOCK).useValue(clock),
     }))
     minters = app.get(MinterRegistry)
     await until(() => minters.states().spotify === 'ok' && minters.states().tidal === 'ok')
@@ -380,7 +349,7 @@ describe('minted app tokens through the proxy', (): void => {
             status: 200,
             headers: { 'content-type': 'application/json' },
           })
-    const before = metrics().providers['itunes']?.minterForcedRefresh ?? 0
+    const before = metrics().providers['spotify']?.minterForcedRefresh ?? 0
 
     const res = await api().get(freshPath())
 
@@ -390,7 +359,7 @@ describe('minted app tokens through the proxy', (): void => {
       `Bearer ${minters.current('spotify')}`,
     ])
     expect(minters.current('spotify')).not.toBe(stale)
-    expect(metrics().providers['itunes']?.minterForcedRefresh).toBe(before + 1)
+    expect(metrics().providers['spotify']?.minterForcedRefresh).toBe(before + 1)
   })
 
   it('counts one forced refresh for concurrent 401s on the same token', async (): Promise<void> => {
@@ -403,7 +372,7 @@ describe('minted app tokens through the proxy', (): void => {
             status: 200,
             headers: { 'content-type': 'application/json' },
           })
-    const before = metrics().providers['itunes']?.minterForcedRefresh ?? 0
+    const before = metrics().providers['spotify']?.minterForcedRefresh ?? 0
     const issued = tokens.issued.length
 
     const responses = await Promise.all([
@@ -414,7 +383,7 @@ describe('minted app tokens through the proxy', (): void => {
 
     for (const res of responses) expect(res.status).toBe(200)
     expect(tokens.issued.length).toBe(issued + 1)
-    expect(metrics().providers['itunes']?.minterForcedRefresh).toBe(before + 1)
+    expect(metrics().providers['spotify']?.minterForcedRefresh).toBe(before + 1)
   })
 
   it('answers a second 401 with the proxy-owned 502 and does not cache it', async (): Promise<void> => {
@@ -433,7 +402,7 @@ describe('minted app tokens through the proxy', (): void => {
 
   it('retries with a token another request already minted, without forcing a refresh', async (): Promise<void> => {
     const stale = minters.current('spotify')
-    const forcedBefore = metrics().providers['itunes']?.minterForcedRefresh ?? 0
+    const forcedBefore = metrics().providers['spotify']?.minterForcedRefresh ?? 0
     // While this request waits on its 401, another request's refresh replaces
     // the token. The forced-refresh floor has not passed, so only reusing the
     // newer token can save this request.
@@ -455,7 +424,7 @@ describe('minted app tokens through the proxy', (): void => {
       `Bearer ${stale}`,
       `Bearer ${minters.current('spotify')}`,
     ])
-    expect(metrics().providers['itunes']?.minterForcedRefresh ?? 0).toBe(forcedBefore)
+    expect(metrics().providers['spotify']?.minterForcedRefresh ?? 0).toBe(forcedBefore)
   })
 
   it('does not retry when the refresh hands back the token that was refused', async (): Promise<void> => {

@@ -28,6 +28,13 @@ interface CacheKeyInput {
    * poisoning primitive - the client influences the response but not the key.
    */
   ignoreParams?: string[]
+  /**
+   * A version of the upstream resource the entry is pinned to (a Spotify
+   * playlist's `snapshot_id`), appended to the canonical string. It changes
+   * the key only, never the upstream URL. Must not contain a newline; the
+   * caller validates it.
+   */
+  variant?: string
 }
 
 /**
@@ -355,7 +362,10 @@ export function canonicalize(input: CacheKeyInput): string {
   const accept = input.accept ?? ''
   const acceptLanguage = input.acceptLanguage ?? ''
 
-  return `${input.provider}\n${effectiveMethod}\n${canonicalPath.path}\n${sortedQuery}\naccept=${accept};accept-language=${acceptLanguage}`
+  const canon = `${input.provider}\n${effectiveMethod}\n${canonicalPath.path}\n${sortedQuery}\naccept=${accept};accept-language=${acceptLanguage}`
+  // Absent, the string is exactly what it was before variants existed, so no
+  // unkeyed entry moves.
+  return input.variant === undefined ? canon : `${canon}\nvariant=${input.variant}`
 }
 
 /**

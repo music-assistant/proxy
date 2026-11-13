@@ -1,3 +1,4 @@
+import type { PolicyRow } from './policy.types.js'
 import { ProviderDefinition, ProviderKey, RegisteredProvider } from './provider.types.js'
 
 const MINUTE = 60
@@ -9,6 +10,39 @@ const DAY = 24 * HOUR
  * "recommendations" row): charts, tag and geo top lists, and per-user data.
  */
 const LASTFM_LIST_METHOD = /^(?:chart\.|geo\.|tag\.gettop|user\.)/i
+
+/** A Spotify search for a recording or release code, which names one item for good. */
+const SPOTIFY_CODE_QUERY = /\b(?:isrc|upc):/i
+
+/** Spotify's search endpoint. */
+const SPOTIFY_SEARCH_PATH = /^\/v1\/search\/?$/i
+
+/**
+ * A Spotify playlist page: `/v1/playlists/{id}/tracks` or its successor
+ * `/items`. Exported for the snapshot-keyed page lookup.
+ */
+export const SPOTIFY_PLAYLIST_PAGE_PATH = /^\/v1\/playlists\/([^/]+)\/(?:tracks|items)\/?$/i
+
+/**
+ * The Spotify playlist shapes the proxy serves: the playlist, its pages and
+ * its cover images. Everything else under a playlist id (`/followers`, writes
+ * over other methods) is per-user and refused.
+ */
+const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|images))?\/?$/i
+
+/** The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on. */
+export const TIDAL_PLAYLIST_PREFIX = '/v2/playlists/'
+
+/** The policy row for Tidal playlists, added with the prefix above. */
+export const TIDAL_PLAYLIST_ROW: PolicyRow = {
+  id: 'tidal.playlist',
+  match: { pathPrefix: TIDAL_PLAYLIST_PREFIX },
+  ttlSec: HOUR,
+  mode: 'fixed',
+  negativeTtlSec: 10 * MINUTE,
+  missCost: 2,
+  staleWindowSec: HOUR,
+}
 
 /**
  * Static registry of supported upstream providers.
@@ -243,6 +277,140 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       '/api.json/0.2/track/getFileUrl',
     ],
   },
+  spotify: {
+    key: 'spotify',
+    baseUrl: 'https://api.spotify.com',
+    // Spotify answers catalog reads with short or no cache headers, and every
+    // caller gets the same answer for the proxy's one app token: fixed rows.
+    policies: [
+      {
+        id: 'spotify.search.code',
+        match: {
+          pathPattern: SPOTIFY_SEARCH_PATH,
+          // The last `q` is the one Spotify reads, as with any repeated parameter.
+          query: (q) => SPOTIFY_CODE_QUERY.test(q.getAll('q').slice(-1)[0] ?? ''),
+        },
+        ttlSec: 7 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
+      {
+        id: 'spotify.search',
+        match: { pathPattern: SPOTIFY_SEARCH_PATH },
+        ttlSec: 6 * HOUR,
+        mode: 'fixed',
+        negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
+      {
+        // A private playlist answers 404 to an app token; it is kept as a
+        // negative entry, and Music Assistant then calls Spotify directly with
+        // the user's own token.
+        id: 'spotify.playlist.head',
+        match: { pathPattern: /^\/v1\/playlists\/[^/]+\/?$/i },
+        ttlSec: 10 * MINUTE,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
+      {
+        // Keyed by the playlist's snapshot_id when the lookup yields one, so a
+        // page can be kept a day and still change the moment the playlist does.
+        id: 'spotify.playlist.page',
+        match: { pathPattern: SPOTIFY_PLAYLIST_PAGE_PATH },
+        ttlSec: 10 * MINUTE,
+        snapshotKeyedTtlSec: DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
+      {
+        id: 'spotify.catalog',
+        ttlSec: 6 * HOUR,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+    ],
+    errorTtlSec: 60,
+    credentials: [{ kind: 'minted-bearer', minter: 'spotify' }],
+    // Catalog, search and public playlists. Everything under /v1/me, /v1/users,
+    // /v1/browse, the player and the library is per-user, and the proxy's app
+    // token must never be aimed at it. A multi-get (`?ids=`) is passed through
+    // and cached whole.
+    allowedPathPrefixes: ['/v1/albums', '/v1/artists', '/v1/tracks', '/v1/search'],
+    allowedPathPatterns: [SPOTIFY_PLAYLIST_PATH],
+  },
+  tidal: {
+    key: 'tidal',
+    baseUrl: 'https://openapi.tidal.com',
+    // JSON:API. `countryCode` and `include` are ordinary query parameters and
+    // already part of the key, as is the Accept header.
+    policies: [
+      {
+        id: 'tidal.search',
+        match: { pathPattern: /^\/v2\/search(?:Results|Suggestions)\//i },
+        ttlSec: 6 * HOUR,
+        mode: 'fixed',
+        negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
+      {
+        id: 'tidal.lookup.code',
+        // Only on the collections the filters apply to, so a filter added to any
+        // other path cannot buy it the week-long TTL.
+        match: {
+          pathPattern: /^\/v2\/(?:tracks|albums)\/?$/i,
+          query: (q) => q.has('filter[isrc]') || q.has('filter[barcodeId]'),
+        },
+        ttlSec: 7 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+      },
+      {
+        id: 'tidal.catalog',
+        ttlSec: 24 * HOUR,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+    ],
+    errorTtlSec: 60,
+    credentials: [{ kind: 'minted-bearer', minter: 'tidal' }],
+    // Playlists (TIDAL_PLAYLIST_PREFIX) join only behind TIDAL_PLAYLISTS_ENABLED;
+    // see withTidalPlaylists.
+    allowedPathPrefixes: [
+      '/v2/albums',
+      '/v2/artists',
+      '/v2/tracks',
+      '/v2/searchResults/',
+      '/v2/searchSuggestions/',
+    ],
+  },
+}
+
+/**
+ * Tidal with its playlist surface: the prefix on the allowlist and the
+ * `tidal.playlist` row ahead of the default. Applied only while
+ * `TIDAL_PLAYLISTS_ENABLED` is on; without it the path answers the shared 404.
+ * @param tidal - The Tidal definition.
+ * @returns A new definition; the input is not changed.
+ */
+export function withTidalPlaylists(tidal: ProviderDefinition): ProviderDefinition {
+  const rows = [...tidal.policies]
+  const fallback = rows.pop() as PolicyRow
+  return {
+    ...tidal,
+    policies: [...rows, TIDAL_PLAYLIST_ROW, fallback],
+    allowedPathPrefixes: [...(tidal.allowedPathPrefixes ?? []), TIDAL_PLAYLIST_PREFIX],
+  }
 }
 
 export const PROVIDER_KEYS: ProviderKey[] = Object.keys(PROVIDERS) as ProviderKey[]
@@ -297,8 +465,23 @@ export function injectedCredentialNames(def: ProviderDefinition): {
 }
 
 /**
- * True when the canonical path is servable: it matches an allowed prefix
- * (when any are declared) and no denied prefix. Denied prefixes always win,
+ * Whether a path falls under an allowed prefix at a segment boundary: a prefix
+ * ending in `/` admits anything below it, any other admits itself and what is
+ * below it, so `/v2/tracks` does not admit `/v2/trackStatistics`.
+ * @param path - The normalized path.
+ * @param prefix - The normalized prefix.
+ * @returns True when the path is the prefix or below it.
+ */
+function underPrefix(path: string, prefix: string): boolean {
+  return prefix.endsWith('/')
+    ? path.startsWith(prefix)
+    : path === prefix || path.startsWith(`${prefix}/`)
+}
+
+/**
+ * True when the canonical path is servable: it falls under an allowed prefix
+ * at a segment boundary or matches an allowed pattern (when any are declared),
+ * and matches no denied prefix. Denied prefixes always win,
  * and a provider that declares no allowed prefixes serves everything that is
  * not denied - which the type system now permits only for a provider that
  * carries none of our secrets. Matching is case-insensitive and tolerates a
@@ -319,10 +502,14 @@ export function isPathAllowed(def: ProviderDefinition, canonicalPath: string): b
     return false
   }
 
-  const allowed = def.allowedPathPrefixes
-  if (allowed === undefined || allowed.length === 0) {
+  const allowed = def.allowedPathPrefixes ?? []
+  const patterns = def.allowedPathPatterns ?? []
+  if (allowed.length === 0 && patterns.length === 0) {
     return true
   }
 
-  return allowed.some((prefix: string): boolean => path.startsWith(normalizeForMatch(prefix)))
+  return (
+    allowed.some((prefix: string): boolean => underPrefix(path, normalizeForMatch(prefix))) ||
+    patterns.some((pattern: RegExp): boolean => pattern.test(path))
+  )
 }

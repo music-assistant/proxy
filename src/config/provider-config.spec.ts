@@ -275,6 +275,50 @@ describe('ProviderConfigService', (): void => {
     it('ignores an unrelated configured secret', (): void => {
       expect(makeService({}, ['lastfm_api_key']).get('fanarttv')).toBeUndefined()
     })
+
+    describe('TIDAL_PLAYLISTS_ENABLED', (): void => {
+      const tidalSecrets: SecretName[] = ['tidal_app_client_id', 'tidal_app_client_secret']
+
+      it.each([[{}], [{ TIDAL_PLAYLISTS_ENABLED: 'false' }]])(
+        'leaves playlists off the allowlist with %j',
+        (env: Record<string, string>): void => {
+          const resolved = makeService(env, tidalSecrets).get('tidal')
+          expect(resolved?.allowedPathPrefixes).not.toContain('/v2/playlists/')
+          expect(resolved?.policies.map((row) => row.id)).not.toContain('tidal.playlist')
+        },
+      )
+
+      it('adds the playlist path and row when on', (): void => {
+        const resolved = makeService({ TIDAL_PLAYLISTS_ENABLED: 'true' }, tidalSecrets).get('tidal')
+        expect(resolved?.allowedPathPrefixes).toContain('/v2/playlists/')
+        expect(resolved?.policies.map((row) => row.id)).toEqual([
+          'tidal.search',
+          'tidal.lookup.code',
+          'tidal.playlist',
+          'tidal.catalog',
+        ])
+      })
+
+      it('still applies TTL_FLOOR_TIDAL to the default row only', (): void => {
+        const resolved = makeService(
+          { TIDAL_PLAYLISTS_ENABLED: 'true', TTL_FLOOR_TIDAL: '42' },
+          tidalSecrets,
+        ).get('tidal')
+        expect(resolved?.policies.map((row) => row.ttlSec)).toEqual([21600, 604800, 3600, 42])
+      })
+
+      it('does not resolve tidal without its secrets, flag or not', (): void => {
+        expect(makeService({ TIDAL_PLAYLISTS_ENABLED: 'true' }).get('tidal')).toBeUndefined()
+      })
+
+      it('touches no other provider', (): void => {
+        const resolved = makeService({ TIDAL_PLAYLISTS_ENABLED: 'true' }, [
+          'spotify_client_id',
+          'spotify_client_secret',
+        ]).get('spotify')
+        expect(resolved).toBe(PROVIDERS.spotify)
+      })
+    })
   })
 
   describe('rejectionReason', (): void => {
