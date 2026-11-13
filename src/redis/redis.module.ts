@@ -51,17 +51,36 @@ function createClient(url: string, store: 'cache' | 'state'): Redis {
   return client
 }
 
+/** How long a graceful QUIT may take at shutdown before the socket is dropped. */
+export const CLOSE_TIMEOUT_MS = 2000
+
 /**
- * Closes a client gracefully, or forcibly when it cannot be closed gracefully
- * (QUIT fails while the server is unreachable).
+ * Closes a client gracefully, or forcibly when it cannot be closed gracefully:
+ * QUIT fails while the server is unreachable, and never answers while it is
+ * connected but stalled (the cache client has no command timeout). Bounded,
+ * so one stuck store cannot hold a SIGTERM, and with it a rolling restart,
+ * open indefinitely.
  * @param client - The client to close.
+ * @param timeoutMs - The deadline for QUIT.
  * @returns Nothing; never rejects.
  */
-async function closeClient(client: Redis): Promise<void> {
+export async function closeClient(
+  client: Pick<Redis, 'quit' | 'disconnect'>,
+  timeoutMs: number = CLOSE_TIMEOUT_MS,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<'timeout'>((resolve): void => {
+    timer = setTimeout((): void => resolve('timeout'), timeoutMs)
+  })
   try {
-    await client.quit()
+    const outcome = await Promise.race([client.quit(), deadline])
+    if (outcome === 'timeout') {
+      client.disconnect()
+    }
   } catch {
     client.disconnect()
+  } finally {
+    clearTimeout(timer)
   }
 }
 
