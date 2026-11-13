@@ -2,7 +2,7 @@ import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { SwaggerModule } from '@nestjs/swagger'
 import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS } from './app.module.js'
-import { listenHost, nestLogLevels } from './bootstrap-options.js'
+import { listenHost, nestLogLevels, swaggerEnabled } from './bootstrap-options.js'
 import { buildSwaggerDocument } from './swagger.js'
 import { Logger } from '@nestjs/common'
 import contextHolder from './shared/context-holder.js'
@@ -20,10 +20,9 @@ async function bootstrap(): Promise<void> {
 
   // Create NestJS application
   // ConfigModule will validate environment variables using class-validator schema
-  const isDevelopment = process.env.NODE_ENV !== 'production'
   // Docs are served in dev/test by default; SWAGGER_ENABLED=true forces them
   // on anywhere (e.g. a production-mode container) without changing NODE_ENV.
-  const swaggerEnabled = isDevelopment || process.env.SWAGGER_ENABLED === 'true'
+  const serveSwagger = swaggerEnabled(process.env.NODE_ENV, process.env.SWAGGER_ENABLED)
   const app = await NestFactory.create<NestExpressApplication>(AppModule, createHttpAdapter(), {
     ...HTTP_APP_OPTIONS,
     logger: nestLogLevels(process.env.NODE_ENV),
@@ -39,7 +38,7 @@ async function bootstrap(): Promise<void> {
   // Setup Swagger documentation (dev/test by default, or SWAGGER_ENABLED=true;
   // the client contract is docs/INTERFACE.md, so production serves no docs
   // unless opted in, and the nginx reference keeps /api off the public edge)
-  if (swaggerEnabled) {
+  if (serveSwagger) {
     SwaggerModule.setup('api', app, buildSwaggerDocument(app))
   }
 
@@ -61,7 +60,7 @@ async function bootstrap(): Promise<void> {
   }
 
   logger.log(`Application is running on port ${port}${host === undefined ? '' : ` (${host})`}`)
-  if (swaggerEnabled) {
+  if (serveSwagger) {
     logger.log(`Swagger documentation available at /api`)
   }
 }

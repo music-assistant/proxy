@@ -389,6 +389,37 @@ describe('spotify and tidal', (): void => {
     ]).toEqual([h, 'fixed', 2, 600, h])
   })
 
+  it('gives search and playlist rows a 1-hour stale window and every other row 7 days', (): void => {
+    // Decision 21, over every provider: a row added later has to be placed on
+    // one side or the other here.
+    const hour = 3600
+    const week = 7 * 24 * hour
+    const windows = new Map<string, number>()
+    for (const definition of Object.values(PROVIDERS)) {
+      for (const row of definition.policies) {
+        windows.set(row.id, staleWindowOf(row))
+      }
+    }
+    windows.set(TIDAL_PLAYLIST_ROW.id, staleWindowOf(TIDAL_PLAYLIST_ROW))
+
+    const oneHour = [...windows].filter(([, window]) => window === hour).map(([id]) => id)
+    expect(oneHour.sort()).toEqual([
+      'applemusic.search',
+      'spotify.playlist.head',
+      'spotify.playlist.page',
+      'spotify.search',
+      'spotify.search.code',
+      'theaudiodb.search',
+      'tidal.playlist',
+      'tidal.search',
+    ])
+    const others = [...windows].filter(([, window]) => window !== hour)
+    expect(others.length).toBe(18)
+    for (const [id, window] of others) {
+      expect([id, window]).toEqual([id, week])
+    }
+  })
+
   it('injects only the minted bearer, so no client query or header name is stripped by name', (): void => {
     expect(PROVIDERS.spotify.credentials).toEqual([{ kind: 'minted-bearer', minter: 'spotify' }])
     expect(PROVIDERS.tidal.credentials).toEqual([{ kind: 'minted-bearer', minter: 'tidal' }])
