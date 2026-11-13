@@ -229,6 +229,29 @@ describe('minted app tokens through the proxy', (): void => {
     expect(stored).not.toContain(token)
   })
 
+  it('masks an escaped echo of a token that rotated out while its request was in flight', async (): Promise<void> => {
+    // While the upstream takes its time, spotify rotates once and tidal six
+    // times: the sent token is retired and pushed past the recent-history
+    // window, but the in-flight request still holds it.
+    upstream.respond = async (authorization): Promise<Response> => {
+      const sent = (authorization ?? '').replace(/^Bearer /, '')
+      await minters.minter('spotify')?.refreshNow()
+      for (let n = 0; n < 6; n += 1) await minters.minter('tidal')?.refreshNow()
+      const escaped = [...sent].map((char) => `%${char.charCodeAt(0).toString(16)}`).join('')
+      return new Response(`{"t":"${escaped}"}`, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    const res = await api().get(freshPath())
+
+    const sent = (upstream.authorizations[0] ?? '').replace(/^Bearer /, '')
+    expect(sent).not.toBe('')
+    expect(minters.current('spotify')).not.toBe(sent)
+    expect(res.text).toBe(`{"t":"REDACTED"}`)
+  })
+
   it('still serves a cached entry while the token endpoint fails, and 502s a miss', async (): Promise<void> => {
     const cached = freshPath()
     await api().get(cached).expect(200)

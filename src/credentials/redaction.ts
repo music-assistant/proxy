@@ -70,6 +70,8 @@ export class SecretValueSet {
   private readonly entries = new Set<string>()
   /** The current value of each slot (one per minter); never evicted. */
   private readonly pinned = new Map<string, string>()
+  /** Values in use by an in-flight request, with how many requests hold each. */
+  private readonly held = new Map<string, number>()
   private changes = 0
 
   /**
@@ -136,7 +138,39 @@ export class SecretValueSet {
    */
   active(): string[] {
     const retired = [...this.entries].slice(-ACTIVE_RETIRED_VALUES)
-    return [...new Set([...retired, ...this.pinned.values()])]
+    return [...new Set([...retired, ...this.pinned.values(), ...this.held.keys()])]
+  }
+
+  /**
+   * Keeps a value in active() while a request that sent it is in flight, until
+   * its response has been sanitized: a slow request can outlive any number of
+   * rotations, its own minter's or another's. The usual held value is the current
+   * one, already active, so holding it changes nothing and costs no rebuild.
+   * @param value - The value the request sent.
+   * @returns Releases the hold; call it once, when the response is sanitized.
+   */
+  hold(value: string): () => void {
+    const count = this.held.get(value) ?? 0
+    this.held.set(value, count + 1)
+    if (count === 0 && ![...this.pinned.values()].includes(value)) {
+      this.changes += 1
+    }
+    let released = false
+    return (): void => {
+      if (released) {
+        return
+      }
+      released = true
+      const remaining = (this.held.get(value) ?? 1) - 1
+      if (remaining > 0) {
+        this.held.set(value, remaining)
+        return
+      }
+      this.held.delete(value)
+      if (![...this.pinned.values()].includes(value)) {
+        this.changes += 1
+      }
+    }
   }
 
   /**
