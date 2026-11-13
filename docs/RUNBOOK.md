@@ -123,27 +123,36 @@ defaults to `DATABASE_URL`) and `MIGRATE_DATABASE_URL` only at boot.
 
 1. Make sure the old primary is down and stays down (fence it), so two
    primaries never take writes.
-2. Note how far the replica got, for step 7: on the replica,
+2. Note how far the replica got, for step 5: on the replica,
    `SELECT pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();`.
 3. Promote the replica: `SELECT pg_promote();` on it, as a superuser or a role
    granted `EXECUTE` on `pg_promote` (or `pg_ctl promote` on its host).
 4. Confirm it took: `SELECT pg_is_in_recovery();` answers `false`.
-5. Point `DATABASE_URL` and `MIGRATE_DATABASE_URL` at the new primary. Point
+5. Before any worker reads the new primary, re-apply what it lost. Compare
+   against the replica's last replay (step 2), from the old primary's WAL or
+   logs if they can be read, otherwise from your record of recent operator
+   actions:
+   - **Revocations.** A revocation that had not replicated is gone from the
+     new primary. Workers re-read the revoked set from it once a minute and
+     mirror it to the state Valkey, so pointing them at it first would
+     **un-revoke** that client everywhere. Re-run the revocation `UPDATE` on
+     the new primary for every client revoked around or after the outage
+     started, and check them with `SELECT client_id, revoked_at FROM
+     registrations WHERE client_id IN (...)`.
+   - **Registrations.** Those clients get `401 invalid_client` and register
+     again with the same key; nothing to do.
+
+   Until this step is done, leave the workers as they are: still pointed at
+   the dead primary, they keep their last revoked set and fail open as
+   described above.
+6. Point `DATABASE_URL` and `MIGRATE_DATABASE_URL` at the new primary. Point
    `DATABASE_REPLICA_URL` at a new replica, or at the new primary until one
    exists. Check the new primary's `max_connections` covers the fleet: each
    worker opens up to 10 connections per pool, and with the replica URL
    pointing at the primary both pools land there (20 per worker, so 120 for a
    node of six workers, times the nodes).
-6. Restart the workers one at a time (rolling). Each worker boots fine even if
+7. Restart the workers one at a time (rolling). Each worker boots fine even if
    Postgres is still unreachable.
-7. Re-apply anything the old primary accepted after the replica's last replay
-   (step 2). Two kinds of row matter:
-   - **Revocations.** A revocation that had not replicated is lost, and the
-     revoked set every worker reloads from the new primary no longer has it:
-     **that client is un-revoked.** Re-run the revocation `UPDATE` for every
-     client revoked around or after the outage started.
-   - **Registrations.** Those clients get `401 invalid_client` and register
-     again with the same key; nothing to do.
 8. Check: heartbeat `postgres: ok`, `auth.postgresDownSeconds` back to `0`,
    `auth:pending_reg` empty.
 9. Rebuild the old primary as a replica of the new one (`pg_rewind`, or a
@@ -162,11 +171,18 @@ key. To find one, filter `registrations` on what you know: `software_id`,
 `IP_HASH_SALT`. The address is written as an IPv4 address, or, for IPv6, as
 its /64: the first four groups, each as four lowercase hex digits, followed by
 `::/64` (`2001:db8:1:2::5` becomes `2001:0db8:0001:0002::/64`). To compute
-one without putting the salt on the command line:
+one without the salt ever being a process argument (`printf` is a shell
+builtin, so the salt only travels through the pipe):
 
 ```sh
 read -rs IP_HASH_SALT   # paste the salt; not echoed, not in the history
-printf %s '203.0.113.7' | openssl dgst -sha256 -hmac "$IP_HASH_SALT" -r
+printf '%s\n%s' "$IP_HASH_SALT" '203.0.113.7' | node -e '
+  let input = ""
+  process.stdin.on("data", (chunk) => (input += chunk)).on("end", () => {
+    const [salt, address] = input.split("\n")
+    console.log(require("node:crypto").createHmac("sha256", salt).update(address).digest("hex"))
+  })'
+unset IP_HASH_SALT
 ```
 
 Run on the **primary**, as an operator role, not the app's role:

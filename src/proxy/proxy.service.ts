@@ -782,9 +782,14 @@ export class ProxyService {
           ? this.serveStale(stale, request, 'no token')
           : this.proxyOwnedFailure()
       }
-      if (error instanceof BadGatewayException && stale !== undefined) {
+      if (error instanceof BadGatewayException) {
         // Timeout, network error or oversized body: fetchUpstream's own 502.
-        return this.serveStale(stale, request, 'fetch failed')
+        // Answered through the same result as a refused credential, not
+        // rethrown: a thrown 502 skips the controller's headers (no X-Cache),
+        // and that difference alone would tell the two failures apart.
+        return stale !== undefined
+          ? this.serveStale(stale, request, 'fetch failed')
+          : this.proxyOwnedFailure()
       }
       throw error
     }
