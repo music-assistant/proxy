@@ -466,6 +466,33 @@ describe('SecretValueSet', (): void => {
     expect(set.values()).toEqual(['spotify-first', 'spotify-second'])
   })
 
+  it('keeps a held value active through any number of rotations, until released', (): void => {
+    const set = new SecretValueSet(10)
+    set.pin('spotify', 'spotify-sent')
+    const release = set.hold('spotify-sent')
+    set.pin('spotify', 'spotify-next')
+    for (let n = 0; n < 8; n += 1) set.pin('tidal', `tidal-token-${n}`)
+
+    expect(set.active()).toContain('spotify-sent')
+    const before = set.version
+    release()
+    release()
+
+    expect(set.active()).not.toContain('spotify-sent')
+    expect(set.values()).toContain('spotify-sent')
+    expect(set.version).toBe(before + 1)
+  })
+
+  it('costs nothing to hold the current value', (): void => {
+    const set = new SecretValueSet(10)
+    set.pin('spotify', 'spotify-current')
+    const before = set.version
+
+    set.hold('spotify-current')()
+
+    expect(set.version).toBe(before)
+  })
+
   it('keeps the process-wide set bounded', (): void => {
     for (let n = 0; n < MAX_RUNTIME_SECRET_VALUES + 5; n += 1) {
       runtimeSecretValues.add(`bounded-${n}-${Math.random().toString(36).slice(2)}`)

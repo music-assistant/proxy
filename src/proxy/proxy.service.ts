@@ -11,6 +11,7 @@ import { BudgetService, DEFAULT_MISS_COST } from '../budget/budget.service.js'
 import type { MinterKey } from '../credentials/credential.types.js'
 import { MinterRegistry } from '../minting/minter.registry.js'
 import { NoUpstreamTokenError } from '../minting/no-upstream-token.error.js'
+import { runtimeSecretValues } from '../credentials/redaction.js'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
@@ -499,6 +500,36 @@ export class ProxyService {
     key: string,
     canon: string,
   ): Promise<ProxyResult> {
+    // Every minted token this miss sends stays matched in its escaped spellings
+    // until the response has been sanitized and stored (SecretValueSet.hold),
+    // however many rotations happen meanwhile.
+    const holds: Array<() => void> = []
+    try {
+      return await this.loadMissHolding(resolved, request, key, canon, holds)
+    } finally {
+      for (const release of holds) {
+        release()
+      }
+    }
+  }
+
+  /**
+   * The body of loadMiss, run while `holds` collects a release for each minted
+   * token sent.
+   * @param resolved - The resolved provider definition.
+   * @param request - The guarded request.
+   * @param key - The Redis cache key for this request.
+   * @param canon - The canonical request string this key was hashed from.
+   * @param holds - Receives a release for each minted token sent.
+   * @returns The freshly loaded MISS response.
+   */
+  private async loadMissHolding(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+    key: string,
+    canon: string,
+    holds: Array<() => void>,
+  ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
     const recheckHit = await this.redis.get(key)
     if (recheckHit) {
@@ -516,7 +547,7 @@ export class ProxyService {
 
     let fetched: { raw: UpstreamResponse; upstreamUrl: UpstreamUrl }
     try {
-      fetched = await this.fetchMiss(resolved, request)
+      fetched = await this.fetchMiss(resolved, request, holds)
     } catch (error) {
       if (error instanceof NoUpstreamTokenError) {
         // No valid minted token: answered exactly like a refused token below,
@@ -647,12 +678,14 @@ export class ProxyService {
    * Fetches a miss from upstream, with the one retry a refused minted token gets.
    * @param resolved - The resolved provider definition.
    * @param request - The guarded request.
+   * @param holds - Receives a release for each minted token sent.
    * @returns The upstream response and the URL it came from.
    * @throws NoUpstreamTokenError when a minted provider has no valid token.
    */
   private async fetchMiss(
     resolved: ResolvedProvider,
     request: GuardedRequest,
+    holds: Array<() => void>,
   ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
     const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
@@ -662,6 +695,9 @@ export class ProxyService {
     // The token this attempt carries: fetchUpstream reads the same current()
     // synchronously as it starts, before anything can replace it.
     const sent = minter === undefined ? undefined : this.minters.current(minter)
+    if (sent !== undefined) {
+      holds.push(runtimeSecretValues.hold(sent))
+    }
     let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
 
     // A 401 on a minted app token may only mean that token went stale before its
@@ -683,6 +719,7 @@ export class ProxyService {
         this.logger.debug(
           `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, newer token)`,
         )
+        holds.push(runtimeSecretValues.hold(current))
         raw = await this.fetchUpstream(resolved, request, upstreamUrl)
       }
     }
