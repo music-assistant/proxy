@@ -232,17 +232,20 @@ export class ClientCredentialsMinter implements TokenMinter {
       return false
     }
 
-    // Masked first, current second: no window in which it is usable but not
-    // yet redacted. A token too short to mask safely is never used.
-    if (!runtimeSecretValues.pin(this.key, issued.accessToken)) {
-      this.fail('token too short to mask')
-      return false
-    }
+    // Validated before it is pinned: pinning retires the current token into the
+    // bounded history, where it could later be dropped while still in use, so a
+    // token that will not be used must not take its place.
     const now = this.deps.clock.now()
     const lifetimeMs = Math.min(issued.expiresInSec * 1000, MAX_TOKEN_LIFETIME_MS)
     const elapsedMs = now - startedAt
     if (elapsedMs >= lifetimeMs) {
       this.fail('token expired before it arrived')
+      return false
+    }
+    // Masked first, current second: no window in which it is usable but not
+    // yet redacted. A token too short to mask safely is never used.
+    if (!runtimeSecretValues.pin(this.key, issued.accessToken)) {
+      this.fail('token too short to mask')
       return false
     }
     this.token = { value: issued.accessToken, expiresAt: startedAt + lifetimeMs }

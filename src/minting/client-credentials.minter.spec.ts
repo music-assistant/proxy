@@ -364,7 +364,7 @@ describe('ClientCredentialsMinter', (): void => {
     const h = harness()
     h.answers.push(async (): Promise<IssuedToken> => {
       await h.clock.advance(61_000)
-      return token('late', 60)
+      return token('expired-in-transit', 60)
     })
 
     h.minter.start()
@@ -373,6 +373,10 @@ describe('ClientCredentialsMinter', (): void => {
 
     expect(h.minter.current()).toBeUndefined()
     expect(h.reasons).toEqual(['token expired before it arrived'])
+    // Never pinned: it must not push a token still in use into the history.
+    expect(
+      runtimeSecretValues.values().some((value) => value.startsWith('expired-in-transit-')),
+    ).toBe(false)
   })
 
   it('does not force another exchange while a failed one is backing off', async (): Promise<void> => {

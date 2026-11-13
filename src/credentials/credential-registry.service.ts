@@ -5,9 +5,11 @@ import { SECRETS } from './credential-catalog.js'
 import { SecretName } from './credential.types.js'
 import {
   buildBufferRedactor,
+  buildEscapedValueMatcher,
   buildRedactor,
   collectSecretValues,
   PROXY_OWN_SECRET_SETTINGS,
+  REDACTED,
   redactQueryParams,
   runtimeSecretValues,
 } from './redaction.js'
@@ -46,6 +48,12 @@ export class CredentialRegistryService implements OnModuleInit {
   /** The runtimeSecretValues version the redactors were last built for. */
   private builtVersion = -1
 
+  /**
+   * The active minted tokens in any escaped spelling (buildEscapedValueMatcher);
+   * undefined while no minter has issued one.
+   */
+  private escapedMatcher: RegExp | undefined
+
   constructor(private readonly configService: ConfigService) {
     for (const definition of Object.values(SECRETS)) {
       const value = this.configService.get<string>(definition.envVar)
@@ -83,6 +91,7 @@ export class CredentialRegistryService implements OnModuleInit {
     this.maskable = [...new Set([...this.configuredMaskable, ...runtimeSecretValues.values()])]
     this.redactor = buildRedactor(this.maskable)
     this.bufferRedactor = buildBufferRedactor(this.maskable)
+    this.escapedMatcher = buildEscapedValueMatcher(runtimeSecretValues.active())
   }
 
   /**
@@ -149,7 +158,10 @@ export class CredentialRegistryService implements OnModuleInit {
       return text
     }
     this.rebuildIfStale()
-    return this.redactor(redactQueryParams(text))
+    const redacted = this.redactor(redactQueryParams(text))
+    return this.escapedMatcher === undefined
+      ? redacted
+      : redacted.replace(this.escapedMatcher, REDACTED)
   }
 
   /**
@@ -161,7 +173,14 @@ export class CredentialRegistryService implements OnModuleInit {
    */
   containsSecret(text: string): boolean {
     this.rebuildIfStale()
-    return this.maskable.some((value) => text.includes(value))
+    if (this.maskable.some((value) => text.includes(value))) {
+      return true
+    }
+    if (this.escapedMatcher === undefined) {
+      return false
+    }
+    this.escapedMatcher.lastIndex = 0
+    return this.escapedMatcher.test(text)
   }
 
   /**
@@ -186,6 +205,17 @@ export class CredentialRegistryService implements OnModuleInit {
       return body
     }
 
-    return this.bufferRedactor(body)
+    const literal = this.bufferRedactor(body)
+    if (this.escapedMatcher === undefined) {
+      return literal
+    }
+    // latin1 maps each byte to one character and back, so only the matched
+    // bytes change; and identity still means "nothing was masked".
+    const text = literal.toString('latin1')
+    this.escapedMatcher.lastIndex = 0
+    if (!this.escapedMatcher.test(text)) {
+      return literal
+    }
+    return Buffer.from(text.replace(this.escapedMatcher, REDACTED), 'latin1')
   }
 }
