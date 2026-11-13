@@ -678,7 +678,7 @@ export class ProxyService {
         nowSec,
       })
       if (ttl > 0 && storable) {
-        await this.store(
+        const stored = await this.store(
           key,
           safeCanon,
           status,
@@ -689,7 +689,11 @@ export class ProxyService {
           ttl,
           staleWindowOf(policy),
         )
-        storedTtl = ttl
+        // Only an entry that was written advertises a max-age; a failed write
+        // answers no-store and, below, drops the fallback it superseded.
+        if (stored) {
+          storedTtl = ttl
+        }
       }
     } else if (status === 404 || status === 410) {
       // Read from the RAW response, not the sanitized one: for a credentialed
@@ -706,7 +710,7 @@ export class ProxyService {
       // Under the documented maxmemory + allkeys-lru that evicts the whole
       // useful cache to hold one error page.
       if (ttl > 0 && storable && !upstreamResponse.tooLarge) {
-        await this.store(
+        const stored = await this.store(
           key,
           safeCanon,
           status,
@@ -716,7 +720,9 @@ export class ProxyService {
           upstreamUrl.safeUrl,
           ttl,
         )
-        storedTtl = ttl
+        if (stored) {
+          storedTtl = ttl
+        }
       }
     } else if (status === 429 || status >= 500) {
       this.metrics.upstreamError(request.provider)
@@ -749,7 +755,7 @@ export class ProxyService {
 
     // A 2xx or a 404/410 is the upstream's current answer and supersedes the
     // stale fallback, even when it cannot be stored itself (no-store, too
-    // large, a zero TTL). Left in place, the fallback would be served as STALE
+    // large, a zero TTL, a failed write). Left in place, the fallback would be served as STALE
     // on the next upstream failure, reviving an answer the upstream has since
     // replaced. A HEAD says nothing about the body, so it leaves the entry.
     const superseding = (status >= 200 && status <= 299) || status === 404 || status === 410
@@ -990,7 +996,7 @@ export class ProxyService {
     upstreamUrl: string,
     ttl: number,
     staleWindowSec = 0,
-  ): Promise<void> {
+  ): Promise<boolean> {
     // Last line of defence before anything is persisted. Both audit fields have
     // already been redacted; if a configured secret survived that, skip the
     // write entirely rather than leave plaintext sitting in Redis for the whole
@@ -999,7 +1005,7 @@ export class ProxyService {
       this.logger.error(
         'Refusing to cache: a configured secret survived redaction of the audit fields',
       )
-      return
+      return false
     }
 
     const entry: CachedEntry = {
@@ -1011,7 +1017,7 @@ export class ProxyService {
       upstreamUrl,
       canon,
     }
-    await this.redis.set(key, entry, ttl, staleWindowSec)
+    return this.redis.set(key, entry, ttl, staleWindowSec)
   }
 
   /**
