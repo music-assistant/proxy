@@ -1417,8 +1417,22 @@ describe('Proxy integration', (): void => {
     expect(down.status).toBe(502)
     expect(refused.status).toBe(502)
     expect(down.text).toBe(refused.text)
-    expect(down.headers['content-type']).toBe(refused.headers['content-type'])
-    expect(down.headers['cache-control']).toBe(refused.headers['cache-control'])
+    const shared = (headers: Record<string, string>): Record<string, string | undefined> => ({
+      'content-type': headers['content-type'],
+      'cache-control': headers['cache-control'],
+      'x-cache': headers['x-cache'],
+      age: headers['age'],
+      vary: headers['vary'],
+      'retry-after': headers['retry-after'],
+    })
+    expect(shared(down.headers)).toEqual(shared(refused.headers))
+    expect(down.headers['x-cache']).toBe('MISS')
+
+    const downHead = await api().head('/v1/fanarttv/v3/music/down')
+    const refusedHead = await api().head('/v1/fanarttv/v3/music/refused')
+    expect(downHead.status).toBe(502)
+    expect(refusedHead.status).toBe(502)
+    expect(shared(downHead.headers)).toEqual(shared(refusedHead.headers))
   })
 
   it.each([
