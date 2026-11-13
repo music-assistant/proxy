@@ -270,6 +270,7 @@ describe.each([
 
 describe('Spotify playlist pages keyed by snapshot_id', (): void => {
   let app: INestApplication
+  let redis: InstanceType<typeof RedisMock>
   let proxy: ProxyService
   let clock = Date.now()
   let seq = 0
@@ -314,7 +315,7 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
   }
 
   beforeAll(async (): Promise<void> => {
-    ;({ app } = await createTestApp({ upstreamFetch: fetch }))
+    ;({ app, redis } = await createTestApp({ upstreamFetch: fetch }))
     proxy = app.get(ProxyService)
     proxy.now = (): number => clock
   })
@@ -500,17 +501,30 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     },
   )
 
-  it('keeps answering a private playlist 404 while the lookup fails', async (): Promise<void> => {
+  it('answers a private playlist from its 404 for the hour, then the failing lookup itself', async (): Promise<void> => {
+    await redis.flushall()
     lookupAnswer = (): Response => new Response('{}', { status: 404 })
     const path = page()
     await authedRequest(app).get(path).expect(404)
-    minutes(61)
     lookupAnswer = (): Response => new Response('{}', { status: 503 })
 
-    const res = await authedRequest(app).get(path)
+    minutes(30)
+    const within = await authedRequest(app).get(path)
+    expect(within.status).toBe(404)
+    expect(within.headers['x-cache']).toBe('HIT')
+    expect(lookups).toHaveLength(1)
 
-    expect(res.status).toBe(404)
-    expect(res.headers['x-cache']).toBe('STALE')
+    // A negative entry has no stale window: Redis drops it at its hour.
+    const keys = await redis.keys('mapx:*')
+    const ttls = await Promise.all(keys.map((key) => redis.ttl(key)))
+    expect(Math.max(...ttls)).toBeLessThanOrEqual(3600)
+    await redis.flushall()
+    minutes(31)
+
+    const after = await authedRequest(app).get(path)
+    expect(after.status).toBe(503)
+    expect(after.headers['x-cache']).toBe('MISS')
+    expect(after.headers['cache-control']).toBe('no-store')
     expect(pages).toEqual([])
   })
 
