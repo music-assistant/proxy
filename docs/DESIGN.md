@@ -470,7 +470,7 @@ The unverified issuer only chooses between `400` and `401`; access is granted on
 
 ## Budget
 
-Module `src/budget/`. Each upstream miss costs the caller points, set by the policy row's miss cost. Hits, coalesced waits and stale answers cost nothing.
+Module `src/budget/`. Each upstream fetch costs the request that leads it points, set by the policy row's miss cost, charged before the fetch whatever its outcome. Hits, coalesced waits and stale answers served without a fetch (budget exhausted, provider cooling down) cost nothing; a stale answer served because the leader's own fetch failed was charged for that fetch.
 
 The budget is **two fixed windows**, not a token bucket (two rate-limiter-flexible limiters on the state Valkey, keyed by `client_id`, spent in the order `BurstyRateLimiter` uses: the burst window only once the sustained one is exhausted):
 

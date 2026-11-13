@@ -13,7 +13,7 @@ This proxy lets the whole fleet share one cached payload per request and keeps t
 
 - **One cache for the fleet.** A **HIT** replays the stored bytes, status and content headers. A **MISS** goes to the provider once (concurrent requests for the same key share the fetch), is stored in Valkey and returned. Payloads are never transformed or merged.
 - **Server-side credentials.** The proxy injects its own app-level keys and mints its own Spotify and Tidal app tokens. It refuses any credential a client sends, and never forwards a user's token.
-- **Every client is known.** Each install registers an Ed25519 key and exchanges a signed assertion for a 15-minute proxy token. Each upstream miss costs the client budget points; hits are free. New keys start with a smaller budget.
+- **Every client is known.** Each install registers an Ed25519 key and exchanges a signed assertion for a 15-minute proxy token. Each upstream fetch a client leads costs it budget points; hits and coalesced requests are free. New keys start with a smaller budget.
 - **Policy per endpoint.** A per-provider policy table sets how long each kind of answer is fresh, what a miss costs, how long a not-found is kept, and how long an expired entry may still be served when the provider fails.
 
 The client contract (routes, auth flow, status codes, headers, budget) is [docs/INTERFACE.md](docs/INTERFACE.md).

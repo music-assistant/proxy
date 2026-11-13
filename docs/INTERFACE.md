@@ -228,12 +228,16 @@ Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for 
 
 ## Budget
 
-Each client has a budget of points, charged only when its request goes to the provider:
+Each client has a budget of points. What is charged is **leading a provider fetch**, not the answer the client gets back: the request that starts a fetch pays before it is sent, whatever then happens to it.
 
-| Answer | Cost |
+| Request | Cost |
 | --- | --- |
-| `HIT`, `STALE`, or a request that joined another client's in-flight fetch | 0 |
-| `MISS` or `BYPASS` | The provider's miss cost (see [Providers and paths](#providers-and-paths)) × the ramp multiplier |
+| Answered from a fresh entry (`HIT`) with no fetch | 0 |
+| Joined another request's in-flight fetch | 0 |
+| `STALE` served without a fetch: this client's budget is exhausted, or the provider is cooling down after a `429` | 0 |
+| Led a fetch: `MISS`, `BYPASS`, and also a `STALE` served because that fetch failed | The provider's miss cost (see [Providers and paths](#providers-and-paths)) × the ramp multiplier |
+
+Two less obvious cases are charged too: a Spotify playlist page whose snapshot lookup this request led (the lookup is the fetch; the page itself may then be a `HIT`), and, rarely, a request whose entry another worker stored while it was being charged (answered `HIT`, not refunded).
 
 - **Sustained:** 60 points per 60 seconds.
 - **Burst:** a further 300 points per 600 seconds, used once the sustained window is spent. Spending it all blocks the client for 600 seconds.
