@@ -365,3 +365,49 @@ describe('runtime secret values (minted tokens)', (): void => {
     expect(runtimeSecretValues.version).toBe(before)
   })
 })
+
+describe('escaped echoes of an active minted token', (): void => {
+  // A b64token with the characters encoders like to escape: `~`, `/` and `=`.
+  const token = `echo-${Math.random().toString(36).slice(2)}~a/b=`
+  const escapeAll = (value: string, as: (code: string) => string): string =>
+    [...value].map((char) => as(char.charCodeAt(0).toString(16).padStart(2, '0'))).join('')
+
+  beforeAll((): void => {
+    runtimeSecretValues.pin('escaped-spec', token)
+  })
+
+  it.each([
+    ['JSON \\u escape of =', token.replace('=', '\\u003d')],
+    ['JSON \\u escape in upper case', token.replace('=', '\\u003D')],
+    ['form encoding of ~', token.replace('~', '%7E')],
+    ['lower-case percent escape', token.replace('~', '%7e')],
+    ['JSON escaped slash', token.replace('/', '\\/')],
+    ['every character \\u-escaped', escapeAll(token, (hex) => `\\u00${hex}`)],
+    ['every character percent-escaped', escapeAll(token, (hex) => `%${hex}`)],
+    ['a mix', token.replace('~', '%7E').replace('/', '\\/').replace('=', '\\u003d')],
+  ])('masks it written with %s', (_label, spelling): void => {
+    const registry = registryFor({})
+
+    expect(registry.redact(`{"t":"${spelling}"}`)).toBe(`{"t":"${REDACTED}"}`)
+    expect(registry.containsSecret(`x${spelling}x`)).toBe(true)
+    expect(scrubText(`token ${spelling}`, {})).toBe(`token ${REDACTED}`)
+  })
+
+  it('masks it in a binary body without touching any other byte', (): void => {
+    const registry = registryFor({})
+    const before = Buffer.from([0xff, 0x00, 0xc3, 0x28])
+    const after = Buffer.from([0x80, 0xfe])
+    const body = Buffer.concat([before, Buffer.from(token.replace('=', '\\u003d')), after])
+
+    const out = registry.redactBuffer(body)
+
+    expect(out).toEqual(Buffer.concat([before, Buffer.from(REDACTED), after]))
+  })
+
+  it('hands back the very same buffer when nothing matched', (): void => {
+    const registry = registryFor({})
+    const body = Buffer.from([0xff, 0x00, 0x41, 0x42, 0x43, 0x44])
+
+    expect(registry.redactBuffer(body)).toBe(body)
+  })
+})

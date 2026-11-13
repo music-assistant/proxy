@@ -124,11 +124,19 @@ export class SecretValueSet {
    * @returns A snapshot.
    */
   values(): string[] {
-    return [
-      ...new Set(
-        [...this.entries, ...this.pinned.values()].flatMap((value) => echoSpellings(value)),
-      ),
-    ]
+    return [...new Set([...this.entries, ...this.pinned.values()])]
+  }
+
+  /**
+   * The values an upstream can still have been sent: each slot's current value
+   * and the few most recently retired (a request may have gone out just before
+   * a refresh). These are also matched in escaped spellings (see
+   * buildEscapedValueMatcher), which is too costly to do for the whole history.
+   * @returns A snapshot.
+   */
+  active(): string[] {
+    const retired = [...this.entries].slice(-ACTIVE_RETIRED_VALUES)
+    return [...new Set([...retired, ...this.pinned.values()])]
   }
 
   /**
@@ -141,16 +149,52 @@ export class SecretValueSet {
   }
 }
 
+/** How many recently retired values SecretValueSet.active() includes. */
+export const ACTIVE_RETIRED_VALUES = 4
+
 /**
- * The spellings under which an upstream can echo a token back. Redactors match
- * literal bytes, so each spelling has to be a value of its own: JSON may write
- * `/` as `\\/` (RFC 8259 allows it, and some encoders always do), and a URL or
- * form may percent-encode `+`, `/` and `=`.
- * @param value - The token.
- * @returns The token and every distinct escaped spelling of it.
+ * Hex digit as a case-insensitive character class.
+ * @param digit - A hex digit.
+ * @returns The class.
  */
-export function echoSpellings(value: string): string[] {
-  return [...new Set([value, value.replaceAll('/', '\\/'), encodeURIComponent(value)])]
+function hexDigitClass(digit: string): string {
+  const lower = digit.toLowerCase()
+  const upper = digit.toUpperCase()
+  return lower === upper ? lower : `[${lower}${upper}]`
+}
+
+/**
+ * Builds one matcher for a set of token values in any spelling an upstream
+ * could echo them in: each character literally, as a JSON `\\u00XX` escape, as
+ * a percent escape `%XX` (any hex case, which covers both URL and form
+ * encoding), and a slash also as JSON's `\\/`, in any mix.
+ *
+ * Listing spellings one by one does not converge, because an encoder may
+ * escape any character; matching per character does. Applied only to the
+ * values an upstream may actually have been sent (SecretValueSet.active), so
+ * the pattern stays small. The characters are ASCII (tokens are RFC 6750
+ * b64token), so the same pattern runs over a body decoded as latin1, which
+ * maps every byte to one character and back, leaving every other byte intact.
+ * @param values - The values.
+ * @returns A global regex, or undefined when there is nothing to match.
+ */
+export function buildEscapedValueMatcher(values: string[]): RegExp | undefined {
+  const maskable = values
+    .filter((value) => value.length >= MIN_MASKABLE_LENGTH)
+    .sort((a, b) => b.length - a.length)
+  if (maskable.length === 0) {
+    return undefined
+  }
+  const charPattern = (char: string): string => {
+    const hex = char.charCodeAt(0).toString(16).padStart(2, '0')
+    const hexClass = [...hex].map(hexDigitClass).join('')
+    const forms = [escapeRegExp(char), `\\\\u00${hexClass}`, `%${hexClass}`]
+    if (char === '/') {
+      forms.push('\\\\/')
+    }
+    return `(?:${forms.join('|')})`
+  }
+  return new RegExp(maskable.map((value) => [...value].map(charPattern).join('')).join('|'), 'g')
 }
 
 /** How many minted tokens stay masked; see SecretValueSet. */
@@ -433,6 +477,23 @@ function redactorFor(env: Record<string, string | undefined>): (text: string) =>
   return cachedRedactor
 }
 
+/** The escaped-spelling matcher scrubText last built, and the runtime version it is for. */
+let cachedEscapedVersion = -1
+let cachedEscaped: RegExp | undefined
+
+/**
+ * Masks the active runtime values in escaped spellings too.
+ * @param text - Text the literal redactor already ran over.
+ * @returns The text with escaped echoes masked.
+ */
+function redactEscaped(text: string): string {
+  if (cachedEscapedVersion !== runtimeSecretValues.version) {
+    cachedEscapedVersion = runtimeSecretValues.version
+    cachedEscaped = buildEscapedValueMatcher(runtimeSecretValues.active())
+  }
+  return cachedEscaped === undefined ? text : text.replace(cachedEscaped, REDACTED)
+}
+
 /**
  * Removes credential material from arbitrary text: every configured secret
  * value, plus the value of every deny-listed query parameter.
@@ -454,7 +515,7 @@ export function scrubText(
   }
 
   try {
-    return redactorFor(env)(redactQueryParams(text))
+    return redactEscaped(redactorFor(env)(redactQueryParams(text)))
   } catch {
     return REDACTED
   }
