@@ -191,7 +191,7 @@ When MA rewrites a direct URL to the proxy, it must drop the provider's key para
 
 **Forwarded from the client:** `Accept` and `Accept-Language` (both bounded, and part of the cache key), and `Range` (anonymous providers only, never cached). No other client header is forwarded, conditional headers included. The proxy sets its own `User-Agent`.
 
-**HEAD** is supported. A `HEAD` answered from the cache carries the stored `Content-Length` and validators; a `HEAD` miss is sent upstream as a `HEAD` and carries neither.
+**HEAD** is supported. A `HEAD` answered from the cache carries the stored `Content-Length` and validators (the provider's `ETag` and `Last-Modified` when it sent them, otherwise a generated `ETag`). A `HEAD` miss is sent upstream as a `HEAD`; it relays the provider's own `ETag` and `Last-Modified` when present, but carries no `Content-Length` and no generated `ETag`, since the proxy never saw the body.
 
 ## Status codes
 
@@ -217,7 +217,7 @@ A request served from the cache never fails because the provider is down: see `S
 
 | Header | Value |
 | --- | --- |
-| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now. `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; never older than the row's stale window (7 days by default, 1 hour for search and playlist rows). `BYPASS`: a `Range` request, never cached. |
+| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now. `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |
 | `Cache-Control` | Stored answers: `private, max-age=<seconds the entry is fresh in total>`. Everything else: `no-store`. Never the provider's own header. |
 | `Age` | On `HIT` and `STALE`: seconds since the entry was stored. On a `STALE` answer it is larger than `max-age`. Also on a Spotify playlist page `MISS` whose freshness is vouched for by an older cached snapshot. |
 | `Vary` | `Accept, Accept-Language` on stored answers |
