@@ -13,6 +13,7 @@ import type { FetchFn } from '../proxy/upstream-client.js'
 import { UPSTREAM_DECODE_BYTES, UPSTREAM_EXCERPT_CHARS } from '../proxy/proxy.service.js'
 import { MAX_TOKEN_LENGTH } from './token-endpoint.client.js'
 import type { MinterClock } from './client-credentials.minter.js'
+import { ProxyService } from '../proxy/proxy.service.js'
 import { MINTER_CLOCK, MINTERS_IN_USE, MinterRegistry } from './minter.registry.js'
 import { FORCED_REFRESH_MIN_INTERVAL_MS } from './client-credentials.minter.js'
 
@@ -301,6 +302,29 @@ describe('minted app tokens through the proxy', (): void => {
     expect(miss.status).toBe(502)
     expect(miss.body).toEqual({ error: 'Upstream request failed' })
     expect(upstream.authorizations).toHaveLength(1)
+  })
+
+  it('serves an expired entry as STALE while there is no token, instead of the 502', async (): Promise<void> => {
+    const cached = freshPath()
+    await api().get(cached).expect(200)
+    tokens.failing = true
+    clock.time += 3601 * 1000
+    await minters.minter('spotify')?.refreshNow()
+    expect(minters.states().spotify).toBe('no-token')
+    // Past the entry's 30-day freshness, inside its stale window.
+    const proxy = app.get(ProxyService)
+    const realNow = proxy.now
+    proxy.now = (): number => Date.now() + 31 * 86_400_000
+    try {
+      const res = await api().get(cached)
+
+      expect(res.status).toBe(200)
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.body).toEqual({ ok: true })
+      expect(upstream.authorizations).toHaveLength(1)
+    } finally {
+      proxy.now = realNow
+    }
   })
 
   it('answers "no token" exactly as it answers "token refused"', async (): Promise<void> => {

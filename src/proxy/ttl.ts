@@ -1,4 +1,5 @@
-const DEFAULT_MAX_SEC = 5184000 // 60 days
+/** The longest TTL stored, unless a policy row asks for longer (the 90-day AcoustID row). */
+export const DEFAULT_MAX_SEC = 5184000 // 60 days
 
 /**
  * Parse an HTTP Cache-Control header value into a directive map.
@@ -38,10 +39,14 @@ export function parseCacheControl(value?: string): Record<string, string | boole
 
 /**
  * Compute the TTL (in integer seconds) to store an upstream response under.
- * Honors s-maxage/max-age/Expires, treats `no-store`, `no-cache` and `private`
- * as uncacheable, and clamps to the provider floor and a hard maximum.
- * @param args - The cache-control/expires headers, TTL floor, current time
- *   and optional maximum TTL.
+ *
+ * `floor` (the default): honors s-maxage/max-age/Expires, treats `no-store`,
+ * `no-cache` and `private` as uncacheable, and raises the result to the floor.
+ * `fixed`: the floor, whatever the upstream's directives say, including
+ * `private` and `no-store`; for responses that are the same for every caller.
+ * Either way the result is clamped to the maximum.
+ * @param args - The cache-control/expires headers, TTL floor, current time,
+ *   optional maximum TTL and mode.
  * @returns The integer TTL in seconds, or 0 when the response is uncacheable.
  */
 export function computeTtl(args: {
@@ -50,8 +55,12 @@ export function computeTtl(args: {
   floorSec: number
   nowSec: number
   maxSec?: number
+  mode?: 'floor' | 'fixed'
 }): number {
   const maxSec = args.maxSec ?? DEFAULT_MAX_SEC
+  if (args.mode === 'fixed') {
+    return Math.floor(Math.min(args.floorSec, maxSec))
+  }
   const directives = parseCacheControl(args.cacheControl)
 
   // `no-cache` is uncacheable here for the same reason as `no-store`: this

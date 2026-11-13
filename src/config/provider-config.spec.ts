@@ -41,7 +41,7 @@ describe('assertProviderCredentialsAreInjectable', (): void => {
   const minted: ProviderDefinition = {
     key: 'itunes',
     baseUrl: 'https://example.test',
-    defaultTtlFloorSec: 60,
+    policies: [{ id: 'itunes.default', ttlSec: 60, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
     credentials: [{ kind: 'minted-bearer', minter: 'spotify' }],
   }
@@ -200,22 +200,34 @@ describe('ProviderConfigService', (): void => {
   })
 
   describe('get', (): void => {
-    it('resolves an anonymous provider with its default ttl floor', (): void => {
+    it('resolves an anonymous provider with its default policy', (): void => {
       const resolved = makeService().get('lrclib')
       expect(resolved).toBeDefined()
       expect(resolved?.key).toBe('lrclib')
-      // lrclib default floor is 1209600 (see provider-registry).
-      expect(resolved?.ttlFloorSec).toBe(1209600)
+      expect(resolved?.policies.slice(-1)[0]?.ttlSec).toBe(1209600)
     })
 
-    it('lets a TTL_FLOOR_<PROVIDER> override win', (): void => {
+    it('lets a TTL_FLOOR_<PROVIDER> override set the default row', (): void => {
       const resolved = makeService({ TTL_FLOOR_LRCLIB: '42' }).get('lrclib')
-      expect(resolved?.ttlFloorSec).toBe(42)
+      expect(resolved?.policies.slice(-1)[0]?.ttlSec).toBe(42)
     })
 
-    it('falls back to the default floor for an empty override', (): void => {
+    it('applies a TTL_FLOOR_<PROVIDER> override to the default row only', (): void => {
+      const resolved = makeService({ TTL_FLOOR_APPLEMUSIC: '42' }, ['apple_music_token']).get(
+        'applemusic',
+      )
+      const policies = resolved?.policies ?? []
+      expect(policies.slice(-1)[0]?.ttlSec).toBe(42)
+      expect(policies.slice(0, -1).map((row) => row.ttlSec)).toEqual(
+        PROVIDERS.applemusic.policies.slice(0, -1).map((row) => row.ttlSec),
+      )
+      // The shared registry is not modified.
+      expect(PROVIDERS.applemusic.policies.slice(-1)[0]?.ttlSec).toBe(86400)
+    })
+
+    it('falls back to the default row for an empty override', (): void => {
       const resolved = makeService({ TTL_FLOOR_LRCLIB: '' }).get('lrclib')
-      expect(resolved?.ttlFloorSec).toBe(1209600)
+      expect(resolved?.policies.slice(-1)[0]?.ttlSec).toBe(1209600)
     })
 
     it('returns undefined for a disallowed provider', (): void => {
@@ -232,16 +244,15 @@ describe('ProviderConfigService', (): void => {
 
     it('carries no secret value on the resolved provider', (): void => {
       const resolved = makeService({}, ['fanarttv_api_key']).get('fanarttv')
-      // The definition fields plus ttlFloorSec, and nothing else: plaintext
+      // The definition fields, and nothing else: plaintext
       // must never ride along in a per-request object.
       expect(Object.keys(resolved ?? {}).sort()).toEqual([
         'allowedPathPrefixes',
         'baseUrl',
         'credentials',
-        'defaultTtlFloorSec',
         'errorTtlSec',
         'key',
-        'ttlFloorSec',
+        'policies',
       ])
     })
 

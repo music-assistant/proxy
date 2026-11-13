@@ -1,5 +1,15 @@
 import { ProviderDefinition, ProviderKey, RegisteredProvider } from './provider.types.js'
 
+const MINUTE = 60
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+
+/**
+ * Last.fm methods whose answers are time-varying lists (planner's choice for the
+ * "recommendations" row): charts, tag and geo top lists, and per-user data.
+ */
+const LASTFM_LIST_METHOD = /^(?:chart\.|geo\.|tag\.gettop|user\.)/i
+
 /**
  * Static registry of supported upstream providers.
  *
@@ -18,7 +28,25 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     // injected X-API-KEY would be re-sent to the redirect target. Pinning
     // avoids both the extra hop and the re-send.
     baseUrl: 'https://www.theaudiodb.com',
-    defaultTtlFloorSec: 2592000,
+    policies: [
+      // Name search changes as the catalogue grows; lookups by MBID do not.
+      {
+        id: 'theaudiodb.search',
+        match: { pathPrefix: '/api/v2/json/search/' },
+        ttlSec: 24 * HOUR,
+        mode: 'floor',
+        negativeTtlSec: 24 * HOUR,
+        missCost: 3,
+        staleWindowSec: HOUR,
+      },
+      {
+        id: 'theaudiodb.default',
+        ttlSec: 30 * DAY,
+        mode: 'floor',
+        negativeTtlSec: 7 * DAY,
+        missCost: 3,
+      },
+    ],
     errorTtlSec: 60,
     credentials: [{ kind: 'header', name: 'X-API-KEY', secret: 'theaudiodb_api_key' }],
     // v2 only: it is the surface the injected header is for. v1 spells the key
@@ -38,7 +66,15 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   fanarttv: {
     key: 'fanarttv',
     baseUrl: 'https://webservice.fanart.tv',
-    defaultTtlFloorSec: 2592000,
+    policies: [
+      {
+        id: 'fanarttv.default',
+        ttlSec: 30 * DAY,
+        mode: 'floor',
+        negativeTtlSec: 24 * HOUR,
+        missCost: 1,
+      },
+    ],
     errorTtlSec: 60,
     credentials: [{ kind: 'query', name: 'api_key', secret: 'fanarttv_api_key' }],
     // v3 is the whole of the fanart.tv webservice API.
@@ -47,50 +83,82 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   lrclib: {
     key: 'lrclib',
     baseUrl: 'https://lrclib.net',
-    defaultTtlFloorSec: 1209600,
+    policies: [{ id: 'lrclib.default', ttlSec: 1209600, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
   },
   tunein: {
     key: 'tunein',
     baseUrl: 'https://opml.radiotime.com',
-    defaultTtlFloorSec: 3600,
+    policies: [{ id: 'tunein.default', ttlSec: HOUR, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
   },
   radioparadise: {
     key: 'radioparadise',
     baseUrl: 'https://api.radioparadise.com',
-    defaultTtlFloorSec: 604800,
+    policies: [{ id: 'radioparadise.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
     errorTtlSec: 60,
   },
   itunes: {
     key: 'itunes',
     baseUrl: 'https://itunes.apple.com',
-    defaultTtlFloorSec: 2592000,
+    policies: [{ id: 'itunes.default', ttlSec: 30 * DAY, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
   },
   archive: {
     key: 'archive',
     baseUrl: 'https://archive.org',
-    defaultTtlFloorSec: 604800,
+    policies: [{ id: 'archive.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
     errorTtlSec: 60,
   },
   phishin: {
     key: 'phishin',
     baseUrl: 'https://phish.in',
-    defaultTtlFloorSec: 604800,
+    policies: [{ id: 'phishin.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
     errorTtlSec: 60,
   },
   radiobrowser: {
     key: 'radiobrowser',
     // 'all.' is the round-robin API entry host; plain api.radio-browser.info 404s.
     baseUrl: 'https://all.api.radio-browser.info',
-    defaultTtlFloorSec: 86400,
+    policies: [{ id: 'radiobrowser.default', ttlSec: DAY, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
   },
   applemusic: {
     key: 'applemusic',
     baseUrl: 'https://api.music.apple.com',
-    defaultTtlFloorSec: 2592000,
+    policies: [
+      // Apple sends private/no-store on catalog responses that are the same for
+      // every caller (one app-level token), so the rows are fixed.
+      {
+        id: 'applemusic.isrc-upc',
+        // Only on the collection endpoints the filters apply to, so a filter
+        // added to any other catalog path cannot buy it the week-long TTL.
+        match: {
+          pathPattern: /^\/v1\/catalog\/[^/]+\/(?:songs|albums|music-videos)\/?$/i,
+          query: (q) => q.has('filter[isrc]') || q.has('filter[upc]'),
+        },
+        ttlSec: 7 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.search',
+        match: { pathPattern: /^\/v1\/catalog\/[^/]+\/search(?:\/|$)/i },
+        ttlSec: 6 * HOUR,
+        mode: 'fixed',
+        negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
+      {
+        id: 'applemusic.default',
+        ttlSec: 24 * HOUR,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+    ],
     errorTtlSec: 60,
     credentials: [{ kind: 'bearer', secret: 'apple_music_token' }],
     // Catalog only. Everything under /v1/me/ additionally needs a per-user
@@ -101,7 +169,28 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   lastfm: {
     key: 'lastfm',
     baseUrl: 'https://ws.audioscrobbler.com',
-    defaultTtlFloorSec: 604800,
+    policies: [
+      // Time-varying lists (charts, tag and geo top lists, per-user data) are
+      // kept a day; artist/album/track info and similar-items a week.
+      {
+        id: 'lastfm.lists',
+        // The last `method` wins, as it does for Last.fm itself.
+        match: {
+          query: (q) => LASTFM_LIST_METHOD.test(q.getAll('method').slice(-1)[0] ?? ''),
+        },
+        ttlSec: 24 * HOUR,
+        mode: 'floor',
+        negativeTtlSec: 6 * HOUR,
+        missCost: 5,
+      },
+      {
+        id: 'lastfm.default',
+        ttlSec: 7 * DAY,
+        mode: 'floor',
+        negativeTtlSec: 24 * HOUR,
+        missCost: 5,
+      },
+    ],
     errorTtlSec: 60,
     credentials: [{ kind: 'query', name: 'api_key', secret: 'lastfm_api_key' }],
     allowedPathPrefixes: ['/2.0/'],
@@ -109,7 +198,15 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   acoustid: {
     key: 'acoustid',
     baseUrl: 'https://api.acoustid.org',
-    defaultTtlFloorSec: 2592000,
+    policies: [
+      {
+        id: 'acoustid.default',
+        ttlSec: 90 * DAY,
+        mode: 'floor',
+        negativeTtlSec: 7 * DAY,
+        missCost: 5,
+      },
+    ],
     errorTtlSec: 60,
     // AcoustID names the API key parameter 'client', not 'api_key'.
     credentials: [{ kind: 'query', name: 'client', secret: 'acoustid_api_key' }],
@@ -118,7 +215,7 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   qobuz: {
     key: 'qobuz',
     baseUrl: 'https://www.qobuz.com',
-    defaultTtlFloorSec: 2592000,
+    policies: [{ id: 'qobuz.default', ttlSec: 30 * DAY, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
     credentials: [{ kind: 'header', name: 'X-App-Id', secret: 'qobuz_app_id' }],
     allowedPathPrefixes: ['/api.json/0.2/'],

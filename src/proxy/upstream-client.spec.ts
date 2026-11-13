@@ -1,4 +1,4 @@
-import { UpstreamClient } from './upstream-client.js'
+import { endedElsewhere, UpstreamClient } from './upstream-client.js'
 import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
 
 const SECRET_URL = 'https://example.test/path?api_key=realsecret'
@@ -91,5 +91,18 @@ describe('UpstreamClient', (): void => {
 
     expect(res.status).toBe(204)
     expect(res.body.length).toBe(0)
+  })
+})
+
+describe('endedElsewhere', (): void => {
+  it.each([
+    ['no redirect (empty final URL)', 'https://a.test/x', '', false],
+    ['same origin, other path', 'https://a.test/x', 'https://a.test/y?z=1', false],
+    ['another host', 'https://a.test/x', 'https://b.test/x', true],
+    ['another scheme', 'https://a.test/x', 'http://a.test/x', true],
+    ['another port', 'https://a.test/x', 'https://a.test:8443/x', true],
+    ['an unparsable final URL', 'https://a.test/x', 'not a url', true],
+  ])('%s', (_label, requested, final, expected): void => {
+    expect(endedElsewhere(requested, final)).toBe(expected)
   })
 })

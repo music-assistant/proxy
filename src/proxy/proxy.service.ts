@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
-import { BudgetService, DEFAULT_MISS_COST } from '../budget/budget.service.js'
+import { BudgetService } from '../budget/budget.service.js'
 import type { MinterKey } from '../credentials/credential.types.js'
 import { MinterRegistry } from '../minting/minter.registry.js'
 import { NoUpstreamTokenError } from '../minting/no-upstream-token.error.js'
@@ -48,10 +48,14 @@ import {
   ResolvedInjections,
   stripCredentialParams,
 } from './credential-guard.js'
-import { computeTtl } from './ttl.js'
+import { computeTtl, DEFAULT_MAX_SEC } from './ttl.js'
+import { type PolicyRow, resolvePolicy, staleWindowOf } from '../providers/policy.types.js'
 import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
+
+/** The longest an upstream 429's Retry-After holds a provider in cool-down. */
+const MAX_COOL_DOWN_SEC = 300
 
 /**
  * How many flights a caller may join in turn whose leaders were refused by the
@@ -151,6 +155,12 @@ interface GuardedRequest {
   safePath: string
   /** The inbound query with every credential-shaped parameter removed. */
   query: string
+  /**
+   * The cache-policy row for this request, resolved from the same canonical path
+   * and stripped query the cache key is hashed from: its TTL, mode, miss cost and
+   * stale window.
+   */
+  policy: PolicyRow
 }
 
 /**
@@ -161,6 +171,15 @@ interface GuardedRequest {
 @Injectable()
 export class ProxyService {
   private readonly logger = new Logger(ProxyService.name)
+
+  /** The clock freshness and cool-downs read; replaceable in specs. */
+  now: () => number = (): number => Date.now()
+
+  /**
+   * Per provider, until when (epoch ms) a stale fallback is served without
+   * asking the upstream, after it answered 429 with Retry-After. Process memory.
+   */
+  private readonly coolUntil = new Map<string, number>()
 
   constructor(
     private readonly providerConfig: ProviderConfigService,
@@ -276,6 +295,9 @@ export class ProxyService {
       normalizeHeaderValue(input.headers['accept-language']),
     )
 
+    // Stripped, then put in the one order the cache key is hashed in, so the
+    // query that is fetched and the key it is stored under always agree.
+    const query = canonicalQueryOrder(stripCredentialParams(input.query, injectedNames.query))
     const request: GuardedRequest = {
       provider: input.provider,
       client: input.client,
@@ -283,9 +305,8 @@ export class ProxyService {
       headers: this.withBoundedNegotiation(input.headers, accept, acceptLanguage),
       normPath,
       safePath: this.safePath(normPath, credentialPathPrefixes),
-      // Stripped, then put in the one order the cache key is hashed in, so the
-      // query that is fetched and the key it is stored under always agree.
-      query: canonicalQueryOrder(stripCredentialParams(input.query, injectedNames.query)),
+      query,
+      policy: resolvePolicy(resolved.policies, normPath, query),
     }
 
     if (!isPathAllowed(resolved, request.normPath)) {
@@ -311,13 +332,22 @@ export class ProxyService {
       ignoreParams: injectedNames.query,
     })
 
-    const hit = await this.redis.get(key)
-    if (hit) {
+    const cached = await this.redis.get(key)
+    if (cached !== null && cached.freshUntil > this.nowSec()) {
       this.metrics.cacheHit(request.provider)
       this.logger.debug(
-        `HIT    ${request.provider} ${request.method} ${request.safePath} (${hit.body.length}b)`,
+        `HIT    ${request.provider} ${request.method} ${request.safePath} (${cached.body.length}b)`,
       )
-      return this.toHit(hit)
+      return this.toHit(cached)
+    }
+    // Past freshUntil but still stored: the key's hard expiry is TTL + the
+    // row's stale window, so whatever is still here is a stale fallback. The
+    // request goes on as a miss and keeps it, to answer with if the upstream
+    // fails or the caller cannot pay.
+    const stale = cached ?? undefined
+    if (stale !== undefined && this.coolingDown(request.provider)) {
+      // The upstream asked us to back off; a stale answer costs it nothing.
+      return this.serveStale(stale, request, 'cool-down')
     }
 
     // HEAD gets its own coalescing slot even though it shares the cache key: a
@@ -326,8 +356,12 @@ export class ProxyService {
     const flightKey = request.method === 'HEAD' ? `${key}:HEAD` : key
     const onJoin = (): void => this.metrics.coalesced(request.provider)
 
-    return this.leaderPays(flightKey, request, onJoin, () =>
-      this.loadMiss(resolved, request, key, canon),
+    return this.leaderPays(
+      flightKey,
+      request,
+      onJoin,
+      () => this.loadMiss(resolved, request, key, canon, stale),
+      stale,
     )
   }
 
@@ -349,8 +383,10 @@ export class ProxyService {
    * @param request - The guarded request; its client pays when it leads.
    * @param onJoin - Counts a join.
    * @param load - Loads the miss once the leader has paid.
+   * @param stale - A stale fallback for this key, if one is stored.
    * @returns The flight's result.
-   * @throws BudgetExhaustedException when this caller led and was refused.
+   * @throws BudgetExhaustedException when this caller led, was refused, and has
+   * no stale fallback; with one, the fallback is the answer.
    * @throws ServiceUnavailableException when every flight joined in turn had
    * its leader refused, so this caller never got to lead.
    */
@@ -359,6 +395,7 @@ export class ProxyService {
     request: GuardedRequest,
     onJoin: () => void,
     load: () => Promise<ProxyResult>,
+    stale?: CachedEntry,
   ): Promise<ProxyResult> {
     for (let attempt = 0; attempt < MAX_FLIGHT_ATTEMPTS; attempt += 1) {
       let led = false
@@ -366,7 +403,7 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
-          await this.budget.charge(request.client, DEFAULT_MISS_COST, request.provider)
+          await this.budget.charge(request.client, request.policy.missCost, request.provider)
           return load()
         },
         onJoin,
@@ -376,14 +413,25 @@ export class ProxyService {
       } catch (error) {
         // `led` was set synchronously when run() started the loader, so it is
         // final here. Only another caller's refusal is retried.
-        if (led || !(error instanceof BudgetExhaustedException)) {
+        if (!(error instanceof BudgetExhaustedException)) {
+          throw error
+        }
+        if (led) {
+          // This caller cannot pay. A stale answer costs no upstream call, so
+          // it is a better answer than the 429 when there is one.
+          if (stale !== undefined) {
+            return this.serveStale(stale, request, 'budget')
+          }
           throw error
         }
       }
     }
     // Reached only if every flight this caller joined was led by a refused
     // client. Never someone else's 429: that would bill this caller for
-    // another client's spending.
+    // another client's spending. A stale fallback is still the better answer.
+    if (stale !== undefined) {
+      return this.serveStale(stale, request, 'flights refused')
+    }
     throw new ServiceUnavailableException(GENERIC_ERROR_MESSAGE)
   }
 
@@ -473,7 +521,7 @@ export class ProxyService {
     }
 
     // Every bypass reaches the upstream, so every one is charged, before the fetch.
-    await this.budget.charge(request.client, DEFAULT_MISS_COST, request.provider)
+    await this.budget.charge(request.client, request.policy.missCost, request.provider)
     this.metrics.bypass(request.provider)
     this.logger.debug(`BYPASS ${request.provider} ${request.method} ${request.safePath} (range)`)
     const upstreamResponse = await this.fetchUpstream(resolved, request)
@@ -494,6 +542,7 @@ export class ProxyService {
    * @param request - The guarded request.
    * @param key - The Redis cache key for this request.
    * @param canon - The canonical request string this key was hashed from.
+   * @param stale - A stale fallback for this key, served if the upstream fails.
    * @returns The freshly loaded MISS response.
    */
   private async loadMiss(
@@ -501,13 +550,14 @@ export class ProxyService {
     request: GuardedRequest,
     key: string,
     canon: string,
+    stale?: CachedEntry,
   ): Promise<ProxyResult> {
     // Every minted token this miss sends stays matched in its escaped spellings
     // until the response has been sanitized and stored (SecretValueSet.hold),
     // however many rotations happen meanwhile.
     const holds: Array<() => void> = []
     try {
-      return await this.loadMissHolding(resolved, request, key, canon, holds)
+      return await this.loadMissHolding(resolved, request, key, canon, holds, stale)
     } finally {
       for (const release of holds) {
         release()
@@ -523,6 +573,7 @@ export class ProxyService {
    * @param key - The Redis cache key for this request.
    * @param canon - The canonical request string this key was hashed from.
    * @param holds - Receives a release for each minted token sent.
+   * @param stale - A stale fallback for this key, served if the upstream fails.
    * @returns The freshly loaded MISS response.
    */
   private async loadMissHolding(
@@ -531,10 +582,11 @@ export class ProxyService {
     key: string,
     canon: string,
     holds: Array<() => void>,
+    stale: CachedEntry | undefined,
   ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
     const recheckHit = await this.redis.get(key)
-    if (recheckHit) {
+    if (recheckHit !== null && recheckHit.freshUntil > this.nowSec()) {
       // Counted as the hit it is. This request ran the loader rather than
       // joining one - `coalesced` belongs to the callers that awaited someone
       // else's flight, which SingleFlightService counts as they join - and it
@@ -555,7 +607,13 @@ export class ProxyService {
         // No valid minted token: answered exactly like a refused token below,
         // same status, body and headers, so a client cannot tell a worker
         // without a token from an upstream that refused one.
-        return this.proxyOwnedFailure()
+        return stale !== undefined
+          ? this.serveStale(stale, request, 'no token')
+          : this.proxyOwnedFailure()
+      }
+      if (error instanceof BadGatewayException && stale !== undefined) {
+        // Timeout, network error or oversized body: fetchUpstream's own 502.
+        return this.serveStale(stale, request, 'fetch failed')
       }
       throw error
     }
@@ -570,11 +628,16 @@ export class ProxyService {
         `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
           `check the configured credential: ${this.upstreamErrorExcerpt(raw.body)}`,
       )
-      return this.proxyOwnedFailure()
+      // The stale entry was fetched with a working key and says nothing about
+      // the key's state now, so it is as safe to serve as the 502.
+      return stale !== undefined
+        ? this.serveStale(stale, request, 'credential refused')
+        : this.proxyOwnedFailure()
     }
 
     const upstreamResponse = this.sanitizeUpstreamResponse(resolved, request.provider, raw)
-    const nowSec = Math.floor(Date.now() / 1000)
+    const nowSec = this.nowSec()
+    const policy = request.policy
     const storedHeaders = this.redactHeaderValues(
       filterStoredResponseHeaders(upstreamResponse.headers),
     )
@@ -603,10 +666,15 @@ export class ProxyService {
     // with the upstream's own `private`/`no-store` already discarded by the
     // sanitizer, so it sat in the cache for the full provider floor.
     if (status >= 200 && status <= 299 && !upstreamResponse.tooLarge) {
+      // The row decides: `floor` honours the upstream's directives raised to the
+      // row TTL, `fixed` stores for the row TTL whatever they say. The cap is
+      // the usual maximum, or the row's own TTL when that is longer.
       const ttl = computeTtl({
         cacheControl: upstreamResponse.headers['cache-control'],
         expires: upstreamResponse.headers['expires'],
-        floorSec: resolved.ttlFloorSec,
+        floorSec: policy.ttlSec,
+        maxSec: Math.max(DEFAULT_MAX_SEC, policy.ttlSec),
+        mode: policy.mode,
         nowSec,
       })
       if (ttl > 0 && storable) {
@@ -619,6 +687,7 @@ export class ProxyService {
           nowSec,
           upstreamUrl.safeUrl,
           ttl,
+          staleWindowOf(policy),
         )
         storedTtl = ttl
       }
@@ -629,7 +698,7 @@ export class ProxyService {
       // directive decides only whether this is stored - it is dropped from what
       // is returned and from what is stored either way - so reading it here
       // gives back nothing about the credential.
-      const ttl = this.errorTtl(resolved, raw.headers, nowSec)
+      const ttl = this.errorTtl(resolved, policy, raw.headers, nowSec)
       // `tooLarge` guards this branch for the same reason it guards the one
       // above, and it was missing here: an upstream 404 with a 40 MB body (an
       // archive.org error page, an Apple HTML 404) was written to Redis in
@@ -651,6 +720,24 @@ export class ProxyService {
       }
     } else if (status === 429 || status >= 500) {
       this.metrics.upstreamError(request.provider)
+      if (status === 429) {
+        // From the raw response: the sanitizer may already have dropped it.
+        // Only the provider's own origin may set a cool-down: a 429 from a
+        // redirect target (any host the upstream pointed us at) says nothing
+        // about the provider, and would otherwise let that host pin the
+        // provider's expired entries to STALE.
+        if (raw.crossOrigin !== true) {
+          this.noteRetryAfter(
+            request.provider,
+            raw.headers['retry-after'],
+            this.hasCredentials(resolved),
+          )
+        }
+      }
+      if (stale !== undefined) {
+        // The upstream's own Retry-After is not relayed on this path either.
+        return this.serveStale(stale, request, `upstream ${status}`)
+      }
       const retryAfter = upstreamResponse.headers['retry-after']
       // Retry-After on a credentialed provider is a shared-quota oracle: it
       // reports how close OUR key is to its limit, so it is suppressed there
@@ -673,6 +760,7 @@ export class ProxyService {
       body: upstreamResponse.body,
       cache: 'MISS',
       ageSec: 0,
+      ...(storedTtl > 0 ? { maxAgeSec: storedTtl } : {}),
     }
   }
 
@@ -878,6 +966,7 @@ export class ProxyService {
    * @param nowSec - The store timestamp in epoch seconds.
    * @param upstreamUrl - The redacted upstream URL the body came from.
    * @param ttl - Time-to-live in seconds.
+   * @param staleWindowSec - Seconds kept past freshness as a stale fallback; 0 for none.
    */
   private async store(
     key: string,
@@ -888,6 +977,7 @@ export class ProxyService {
     nowSec: number,
     upstreamUrl: string,
     ttl: number,
+    staleWindowSec = 0,
   ): Promise<void> {
     // Last line of defence before anything is persisted. Both audit fields have
     // already been redacted; if a configured secret survived that, skip the
@@ -905,10 +995,11 @@ export class ProxyService {
       headers,
       body,
       storedAt: nowSec,
+      freshUntil: nowSec + ttl,
       upstreamUrl,
       canon,
     }
-    await this.redis.set(key, entry, ttl)
+    await this.redis.set(key, entry, ttl, staleWindowSec)
   }
 
   /**
@@ -1086,14 +1177,98 @@ export class ProxyService {
    * @returns The HIT proxy result with computed ageSec.
    */
   private toHit(entry: CachedEntry): ProxyResult {
-    const nowSec = Math.floor(Date.now() / 1000)
+    return this.fromEntry(entry, 'HIT')
+  }
+
+  /**
+   * Answers with a stale fallback. Never rewrites the entry or extends its
+   * expiry, and never relays anything from the upstream answer it replaces.
+   * @param entry - The stale entry.
+   * @param request - The guarded request.
+   * @param reason - Why, for the debug log.
+   * @returns The STALE result.
+   */
+  private serveStale(entry: CachedEntry, request: GuardedRequest, reason: string): ProxyResult {
+    this.metrics.cacheStale(request.provider)
+    this.logger.debug(
+      `STALE  ${request.provider} ${request.method} ${request.safePath} (${reason})`,
+    )
+    return this.fromEntry(entry, 'STALE')
+  }
+
+  /**
+   * Maps a stored entry to a result. `max-age` is the entry's freshness
+   * lifetime and `Age` how long ago it was stored, so a stale answer shows an
+   * `Age` greater than its `max-age`, as RFC 9111 requires.
+   * @param entry - The stored entry.
+   * @param cache - HIT or STALE.
+   * @returns The result.
+   */
+  private fromEntry(entry: CachedEntry, cache: 'HIT' | 'STALE'): ProxyResult {
     return {
       status: entry.status,
       headers: { ...entry.headers },
       body: entry.body,
-      cache: 'HIT',
-      ageSec: Math.max(0, nowSec - entry.storedAt),
+      cache,
+      ageSec: Math.max(0, this.nowSec() - entry.storedAt),
+      maxAgeSec: Math.max(0, entry.freshUntil - entry.storedAt),
     }
+  }
+
+  /**
+   * The current time in epoch seconds, from the replaceable clock.
+   * @returns Seconds.
+   */
+  private nowSec(): number {
+    return Math.floor(this.now() / 1000)
+  }
+
+  /**
+   * Whether the provider asked us to back off and that has not run out yet.
+   * @param provider - The provider key.
+   * @returns True while cooling down.
+   */
+  private coolingDown(provider: string): boolean {
+    const until = this.coolUntil.get(provider)
+    return until !== undefined && until > this.now()
+  }
+
+  /**
+   * Starts a cool-down from an upstream 429's Retry-After (delay-seconds or an
+   * HTTP date), capped at MAX_COOL_DOWN_SEC. The header itself is never relayed.
+   *
+   * For a credentialed provider the delay is rounded up to whole minutes: the
+   * moment STALE turns back into MISS is visible to any caller, and an exact
+   * delay would relay the Retry-After for OUR key that the 429 path suppresses.
+   * @param provider - The provider key.
+   * @param retryAfter - The raw header, if any.
+   * @param credentialed - Whether the provider carries one of our credentials.
+   * @returns Nothing.
+   */
+  private noteRetryAfter(
+    provider: string,
+    retryAfter: string | undefined,
+    credentialed: boolean,
+  ): void {
+    if (retryAfter === undefined) {
+      return
+    }
+    const trimmed = retryAfter.trim()
+    // Digits only, so an absurdly long value parses to Infinity and is capped.
+    let delaySec = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN
+    if (Number.isNaN(delaySec)) {
+      const at = Date.parse(trimmed)
+      delaySec = Number.isNaN(at) ? NaN : (at - this.now()) / 1000
+    }
+    if (!(delaySec > 0)) {
+      return
+    }
+    delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
+    if (credentialed) {
+      delaySec = Math.min(Math.ceil(delaySec / 60) * 60, MAX_COOL_DOWN_SEC)
+    }
+    const until = this.now() + delaySec * 1000
+    this.coolUntil.set(provider, Math.max(until, this.coolUntil.get(provider) ?? 0))
   }
 
   /**
@@ -1155,21 +1330,26 @@ export class ProxyService {
    * as they do on the success path. This branch used to return the budget
    * unconditionally, so a 404 explicitly marked `no-store` was cached for the
    * whole fleet for a minute, which TTL policy item 1 says it never is.
+   * The row's negative TTL wins; without one, ERROR_TTL_SECONDS, then the
+   * provider's error TTL. A `fixed` row stores it whatever the directives say.
    * @param resolved - The resolved provider definition supplying the fallback TTL.
+   * @param policy - The request's policy row.
    * @param headers - The upstream response headers, read for Cache-Control.
    * @param nowSec - The current time in epoch seconds.
    * @returns The error TTL in seconds, or 0 when the upstream forbids storing it.
    */
   private errorTtl(
     resolved: ResolvedProvider,
+    policy: PolicyRow,
     headers: Record<string, string>,
     nowSec: number,
   ): number {
-    const budget = this.configuredErrorTtl(resolved)
+    const budget = policy.negativeTtlSec ?? this.configuredErrorTtl(resolved)
     return computeTtl({
       cacheControl: headers['cache-control'],
       floorSec: budget,
       maxSec: budget,
+      mode: policy.mode,
       nowSec,
     })
   }

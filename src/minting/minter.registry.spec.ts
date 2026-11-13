@@ -123,7 +123,7 @@ describe('mintersInUse', (): void => {
     const minted: ProviderDefinition = {
       key: 'itunes',
       baseUrl: 'https://example.test',
-      defaultTtlFloorSec: 1,
+      policies: [{ id: 'itunes.default', ttlSec: 1, mode: 'floor', missCost: 1 }],
       errorTtlSec: 1,
       credentials: [{ kind: 'minted-bearer', minter: 'tidal' }],
     }

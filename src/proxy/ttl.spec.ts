@@ -1,4 +1,4 @@
-import { parseCacheControl, computeTtl } from './ttl.js'
+import { computeTtl, DEFAULT_MAX_SEC, parseCacheControl } from './ttl.js'
 
 describe('parseCacheControl', (): void => {
   it('parses valued and boolean directives', (): void => {
@@ -142,5 +142,36 @@ describe('computeTtl', (): void => {
     })
     expect(Number.isInteger(ttl)).toBe(true)
     expect(ttl).toBe(120)
+  })
+})
+
+describe('computeTtl in fixed mode', (): void => {
+  const nowSec = 1_000_000
+
+  it.each([
+    ['private, no-store', undefined],
+    ['no-cache', undefined],
+    ['max-age=5', undefined],
+    ['s-maxage=999999', undefined],
+    [undefined, 'Thu, 01 Jan 1970 00:00:00 GMT'],
+  ])('returns the row TTL whatever the upstream says (%s %s)', (cacheControl, expires): void => {
+    expect(computeTtl({ cacheControl, expires, floorSec: 86_400, nowSec, mode: 'fixed' })).toBe(
+      86_400,
+    )
+  })
+
+  it('still clamps to the maximum', (): void => {
+    expect(computeTtl({ floorSec: 100, maxSec: 50, nowSec, mode: 'fixed' })).toBe(50)
+  })
+
+  it('lets a row TTL beyond the default cap through when the cap is raised to it', (): void => {
+    const ninetyDays = 90 * 86_400
+    expect(
+      computeTtl({
+        floorSec: ninetyDays,
+        maxSec: Math.max(DEFAULT_MAX_SEC, ninetyDays),
+        nowSec,
+      }),
+    ).toBe(ninetyDays)
   })
 })

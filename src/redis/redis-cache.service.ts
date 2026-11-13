@@ -17,6 +17,16 @@ function describe(error: unknown): string {
 }
 
 /**
+ * Reads an epoch-seconds field.
+ * @param value - The stored string, or null.
+ * @returns The number, or 0 when absent or unparsable.
+ */
+function parseEpoch(value: string | null): number {
+  const parsed = Number(value)
+  return value !== null && value !== '' && Number.isFinite(parsed) ? parsed : 0
+}
+
+/**
  * Binary-safe Redis-backed cache for proxied upstream responses.
  * Entries are stored as a hash; the body is written/read as a raw Buffer.
  *
@@ -33,7 +43,7 @@ function describe(error: unknown): string {
  * logged. A read fault is a `warn`: it is indistinguishable from a miss to the
  * caller and the request still succeeds. A write fault is an `error`: nothing
  * downstream notices, the entry silently is not there, and the next identical
- * request pays for another upstream fetch. Keys are `mapx:v2:<sha256>` hashes,
+ * request pays for another upstream fetch. Keys are `mapx:v3:<sha256>` hashes,
  * so naming one in a log leaks nothing about the request behind it. The error's
  * own name is logged too, so a `SyntaxError` from a poisoned entry is
  * distinguishable at a glance from a `ReplyError` out of Redis.
@@ -60,11 +70,12 @@ export class RedisCacheService {
         return null
       }
 
-      const [status, headers, storedAt, upstream, canon] = await this.redis.hmget(
+      const [status, headers, storedAt, freshUntil, upstream, canon] = await this.redis.hmget(
         key,
         'status',
         'headers',
         'storedAt',
+        'freshUntil',
         'upstream',
         'canon',
       )
@@ -77,7 +88,10 @@ export class RedisCacheService {
         status: Number(status),
         headers: JSON.parse(headers) as Record<string, string>,
         body,
-        storedAt: Number(storedAt),
+        storedAt: parseEpoch(storedAt),
+        // Missing or unparsable reads as 0, already stale: an entry whose
+        // freshness cannot be told is never served as fresh.
+        freshUntil: parseEpoch(freshUntil),
         upstreamUrl: upstream ?? '',
         canon: canon ?? '',
       }
@@ -93,26 +107,30 @@ export class RedisCacheService {
 
   /**
    * Writes a cache entry as a hash and sets its expiry in a single pipeline.
+   * The key expires after the TTL plus the stale window: fresh until
+   * `freshUntil`, then kept as a stale fallback for the window.
    *
    * Never throws: the response this entry was built from has already been
    * fetched successfully and is about to be returned, so a storage fault must
    * not be allowed to discard it.
    * @param key - Redis hash key to write under.
    * @param entry - The entry (status, headers, body, metadata) to store.
-   * @param ttlSec - Time-to-live in seconds.
+   * @param ttlSec - Seconds the entry is fresh.
+   * @param staleWindowSec - Seconds it is kept after that as a stale fallback; 0 for none.
    */
-  async set(key: string, entry: CachedEntry, ttlSec: number): Promise<void> {
+  async set(key: string, entry: CachedEntry, ttlSec: number, staleWindowSec = 0): Promise<void> {
     try {
       const pipeline = this.redis.pipeline()
       pipeline.hset(key, {
         status: String(entry.status),
         headers: JSON.stringify(entry.headers),
         storedAt: String(entry.storedAt),
+        freshUntil: String(entry.freshUntil),
         upstream: entry.upstreamUrl,
         canon: entry.canon,
         body: entry.body,
       })
-      pipeline.expire(key, ttlSec)
+      pipeline.expire(key, ttlSec + Math.max(0, staleWindowSec))
 
       // `exec()` reports a per-command failure INSIDE its result array and only
       // rejects when the pipeline as a whole could not be run, so an `OOM

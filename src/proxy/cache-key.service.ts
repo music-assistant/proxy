@@ -367,11 +367,11 @@ export function canonicalize(input: CacheKeyInput): string {
  * caller's own key and cached for the whole fleet. Bumping the prefix
  * abandons them rather than relying on an operator remembering to flush.
  * @param canon - The canonical request string.
- * @returns The `mapx:v2:`-prefixed SHA-256 cache key.
+ * @returns The `mapx:v3:`-prefixed SHA-256 cache key.
  */
 export function cacheKeyFromCanon(canon: string): string {
   const hash = createHash('sha256').update(canon).digest('hex')
-  return `mapx:v2:${hash}`
+  return `mapx:v3:${hash}`
 }
 
 @Injectable()

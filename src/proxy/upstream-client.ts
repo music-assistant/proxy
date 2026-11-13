@@ -7,6 +7,25 @@ export type FetchFn = typeof fetch
 export const UPSTREAM_FETCH = Symbol('UPSTREAM_FETCH')
 
 /**
+ * Whether a fetch ended on another origin than the one requested, after
+ * following redirects. An empty final URL (a constructed Response, as in
+ * tests) means no redirect was followed.
+ * @param requested - The URL asked for.
+ * @param final - `Response.url`.
+ * @returns True when the origins differ.
+ */
+export function endedElsewhere(requested: string, final: string): boolean {
+  if (final === '') {
+    return false
+  }
+  try {
+    return new URL(final).origin !== new URL(requested).origin
+  } catch {
+    return true
+  }
+}
+
+/**
  * Thin wrapper around an injected fetch with timeout and response size guards.
  * Network failures and timeouts are surfaced as UpstreamException.
  */
@@ -63,6 +82,7 @@ export class UpstreamClient {
         headers,
         body,
         tooLarge,
+        crossOrigin: endedElsewhere(input.url, res.url),
       }
     } catch (error) {
       if (error instanceof UpstreamException) {
