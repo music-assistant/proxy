@@ -192,6 +192,14 @@ describe('parseTokenResponse', (): void => {
     ['with a token that would break a header', '{"access_token":"a b\\r\\nX: y"}'],
     ['with another token type', '{"access_token":"tok-0123456789abcdef","token_type":"mac"}'],
     ['with a token too short to mask safely', '{"access_token":"http"}'],
+    [
+      'with a quote, which JSON would escape',
+      JSON.stringify({ access_token: 'abcdefghijklmnop"q' }),
+    ],
+    [
+      'with a backslash, which JSON would escape',
+      JSON.stringify({ access_token: 'abcdefghijklmnop\\q' }),
+    ],
     ['with an absurdly long token', JSON.stringify({ access_token: 'x'.repeat(4097) })],
   ])('refuses a response %s', (_label, body): void => {
     expect((): unknown => parseTokenResponse(body)).toThrow(TokenEndpointError)

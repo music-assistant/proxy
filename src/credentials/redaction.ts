@@ -49,8 +49,9 @@ export function collectSecretValues(env: Record<string, string | undefined>): st
  * Secret values that only exist at runtime: the proxy's minted upstream app
  * tokens. A value is added before it is first used, and a superseded token
  * stays masked long after it stopped being valid, so a token that turns up in
- * a late log line is still caught. Bounded: past MAX_RUNTIME_SECRET_VALUES the
- * oldest is dropped. Every redactor scans for every value on the response
+ * a late log line is still caught. Each minter's current token is pinned and
+ * never evicted; the retired ones form a history bounded by
+ * MAX_RUNTIME_SECRET_VALUES, oldest dropped first. Every redactor scans for every value on the response
  * path, so an unbounded set would grow that cost for the life of the process;
  * the oldest of 64 tokens is a day or more past its expiry at normal lifetimes.
  *
@@ -65,7 +66,10 @@ export class SecretValueSet {
    */
   constructor(private readonly limit: number = MAX_RUNTIME_SECRET_VALUES) {}
 
+  /** Retired values, oldest first; bounded by `limit`. */
   private readonly entries = new Set<string>()
+  /** The current value of each slot (one per minter); never evicted. */
+  private readonly pinned = new Map<string, string>()
   private changes = 0
 
   /**
@@ -89,11 +93,38 @@ export class SecretValueSet {
   }
 
   /**
-   * The values added so far, oldest first.
+   * Makes `value` the current value of `slot`, masked until it is replaced, and
+   * moves the slot's previous value into the bounded history. A current token
+   * must never be evicted by other slots' churn: a short-lived token refreshed
+   * every few seconds would otherwise push a long-lived one out of the history
+   * while it is still in use.
+   * @param slot - The owner, e.g. a minter key.
+   * @param value - The new current value.
+   * @returns True when the value is now masked, false when it was too short.
+   */
+  pin(slot: string, value: string): boolean {
+    if (value.length < MIN_MASKABLE_LENGTH) {
+      return false
+    }
+    const previous = this.pinned.get(slot)
+    if (previous === value) {
+      return true
+    }
+    this.pinned.set(slot, value)
+    this.changes += 1
+    if (previous !== undefined && ![...this.pinned.values()].includes(previous)) {
+      this.add(previous)
+    }
+    return true
+  }
+
+  /**
+   * Every masked value: the retired history, oldest first, then the current
+   * value of each slot.
    * @returns A snapshot.
    */
   values(): string[] {
-    return [...this.entries]
+    return [...new Set([...this.entries, ...this.pinned.values()])]
   }
 
   /**

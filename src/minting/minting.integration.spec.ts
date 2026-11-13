@@ -46,22 +46,31 @@ class ManualClock implements MinterClock {
 class TokenEndpoint {
   readonly issued: string[] = []
   failing = false
+  /** When set, every exchange hands back this same token. */
+  fixed: string | undefined = undefined
   private readonly issue = fakeTokenEndpoint({ tokens: this.issued })
-  readonly fetch: FetchFn = async (input, init) =>
-    this.failing
-      ? new Response('{"error":"server_error"}', { status: 503 })
-      : this.issue(input, init)
+  readonly fetch: FetchFn = async (input, init) => {
+    if (this.failing) {
+      return new Response('{"error":"server_error"}', { status: 503 })
+    }
+    if (this.fixed !== undefined) {
+      return new Response(JSON.stringify({ access_token: this.fixed, expires_in: 3600 }), {
+        status: 200,
+      })
+    }
+    return this.issue(input, init)
+  }
 }
 
 /** An upstream that records the Authorization it was sent and answers as scripted. */
 class Upstream {
   readonly authorizations: Array<string | undefined> = []
-  respond: (authorization: string | undefined) => Response = (): Response =>
+  respond: (authorization: string | undefined) => Response | Promise<Response> = (): Response =>
     new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
   readonly fetch: FetchFn = async (_input, init) => {
     const authorization = (init?.headers as Record<string, string> | undefined)?.authorization
     this.authorizations.push(authorization)
-    return this.respond(authorization)
+    return await this.respond(authorization)
   }
 }
 
@@ -152,6 +161,7 @@ describe('minted app tokens through the proxy', (): void => {
     upstream.respond = (): Response =>
       new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
     tokens.failing = false
+    tokens.fixed = undefined
     await minters.minter('spotify')?.refreshNow()
     await minters.minter('tidal')?.refreshNow()
     expect(minters.states()).toEqual({ spotify: 'ok', tidal: 'ok' })
@@ -277,6 +287,48 @@ describe('minted app tokens through the proxy', (): void => {
     upstream.authorizations.length = 0
     await api().get(path)
     expect(upstream.authorizations.length).toBeGreaterThan(0)
+  })
+
+  it('retries with a token another request already minted, without forcing a refresh', async (): Promise<void> => {
+    const stale = minters.current('spotify')
+    const forcedBefore = metrics().providers['itunes']?.minterForcedRefresh ?? 0
+    // While this request waits on its 401, another request's refresh replaces
+    // the token. The forced-refresh floor has not passed, so only reusing the
+    // newer token can save this request.
+    upstream.respond = async (authorization): Promise<Response> => {
+      if (authorization === `Bearer ${stale}`) {
+        await minters.minter('spotify')?.refreshNow()
+        return new Response('{"error":"invalid_token"}', { status: 401 })
+      }
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(200)
+    expect(upstream.authorizations).toEqual([
+      `Bearer ${stale}`,
+      `Bearer ${minters.current('spotify')}`,
+    ])
+    expect(metrics().providers['itunes']?.minterForcedRefresh ?? 0).toBe(forcedBefore)
+  })
+
+  it('does not retry when the refresh hands back the token that was refused', async (): Promise<void> => {
+    pastForcedRefreshFloor()
+    const stale = minters.current('spotify') ?? ''
+    tokens.fixed = stale
+    upstream.respond = (): Response => new Response('{"error":"invalid_token"}', { status: 401 })
+    const issued = tokens.issued.length
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(502)
+    expect(upstream.authorizations).toEqual([`Bearer ${stale}`])
+    expect(minters.current('spotify')).toBe(stale)
+    expect(tokens.issued.length).toBe(issued)
   })
 
   it('does not force a refresh within the floor after the last exchange', async (): Promise<void> => {

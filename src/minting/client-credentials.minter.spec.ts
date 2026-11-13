@@ -167,19 +167,19 @@ describe('ClientCredentialsMinter', (): void => {
     h.answers.push(issued)
     // Record, at the moment the token is masked, whether it was already usable.
     let currentWhenMasked: string | undefined | null = null
-    const add = runtimeSecretValues.add.bind(runtimeSecretValues)
-    runtimeSecretValues.add = (value: string): boolean => {
+    const pin = runtimeSecretValues.pin.bind(runtimeSecretValues)
+    runtimeSecretValues.pin = (slot: string, value: string): boolean => {
       if (value === issued.accessToken) {
         currentWhenMasked = h.minter.current()
       }
-      return add(value)
+      return pin(slot, value)
     }
 
     try {
       h.minter.start()
       await settle()
     } finally {
-      runtimeSecretValues.add = add
+      runtimeSecretValues.pin = pin
     }
 
     expect(currentWhenMasked).toBeUndefined()
@@ -401,10 +401,36 @@ describe('SecretValueSet', (): void => {
     expect(set.version).toBeGreaterThan(before)
   })
 
+  it('never evicts a pinned current value, however many retire', (): void => {
+    const set = new SecretValueSet(3)
+    set.pin('spotify', 'spotify-current')
+    for (let n = 0; n < 10; n += 1) set.pin('tidal', `tidal-token-${n}`)
+
+    expect(set.values()).toContain('spotify-current')
+    expect(set.values()).toContain('tidal-token-9')
+    // The retired tidal tokens keep only the three newest.
+    expect(set.values()).toEqual([
+      'tidal-token-6',
+      'tidal-token-7',
+      'tidal-token-8',
+      'spotify-current',
+      'tidal-token-9',
+    ])
+  })
+
+  it('retires the previous value of a slot into the history when it is replaced', (): void => {
+    const set = new SecretValueSet(5)
+    set.pin('spotify', 'spotify-first')
+    set.pin('spotify', 'spotify-second')
+    expect(set.values()).toEqual(['spotify-first', 'spotify-second'])
+  })
+
   it('keeps the process-wide set bounded', (): void => {
     for (let n = 0; n < MAX_RUNTIME_SECRET_VALUES + 5; n += 1) {
       runtimeSecretValues.add(`bounded-${n}-${Math.random().toString(36).slice(2)}`)
     }
-    expect(runtimeSecretValues.values().length).toBe(MAX_RUNTIME_SECRET_VALUES)
+    // The retired history is bounded; the current token of each minter (two)
+    // is kept on top of it.
+    expect(runtimeSecretValues.values().length).toBeLessThanOrEqual(MAX_RUNTIME_SECRET_VALUES + 2)
   })
 })

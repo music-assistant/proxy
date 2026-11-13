@@ -230,7 +230,7 @@ export class ClientCredentialsMinter implements TokenMinter {
 
     // Masked first, current second: no window in which it is usable but not
     // yet redacted. A token too short to mask safely is never used.
-    if (!runtimeSecretValues.add(issued.accessToken)) {
+    if (!runtimeSecretValues.pin(this.key, issued.accessToken)) {
       this.fail('token too short to mask')
       return false
     }
