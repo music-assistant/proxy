@@ -307,7 +307,9 @@ The upstream's `Cache-Control` is no longer the truth once a row can override it
 
 - a stored entry served as `HIT` or `STALE`: `Cache-Control: private, max-age=<freshUntil − storedAt>` and `Age: <now − storedAt>`. A stale answer therefore shows `Age` greater than `max-age`, as RFC 9111 requires. `private` because each response goes to one registered client;
 - a `MISS` that was stored: the same `max-age`, no `Age`;
-- anything not stored (`BYPASS`, errors, responses too large to store): `Cache-Control: no-store`.
+- anything not stored (`BYPASS`, errors, responses too large to store): `Cache-Control: no-store`. It is the default, set by a global middleware before the token guard runs, so a refused token (`400`/`401`) and anything an exception filter answers carry it too; the proxy replaces it only on an answer it stored.
+
+A stored answer also carries `Vary: Accept, Accept-Language`, because the cache key includes both (bounded), so a client cache must not reuse an English JSON answer for a German XML request to the same URL.
 
 `X-Cache` is `HIT`, `MISS`, `STALE` or `BYPASS`. No `Warning` header is emitted, because RFC 9111 made it obsolete.
 
@@ -351,7 +353,7 @@ Each cached entry is **one Redis Hash** keyed by the cache key, with fields:
 | `canon`    | The canonical key input string (debug/audit)                    |
 | `body`     | The raw response body as a Buffer (uncompressed bytes)          |
 
-Writes use a pipeline: `hset` of all fields followed by `expire` with the **hard expiry**, which is TTL + the row's stale window, so no entry is ever left without an expiry. A read treats an entry past `freshUntil` as stale, and so does an entry with a missing or unparsable `freshUntil`. Negative entries (`404`/`410`) are written with a stale window of 0. Bodies larger than `MAX_CACHEABLE_BYTES` are **not** stored - the response is still streamed to the client, just not cached.
+Reads fetch every field in one `HMGET` (binary for the body only), so a refresh by another worker landing between two reads cannot pair one write's body with another's headers and `freshUntil`. Writes use a pipeline: `hset` of all fields followed by `expire` with the **hard expiry**, which is TTL + the row's stale window, so no entry is ever left without an expiry. A read treats an entry past `freshUntil` as stale, and so does an entry with a missing or unparsable `freshUntil`. Negative entries (`404`/`410`) are written with a stale window of 0. Bodies larger than `MAX_CACHEABLE_BYTES` are **not** stored - the response is still streamed to the client, just not cached.
 
 The cache Valkey runs `allkeys-lfu`, which evicts by access frequency and ignores TTL. A long hard expiry therefore does not protect a stale key: cold stale entries are evicted first under memory pressure. That bounds the memory cost of the stale window, at the price of losing cold entries just when an outage would make them useful.
 

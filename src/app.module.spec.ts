@@ -12,6 +12,7 @@ import {
   isRedactedLogHeader,
   readPackageVersion,
   removePoweredByHeader,
+  defaultNoStore,
   redactLoggedPathCredentials,
   scrubSerializedRequest,
 } from './app.module.js'
@@ -434,6 +435,7 @@ describe('removePoweredByHeader', (): void => {
     new AppModule().configure(consumer)
 
     expect(applied).toContain(removePoweredByHeader)
+    expect(applied).toContain(defaultNoStore)
   })
 })
 

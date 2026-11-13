@@ -112,6 +112,11 @@ export class ProxyController {
       'Cache-Control',
       result.maxAgeSec === undefined ? 'no-store' : `private, max-age=${result.maxAgeSec}`,
     )
+    if (result.maxAgeSec !== undefined) {
+      // The cache key includes the bounded Accept and Accept-Language, so a
+      // client cache reusing this answer must key on them too.
+      res.setHeader('Vary', 'Accept, Accept-Language')
+    }
     if (result.cache === 'HIT' || result.cache === 'STALE') {
       res.setHeader('Age', String(result.ageSec))
     }

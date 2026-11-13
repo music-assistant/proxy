@@ -65,19 +65,24 @@ export class RedisCacheService {
    */
   async get(key: string): Promise<CachedEntry | null> {
     try {
-      const body = await this.redis.hgetBuffer(key, 'body')
-      if (!body) {
-        return null
-      }
-
-      const [status, headers, storedAt, freshUntil, upstream, canon] = await this.redis.hmget(
+      // One command, so the fields describe one write: two reads could pair
+      // the body of one write with the headers and freshUntil of another
+      // worker's refresh landing in between. Only the body stays binary.
+      const [body, ...fields] = await this.redis.hmgetBuffer(
         key,
+        'body',
         'status',
         'headers',
         'storedAt',
         'freshUntil',
         'upstream',
         'canon',
+      )
+      if (!body) {
+        return null
+      }
+      const [status, headers, storedAt, freshUntil, upstream, canon] = fields.map((field) =>
+        field === null ? null : field.toString('utf8'),
       )
 
       if (status === null || headers === null) {

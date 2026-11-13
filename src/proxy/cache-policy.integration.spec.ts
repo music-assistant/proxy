@@ -515,6 +515,36 @@ describe('cache policy through the proxy', (): void => {
       expect(res.headers['cache-control']).toBe('no-store')
     })
 
+    it.each([
+      ['no token', undefined, 401],
+      ['a malformed token', 'Bearer not-a-jwt', 400],
+      ['a foreign scheme', 'Basic dXNlcjpwYXNz', 400],
+    ] as const)(
+      'marks a token-guard refusal with %s no-store',
+      async (_label, authorization, status): Promise<void> => {
+        const call = request(app.getHttpServer() as Parameters<typeof request>[0]).get(lrclib())
+        const res = await (authorization === undefined
+          ? call
+          : call.set('Authorization', authorization))
+
+        expect(res.status).toBe(status)
+        expect(res.headers['cache-control']).toBe('no-store')
+        expect(upstream.calls).toBe(0)
+      },
+    )
+
+    it('varies a cacheable answer on Accept and Accept-Language, and only that', async (): Promise<void> => {
+      const path = lrclib()
+      const miss = await api().get(path)
+      const hit = await api().get(path)
+      upstream.answer({ status: 500, body: '{}' })
+      const error = await api().get(lrclib())
+
+      expect(miss.headers['vary']).toBe('Accept, Accept-Language')
+      expect(hit.headers['vary']).toBe('Accept, Accept-Language')
+      expect(error.headers['vary']).toBeUndefined()
+    })
+
     it('marks a refusal no-store', async (): Promise<void> => {
       const res = await api().get('/v1/nope/x')
 
