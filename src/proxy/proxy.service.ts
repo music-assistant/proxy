@@ -514,38 +514,19 @@ export class ProxyService {
       return this.toHit(recheckHit)
     }
 
-    const upstreamUrl = this.buildUpstreamUrl(resolved, request)
-    this.logger.debug(
-      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
-    )
-    const minter = this.mintedBy(resolved)
-    // The token this attempt carries: fetchUpstream reads the same current()
-    // synchronously as it starts, before anything can replace it.
-    const sent = minter === undefined ? undefined : this.minters.current(minter)
-    let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
-
-    // A 401 on a minted app token may only mean that token went stale before its
-    // stated expiry. Retry once, and only with a token this request has not
-    // tried: if another request already replaced it, use that; if it is still
-    // current, force a refresh (rate-limited by the minter) and use the result,
-    // unless the endpoint handed back the same token. Whatever the retry gets
-    // takes the normal path, so a second 401 is the proxy-owned 502 below. A 403
-    // is about what the token may do, not whether it is valid, and is not retried.
-    if (minter !== undefined && sent !== undefined && raw.status === 401) {
-      let current = this.minters.current(minter)
-      if (current === sent) {
-        if (await this.minters.forceRefresh(minter)) {
-          this.metrics.minterForcedRefresh(request.provider)
-        }
-        current = this.minters.current(minter)
+    let fetched: { raw: UpstreamResponse; upstreamUrl: UpstreamUrl }
+    try {
+      fetched = await this.fetchMiss(resolved, request)
+    } catch (error) {
+      if (error instanceof NoUpstreamTokenError) {
+        // No valid minted token: answered exactly like a refused token below,
+        // same status, body and headers, so a client cannot tell a worker
+        // without a token from an upstream that refused one.
+        return this.proxyOwnedFailure()
       }
-      if (current !== undefined && current !== sent) {
-        this.logger.debug(
-          `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, newer token)`,
-        )
-        raw = await this.fetchUpstream(resolved, request, upstreamUrl)
-      }
+      throw error
     }
+    const { raw, upstreamUrl } = fetched
 
     if (this.isCredentialStateOracle(resolved, raw.status)) {
       // An upstream 401/403 tells the client whether our key is missing, valid,
@@ -556,13 +537,7 @@ export class ProxyService {
         `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
           `check the configured credential: ${this.upstreamErrorExcerpt(raw.body)}`,
       )
-      return {
-        status: 502,
-        headers: { ...GENERIC_ERROR_HEADERS },
-        body: Buffer.from(GENERIC_ERROR_BODY),
-        cache: 'MISS',
-        ageSec: 0,
-      }
+      return this.proxyOwnedFailure()
     }
 
     const upstreamResponse = this.sanitizeUpstreamResponse(resolved, request.provider, raw)
@@ -666,6 +641,53 @@ export class ProxyService {
       cache: 'MISS',
       ageSec: 0,
     }
+  }
+
+  /**
+   * Fetches a miss from upstream, with the one retry a refused minted token gets.
+   * @param resolved - The resolved provider definition.
+   * @param request - The guarded request.
+   * @returns The upstream response and the URL it came from.
+   * @throws NoUpstreamTokenError when a minted provider has no valid token.
+   */
+  private async fetchMiss(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+  ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
+    const upstreamUrl = this.buildUpstreamUrl(resolved, request)
+    this.logger.debug(
+      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
+    )
+    const minter = this.mintedBy(resolved)
+    // The token this attempt carries: fetchUpstream reads the same current()
+    // synchronously as it starts, before anything can replace it.
+    const sent = minter === undefined ? undefined : this.minters.current(minter)
+    let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+
+    // A 401 on a minted app token may only mean that token went stale before its
+    // stated expiry. Retry once, and only with a token this request has not
+    // tried: if another request already replaced it, use that; if it is still
+    // current, force a refresh (rate-limited by the minter) and use the result,
+    // unless the endpoint handed back the same token. Whatever the retry gets
+    // takes the normal path, so a second 401 is the proxy-owned 502 in loadMiss. A 403
+    // is about what the token may do, not whether it is valid, and is not retried.
+    if (minter !== undefined && sent !== undefined && raw.status === 401) {
+      let current = this.minters.current(minter)
+      if (current === sent) {
+        if (await this.minters.forceRefresh(minter)) {
+          this.metrics.minterForcedRefresh(request.provider)
+        }
+        current = this.minters.current(minter)
+      }
+      if (current !== undefined && current !== sent) {
+        this.logger.debug(
+          `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, newer token)`,
+        )
+        raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+      }
+    }
+
+    return { raw, upstreamUrl }
   }
 
   /**
@@ -911,15 +933,30 @@ export class ProxyService {
     } catch (error) {
       if (error instanceof NoUpstreamTokenError) {
         // The provider is configured (its exchange secrets are set) but its
-        // minter holds no valid token right now. That is an upstream failure,
-        // answered like one: the proxy-owned 502, never the 404 a provider
-        // without credentials gets, so token state is not an oracle. Only the
-        // miss path gets here; hits are still served.
+        // minter holds no valid token right now. loadMiss answers it with the
+        // proxy-owned 502, never the 404 a provider without credentials gets,
+        // so token state is not an oracle. Only the miss path gets here; hits
+        // are still served.
         this.metrics.upstreamError(resolved.key)
         this.logger.warn(`NOTOKEN ${resolved.key}: ${error.message}`)
-        throw new BadGatewayException(GENERIC_ERROR_MESSAGE)
       }
       throw error
+    }
+  }
+
+  /**
+   * The proxy-owned failure answered for any credential trouble: an upstream
+   * 401/403 on our key, or no valid minted token. One shape for all of them,
+   * so the response says nothing about which it was.
+   * @returns A 502 MISS with the generic body; never cached.
+   */
+  private proxyOwnedFailure(): ProxyResult {
+    return {
+      status: 502,
+      headers: { ...GENERIC_ERROR_HEADERS },
+      body: Buffer.from(GENERIC_ERROR_BODY),
+      cache: 'MISS',
+      ageSec: 0,
     }
   }
 

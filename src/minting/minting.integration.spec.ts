@@ -248,8 +248,51 @@ describe('minted app tokens through the proxy', (): void => {
     expect(hit.status).toBe(200)
     expect(hit.headers['x-cache']).toBe('HIT')
     expect(miss.status).toBe(502)
-    expect(miss.body).toMatchObject({ message: 'Upstream request failed' })
+    expect(miss.body).toEqual({ error: 'Upstream request failed' })
     expect(upstream.authorizations).toHaveLength(1)
+  })
+
+  it('answers "no token" exactly as it answers "token refused"', async (): Promise<void> => {
+    pastForcedRefreshFloor()
+    upstream.respond = (): Response => new Response('{"error":"invalid_token"}', { status: 401 })
+    tokens.fixed = minters.current('spotify')
+    const refused = await api().get(freshPath())
+    tokens.fixed = undefined
+    tokens.failing = true
+    clock.time += 3601 * 1000
+    await minters.minter('spotify')?.refreshNow()
+    expect(minters.states().spotify).toBe('no-token')
+
+    const missing = await api().get(freshPath())
+
+    // Everything a client can see, apart from per-response noise.
+    const visible = (res: request.Response): unknown => ({
+      status: res.status,
+      body: res.text,
+      headers: Object.fromEntries(
+        Object.entries(res.headers).filter(([name]) => !['date', 'etag'].includes(name)),
+      ),
+    })
+    expect(refused.status).toBe(502)
+    expect(visible(missing)).toEqual(visible(refused))
+  })
+
+  it('masks a token echoed with JSON-escaped slashes', async (): Promise<void> => {
+    tokens.fixed = `slashed/token-${Math.random().toString(36).slice(2)}/abcdef`
+    await minters.minter('spotify')?.refreshNow()
+    const token = minters.current('spotify') ?? ''
+    expect(token).toContain('/')
+    upstream.respond = (): Response =>
+      new Response(`{"t":"${token.replaceAll('/', '\\/')}"}`, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(200)
+    expect((res.body as { t: string }).t).not.toBe(token)
+    expect(res.text).toContain('REDACTED')
   })
 
   it('on a 401 refreshes the token once and retries with the new one', async (): Promise<void> => {
