@@ -48,7 +48,20 @@ describe('AppModule wiring', (): void => {
   it('reports both stores and Postgres on the heartbeat', async (): Promise<void> => {
     const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-    expect(response.body).toEqual({ redis: 'ok', stateRedis: 'ok', postgres: 'ok' })
+    expect(response.body).toMatchObject({ redis: 'ok', stateRedis: 'ok', postgres: 'ok' })
+    // Every minter is reported, and nothing else is added.
+    expect(Object.keys(response.body as object).sort()).toEqual([
+      'minter.spotify',
+      'minter.tidal',
+      'postgres',
+      'redis',
+      'stateRedis',
+    ])
+    for (const key of ['minter.spotify', 'minter.tidal']) {
+      // No registered provider uses a minter yet (spotify and tidal arrive in
+      // Phase 6), so neither runs.
+      expect((response.body as Record<string, string>)[key]).toBe('unused')
+    }
   })
 
   it('reports a state-store outage without failing the heartbeat', async (): Promise<void> => {
@@ -60,7 +73,7 @@ describe('AppModule wiring', (): void => {
     try {
       const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down', postgres: 'ok' })
+      expect(response.body).toMatchObject({ redis: 'ok', stateRedis: 'down', postgres: 'ok' })
     } finally {
       stateRedis.ping = originalPing
     }
@@ -74,7 +87,7 @@ describe('AppModule wiring', (): void => {
       authState.now = (): number => Date.now() + 5000
       const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'ok', postgres: 'down' })
+      expect(response.body).toMatchObject({ redis: 'ok', stateRedis: 'ok', postgres: 'down' })
     } finally {
       testApp.registrations.failure = undefined
       authState.now = Date.now
@@ -90,7 +103,7 @@ describe('AppModule wiring', (): void => {
       const started = Date.now()
       const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
-      expect(response.body).toEqual({ redis: 'ok', stateRedis: 'down', postgres: 'ok' })
+      expect(response.body).toMatchObject({ redis: 'ok', stateRedis: 'down', postgres: 'ok' })
       expect(Date.now() - started).toBeLessThan(HEARTBEAT_CHECK_TIMEOUT_MS + 2000)
     } finally {
       stateRedis.ping = originalPing

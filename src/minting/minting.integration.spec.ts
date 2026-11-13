@@ -1,0 +1,324 @@
+import { type INestApplication, Logger } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import type RedisMock from 'ioredis-mock'
+import request from 'supertest'
+import { createTestApp, fakeTokenEndpoint } from '../../test/app-factory.js'
+import { authedRequest } from '../../test/auth-helper.js'
+import { setupTestEnv } from '../../test/setup-env.js'
+import { ProviderConfigService } from '../config/provider-config.js'
+import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
+import { MetricsService } from '../metrics/metrics.service.js'
+import type { ResolvedProvider } from '../providers/provider.types.js'
+import type { FetchFn } from '../proxy/upstream-client.js'
+import type { MinterClock } from './client-credentials.minter.js'
+import { MINTER_CLOCK, MINTERS_IN_USE, MinterRegistry } from './minter.registry.js'
+import { FORCED_REFRESH_MIN_INTERVAL_MS } from './client-credentials.minter.js'
+
+setupTestEnv()
+
+/**
+ * The registry has no minted provider until Phase 6 adds spotify and tidal, so
+ * this spec resolves `itunes` as one: a Spotify-minted bearer on an otherwise
+ * ordinary provider. Everything from resolution on is the production path.
+ */
+class MintedItunesConfig extends ProviderConfigService {
+  override get(key: string): ResolvedProvider | undefined {
+    const resolved = super.get(key)
+    return key === 'itunes' && resolved !== undefined
+      ? { ...resolved, credentials: [{ kind: 'minted-bearer', minter: 'spotify' }] }
+      : resolved
+  }
+}
+
+/** A clock that moves only when told to; its timers never fire. */
+class ManualClock implements MinterClock {
+  time = Date.now()
+  now(): number {
+    return this.time
+  }
+  setTimer(): number {
+    return 0
+  }
+  clearTimer(): void {}
+}
+
+/** A switchable token endpoint that records every token it issued. */
+class TokenEndpoint {
+  readonly issued: string[] = []
+  failing = false
+  private readonly issue = fakeTokenEndpoint({ tokens: this.issued })
+  readonly fetch: FetchFn = async (input, init) =>
+    this.failing
+      ? new Response('{"error":"server_error"}', { status: 503 })
+      : this.issue(input, init)
+}
+
+/** An upstream that records the Authorization it was sent and answers as scripted. */
+class Upstream {
+  readonly authorizations: Array<string | undefined> = []
+  respond: (authorization: string | undefined) => Response = (): Response =>
+    new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+  readonly fetch: FetchFn = async (_input, init) => {
+    const authorization = (init?.headers as Record<string, string> | undefined)?.authorization
+    this.authorizations.push(authorization)
+    return this.respond(authorization)
+  }
+}
+
+/**
+ * Lets queued work (a bootstrap token exchange) finish.
+ * @param condition - What to wait for.
+ */
+async function until(condition: () => boolean): Promise<void> {
+  for (let tick = 0; tick < 500 && !condition(); tick += 1) {
+    await new Promise((resolve): void => void setImmediate(resolve))
+  }
+  if (!condition()) {
+    throw new Error('condition never held')
+  }
+}
+
+describe('minted app tokens through the proxy', (): void => {
+  let app: INestApplication
+  let redis: InstanceType<typeof RedisMock>
+  let minters: MinterRegistry
+  const clock = new ManualClock()
+  const tokens = new TokenEndpoint()
+  const upstream = new Upstream()
+  const logged: string[] = []
+  const restoreLogger: Array<() => void> = []
+  let pathSeq = 0
+  const freshPath = (): string => `/v1/itunes/lookup?id=${(pathSeq += 1)}`
+
+  /**
+   * Renders a logger argument the way a log line would carry it, objects
+   * included, so a token nested in a context object is still seen.
+   * @param arg - One argument.
+   * @returns Its text.
+   */
+  const render = (arg: unknown): string => {
+    if (arg instanceof Error) return `${arg.message} ${arg.stack ?? ''}`
+    if (typeof arg === 'string') return arg
+    try {
+      return JSON.stringify(arg) ?? String(arg)
+    } catch {
+      return String(arg)
+    }
+  }
+
+  beforeAll(async (): Promise<void> => {
+    // Everything any Nest Logger writes. (pino-http request logging is off in
+    // tests, and the proxy never logs headers.)
+    for (const level of ['log', 'error', 'warn', 'debug', 'verbose', 'fatal'] as const) {
+      const original = Logger.prototype[level]
+      Logger.prototype[level] = function capture(this: Logger, ...args: unknown[]): void {
+        logged.push(args.map(render).join(' '))
+      }
+      restoreLogger.push((): void => {
+        Logger.prototype[level] = original
+      })
+    }
+    ;({ app, redis } = await createTestApp({
+      upstreamFetch: upstream.fetch,
+      tokenFetch: tokens.fetch,
+      overrides: (builder) =>
+        builder
+          .overrideProvider(MINTER_CLOCK)
+          .useValue(clock)
+          // No registered provider uses a minter until Phase 6 adds spotify
+          // and tidal; this spec does.
+          .overrideProvider(MINTERS_IN_USE)
+          .useValue(['spotify', 'tidal'])
+          .overrideProvider(ProviderConfigService)
+          .useFactory({
+            factory: (config: ConfigService, secrets: CredentialRegistryService) =>
+              new MintedItunesConfig(config, secrets),
+            inject: [ConfigService, CredentialRegistryService],
+          }),
+    }))
+    minters = app.get(MinterRegistry)
+    await until(() => minters.states().spotify === 'ok' && minters.states().tidal === 'ok')
+  })
+
+  afterAll(async (): Promise<void> => {
+    if (app) await app.close()
+    for (const restore of restoreLogger) restore()
+  })
+
+  // Every test starts from a working endpoint and freshly minted tokens, so no
+  // test depends on what an earlier one did to the clock or the minters.
+  beforeEach(async (): Promise<void> => {
+    upstream.authorizations.length = 0
+    upstream.respond = (): Response =>
+      new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+    tokens.failing = false
+    await minters.minter('spotify')?.refreshNow()
+    await minters.minter('tidal')?.refreshNow()
+    expect(minters.states()).toEqual({ spotify: 'ok', tidal: 'ok' })
+  })
+
+  const api = (): ReturnType<typeof authedRequest> => authedRequest(app)
+  const metrics = (): {
+    providers: Record<string, { minterForcedRefresh?: number } | undefined>
+    minters: Record<string, { minterRefreshOk: number; minterRefreshFailed: number }>
+  } => app.get(MetricsService).snapshot() as never
+  /** Moves past the forced-refresh floor, so a 401 may force a refresh. */
+  const pastForcedRefreshFloor = (): void => {
+    clock.time += FORCED_REFRESH_MIN_INTERVAL_MS + 1000
+  }
+
+  it('sends the current minted token as the bearer on a miss', async (): Promise<void> => {
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(200)
+    expect(upstream.authorizations).toEqual([`Bearer ${minters.current('spotify')}`])
+  })
+
+  it('sends it on a HEAD miss too', async (): Promise<void> => {
+    const res = await api().head(freshPath())
+
+    expect(res.status).toBe(200)
+    expect(upstream.authorizations).toEqual([`Bearer ${minters.current('spotify')}`])
+  })
+
+  it('refuses a Range request, as for any credentialed provider', async (): Promise<void> => {
+    const res = await api().get(freshPath()).set('Range', 'bytes=0-1')
+
+    expect(res.status).toBe(404)
+    expect(upstream.authorizations).toHaveLength(0)
+  })
+
+  it('keeps the token out of the response and the stored entry when the upstream echoes it', async (): Promise<void> => {
+    upstream.respond = (authorization): Response =>
+      new Response(JSON.stringify({ echoed: authorization }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-echo': authorization ?? '' },
+      })
+    const token = minters.current('spotify') ?? ''
+    expect(token).not.toBe('')
+    await redis.flushall()
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(200)
+    expect(res.text).toContain('REDACTED')
+    expect(res.text).not.toContain(token)
+    expect(JSON.stringify(res.headers)).not.toContain(token)
+    const keys = await redis.keys('*')
+    expect(keys.length).toBeGreaterThan(0)
+    const stored = (
+      await Promise.all(
+        keys.map(async (key) =>
+          Object.values(await redis.hgetallBuffer(key))
+            .map((value) => value.toString('utf8'))
+            .join('\n'),
+        ),
+      )
+    ).join('\n')
+    expect(stored).toContain('REDACTED')
+    expect(stored).not.toContain(token)
+  })
+
+  it('still serves a cached entry while the token endpoint fails, and 502s a miss', async (): Promise<void> => {
+    const cached = freshPath()
+    await api().get(cached).expect(200)
+    const failedBefore = metrics().minters['spotify']?.minterRefreshFailed ?? 0
+    tokens.failing = true
+    // The token expires, and the refresh that should replace it fails.
+    clock.time += 3601 * 1000
+    await minters.minter('spotify')?.refreshNow()
+
+    expect(minters.states().spotify).toBe('no-token')
+    expect(metrics().minters['spotify']?.minterRefreshFailed).toBe(failedBefore + 1)
+    expect(logged.join('\n')).toContain(
+      'spotify app token refresh failed: token endpoint answered 503',
+    )
+    const hit = await api().get(cached)
+    const miss = await api().get(freshPath())
+    expect(hit.status).toBe(200)
+    expect(hit.headers['x-cache']).toBe('HIT')
+    expect(miss.status).toBe(502)
+    expect(miss.body).toMatchObject({ message: 'Upstream request failed' })
+    expect(upstream.authorizations).toHaveLength(1)
+  })
+
+  it('on a 401 refreshes the token once and retries with the new one', async (): Promise<void> => {
+    pastForcedRefreshFloor()
+    const stale = minters.current('spotify')
+    upstream.respond = (authorization): Response =>
+      authorization === `Bearer ${stale}`
+        ? new Response('{"error":"invalid_token"}', { status: 401 })
+        : new Response('{"ok":true}', {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+    const before = metrics().providers['itunes']?.minterForcedRefresh ?? 0
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(200)
+    expect(upstream.authorizations).toEqual([
+      `Bearer ${stale}`,
+      `Bearer ${minters.current('spotify')}`,
+    ])
+    expect(minters.current('spotify')).not.toBe(stale)
+    expect(metrics().providers['itunes']?.minterForcedRefresh).toBe(before + 1)
+  })
+
+  it('answers a second 401 with the proxy-owned 502 and does not cache it', async (): Promise<void> => {
+    pastForcedRefreshFloor()
+    upstream.respond = (): Response => new Response('{"error":"invalid_token"}', { status: 401 })
+    const path = freshPath()
+
+    const res = await api().get(path)
+
+    expect(res.status).toBe(502)
+    expect(upstream.authorizations).toHaveLength(2)
+    upstream.authorizations.length = 0
+    await api().get(path)
+    expect(upstream.authorizations.length).toBeGreaterThan(0)
+  })
+
+  it('does not force a refresh within the floor after the last exchange', async (): Promise<void> => {
+    upstream.respond = (): Response => new Response('{}', { status: 401 })
+    const issued = tokens.issued.length
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(502)
+    expect(upstream.authorizations).toHaveLength(1)
+    expect(tokens.issued.length).toBe(issued)
+  })
+
+  it('does not retry a 403', async (): Promise<void> => {
+    pastForcedRefreshFloor()
+    upstream.respond = (): Response => new Response('{}', { status: 403 })
+    const issued = tokens.issued.length
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(502)
+    expect(upstream.authorizations).toHaveLength(1)
+    expect(tokens.issued.length).toBe(issued)
+  })
+
+  it('reports each minter on the heartbeat and counts refreshes', async (): Promise<void> => {
+    const res = await request(app.getHttpServer() as Parameters<typeof request>[0])
+      .get('/__heartbeat__')
+      .expect(200)
+
+    expect(res.body).toMatchObject({ 'minter.spotify': 'ok', 'minter.tidal': 'ok' })
+    expect(metrics().minters['spotify']?.minterRefreshOk).toBeGreaterThan(0)
+  })
+
+  // Last on purpose: it reads everything the tests above logged, the failure,
+  // 401 and refresh paths included.
+  it('never wrote any minted token to a log', (): void => {
+    const all = logged.join('\n')
+    expect(logged.length).toBeGreaterThan(0)
+    expect(tokens.issued.length).toBeGreaterThan(2)
+    for (const issued of tokens.issued) {
+      expect(all).not.toContain(issued)
+    }
+  })
+})

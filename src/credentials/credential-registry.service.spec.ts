@@ -2,7 +2,7 @@ import { ConfigService } from '@nestjs/config'
 import { Logger } from '@nestjs/common'
 import { CredentialRegistryService } from './credential-registry.service.js'
 import { SECRETS } from './credential-catalog.js'
-import { REDACTED } from './redaction.js'
+import { REDACTED, runtimeSecretValues, scrubText } from './redaction.js'
 import { MissingSecretException } from '../shared/exceptions/app.exceptions.js'
 
 /**
@@ -234,7 +234,7 @@ describe('CredentialRegistryService', (): void => {
     })
   })
 
-  describe('reserved token-exchange secrets', (): void => {
+  describe('token-exchange secrets', (): void => {
     it.each(['SPOTIFY_CLIENT_SECRET', 'TIDAL_APP_CLIENT_ID', 'TIDAL_APP_CLIENT_SECRET'])(
       'masks a configured %s',
       (envVar): void => {
@@ -244,10 +244,39 @@ describe('CredentialRegistryService', (): void => {
       },
     )
 
-    it('holds them: never injected', (): void => {
-      expect(SECRETS.spotify_client_secret.custody).toBe('hold')
-      expect(SECRETS.tidal_app_client_id.custody).toBe('hold')
-      expect(SECRETS.tidal_app_client_secret.custody).toBe('hold')
+    it('keeps them in exchange custody, each naming its minter', (): void => {
+      expect(SECRETS.spotify_client_id).toMatchObject({
+        custody: 'exchange',
+        exchangedBy: 'spotify',
+      })
+      expect(SECRETS.spotify_client_secret).toMatchObject({
+        custody: 'exchange',
+        exchangedBy: 'spotify',
+      })
+      expect(SECRETS.tidal_app_client_id).toMatchObject({
+        custody: 'exchange',
+        exchangedBy: 'tidal',
+      })
+      expect(SECRETS.tidal_app_client_secret).toMatchObject({
+        custody: 'exchange',
+        exchangedBy: 'tidal',
+      })
+    })
+
+    it('still holds the seven secrets this proxy cannot use', (): void => {
+      const held = Object.values(SECRETS)
+        .filter((secret): boolean => secret.custody === 'hold')
+        .map((secret): string => secret.name)
+        .sort()
+      expect(held).toEqual([
+        'deezer_decrypt_key',
+        'lastfm_api_secret',
+        'qobuz_app_secret',
+        'tidal_client_id',
+        'tidal_client_id_v2',
+        'tidal_client_secret',
+        'tidal_client_secret_v2',
+      ])
     })
   })
 
@@ -263,17 +292,76 @@ describe('CredentialRegistryService', (): void => {
       expect(joined).not.toContain(String('lastfm-configured-value'.length))
     })
 
-    it('separates injected secrets from held ones', (): void => {
+    it('separates injected, exchanged and held secrets', (): void => {
       const registry = registryFor({})
       const emitted = captureLogs((): void => registry.onModuleInit())
 
-      const injected = emitted.find((line): boolean => line.includes('injected:')) ?? ''
+      const injected = emitted.find((line): boolean => line.includes('inventory - injected:')) ?? ''
+      const exchanged =
+        emitted.find((line): boolean => line.includes('exchanged for app tokens')) ?? ''
       const held = emitted.find((line): boolean => line.includes('held, never injected')) ?? ''
 
       expect(injected).toContain('lastfm_api_key')
       expect(injected).not.toContain('deezer_decrypt_key')
+      expect(injected).not.toContain('spotify_client_id')
+      expect(exchanged).toContain('spotify_client_id -> spotify minter')
+      expect(exchanged).toContain('tidal_app_client_secret -> tidal minter')
       expect(held).toContain('deezer_decrypt_key')
-      expect(held).toContain('spotify_client_id')
+      expect(held).not.toContain('spotify_client_id')
     })
+  })
+})
+
+describe('runtime secret values (minted tokens)', (): void => {
+  // The set is process-wide and append-only, as in production: each test adds
+  // a value of its own.
+  const unique = (label: string): string => `minted-${label}-${Math.random().toString(36).slice(2)}`
+
+  it('masks a value added after the registry was built, in text and bytes', (): void => {
+    const registry = registryFor({})
+    const token = unique('late')
+    expect(registry.redact(`Bearer ${token}`)).toBe(`Bearer ${token}`)
+
+    runtimeSecretValues.add(token)
+
+    expect(registry.redact(`Bearer ${token}`)).toBe(`Bearer ${REDACTED}`)
+    expect(registry.redactBuffer(Buffer.from(`{"t":"${token}"}`)).toString()).toBe(
+      `{"t":"${REDACTED}"}`,
+    )
+    expect(registry.containsSecret(`x${token}x`)).toBe(true)
+  })
+
+  it('masks it in scrubText, the logger and Sentry path, without a registry', (): void => {
+    const token = unique('scrub')
+    expect(scrubText(`token ${token}`, {})).toBe(`token ${token}`)
+
+    runtimeSecretValues.add(token)
+
+    expect(scrubText(`token ${token}`, {})).toBe(`token ${REDACTED}`)
+  })
+
+  it('keeps masking a superseded value', (): void => {
+    const registry = registryFor({})
+    const first = unique('first')
+    const second = unique('second')
+    runtimeSecretValues.add(first)
+    runtimeSecretValues.add(second)
+
+    expect(registry.redact(`${first} ${second}`)).toBe(`${REDACTED} ${REDACTED}`)
+  })
+
+  it('ignores a value too short to mask safely', (): void => {
+    const before = runtimeSecretValues.version
+    expect(runtimeSecretValues.add('abc')).toBe(false)
+    expect(runtimeSecretValues.version).toBe(before)
+  })
+
+  it('does not rebuild when nothing was added', (): void => {
+    const token = unique('stable')
+    runtimeSecretValues.add(token)
+    const before = runtimeSecretValues.version
+
+    expect(runtimeSecretValues.add(token)).toBe(true)
+    expect(runtimeSecretValues.version).toBe(before)
   })
 })

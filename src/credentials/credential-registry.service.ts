@@ -9,6 +9,7 @@ import {
   collectSecretValues,
   PROXY_OWN_SECRET_SETTINGS,
   redactQueryParams,
+  runtimeSecretValues,
 } from './redaction.js'
 
 /**
@@ -39,6 +40,12 @@ export class CredentialRegistryService implements OnModuleInit {
 
   private maskable: string[] = []
 
+  /** Configured values (catalog plus proxy-own), fixed after boot. */
+  private readonly configuredMaskable: string[]
+
+  /** The runtimeSecretValues version the redactors were last built for. */
+  private builtVersion = -1
+
   constructor(private readonly configService: ConfigService) {
     for (const definition of Object.values(SECRETS)) {
       const value = this.configService.get<string>(definition.envVar)
@@ -58,7 +65,22 @@ export class CredentialRegistryService implements OnModuleInit {
       env[setting] = this.configService.get<string>(setting)
     }
 
-    this.maskable = collectSecretValues(env)
+    this.configuredMaskable = collectSecretValues(env)
+    this.rebuildIfStale()
+  }
+
+  /**
+   * Rebuilds the redactors when a runtime value (a minted token) has been added
+   * since they were built. Configuration is immutable after boot, so this is the
+   * only thing that can change them, and it changes them a few dozen times a day:
+   * the check is one integer comparison on the hot path.
+   */
+  private rebuildIfStale(): void {
+    if (this.builtVersion === runtimeSecretValues.version) {
+      return
+    }
+    this.builtVersion = runtimeSecretValues.version
+    this.maskable = [...new Set([...this.configuredMaskable, ...runtimeSecretValues.values()])]
     this.redactor = buildRedactor(this.maskable)
     this.bufferRedactor = buildBufferRedactor(this.maskable)
   }
@@ -71,6 +93,7 @@ export class CredentialRegistryService implements OnModuleInit {
    */
   onModuleInit(): void {
     const injected: string[] = []
+    const exchanged: string[] = []
     const held: string[] = []
 
     for (const definition of Object.values(SECRETS)) {
@@ -78,12 +101,17 @@ export class CredentialRegistryService implements OnModuleInit {
       const entry = `${definition.name} (${state})`
       if (definition.custody === 'inject') {
         injected.push(entry)
+      } else if (definition.custody === 'exchange') {
+        exchanged.push(`${definition.name} -> ${definition.exchangedBy ?? '?'} minter (${state})`)
       } else {
         held.push(entry)
       }
     }
 
     this.logger.log(`Credential inventory - injected: ${injected.join(', ')}`)
+    this.logger.log(
+      `Credential inventory - exchanged for app tokens, never injected: ${exchanged.join(', ')}`,
+    )
     this.logger.log(`Credential inventory - held, never injected: ${held.join(', ')}`)
   }
 
@@ -120,16 +148,19 @@ export class CredentialRegistryService implements OnModuleInit {
     if (text === '') {
       return text
     }
+    this.rebuildIfStale()
     return this.redactor(redactQueryParams(text))
   }
 
   /**
    * Cheap containment check used to decide whether a body is worth scrubbing.
+   * Covers minted tokens as well as configured secrets.
    * Uses substring search rather than a regex so a large body costs little.
    * @param text - The text to inspect.
    * @returns True if any configured secret value appears in the text.
    */
   containsSecret(text: string): boolean {
+    this.rebuildIfStale()
     return this.maskable.some((value) => text.includes(value))
   }
 
@@ -150,6 +181,7 @@ export class CredentialRegistryService implements OnModuleInit {
    * @returns The original buffer, or a masked copy if a secret was present.
    */
   redactBuffer(body: Buffer): Buffer {
+    this.rebuildIfStale()
     if (body.length === 0 || this.maskable.length === 0) {
       return body
     }

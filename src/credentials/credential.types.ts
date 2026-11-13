@@ -23,18 +23,28 @@ export type SecretName =
   | 'acoustid_api_key'
 
 /**
+ * The proxy's own upstream app-token minters (OAuth client-credentials grant).
+ * Each one turns its `exchange` secrets into a short-lived bearer token.
+ */
+export type MinterKey = 'spotify' | 'tidal'
+
+/**
  * What the proxy is permitted to do with a held secret.
  *
- * - `inject` - attached server-side to an outbound upstream request. The value
+ * - `inject`   - attached server-side to an outbound upstream request. The value
  *   never travels downstream and never appears in anything the client can see.
- * - `hold`   - validated at startup and registered for redaction, but never
- *   attached to a request and never vended to a client. Held so the deployment
- *   keeps a single credential inventory even for values this proxy cannot use.
+ * - `exchange` - used server-side, and only by the minter named in
+ *   `exchangedBy`, to obtain the proxy's own app token. Never attached to a
+ *   proxied request and never vended; the minted token is what gets injected.
+ * - `hold`     - validated at startup and registered for redaction, but never
+ *   attached to a request, never exchanged and never vended to a client. Held
+ *   so the deployment keeps a single credential inventory even for values this
+ *   proxy cannot use.
  *
- * There is deliberately no third class. A secret is either used server-side or
- * it is inert; nothing in this service hands a secret value to a caller.
+ * Nothing in this service hands a secret value, or a token derived from one,
+ * to a caller.
  */
-export type SecretCustody = 'inject' | 'hold'
+export type SecretCustody = 'inject' | 'exchange' | 'hold'
 
 export interface SecretDefinition {
   name: SecretName
@@ -42,9 +52,14 @@ export interface SecretDefinition {
   envVar: string
   custody: SecretCustody
   /**
+   * The minter that uses this secret. Required for `exchange`, absent otherwise;
+   * a boot assertion refuses any other reference to an `exchange` secret.
+   */
+  exchangedBy?: MinterKey
+  /**
    * Why a `hold` secret cannot be injected by this proxy. Recorded so the
    * decision survives the next person who wonders why the value is unused.
-   * Required for `hold`, absent for `inject`.
+   * Required for `hold`, absent for `inject` and `exchange`.
    */
   holdReason?: string
 }

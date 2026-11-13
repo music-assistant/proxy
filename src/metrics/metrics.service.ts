@@ -14,6 +14,7 @@ interface ProviderCounters {
   secretEcho: number
   budgetPointsCharged: number
   budgetRejected: number
+  minterForcedRefresh: number
 }
 
 type CounterName = keyof ProviderCounters
@@ -28,6 +29,10 @@ export class MetricsService {
   private readonly authCounters = { failOpenTokens: 0 }
   private readonly authGauges = new Map<string, () => number>()
   private readonly budgetCounters = { insurance: 0 }
+  private readonly minterCounters = new Map<
+    string,
+    { minterRefreshOk: number; minterRefreshFailed: number }
+  >()
 
   /**
    * Increments the named counter for a provider, creating its entry if absent.
@@ -60,6 +65,7 @@ export class MetricsService {
       secretEcho: 0,
       budgetPointsCharged: 0,
       budgetRejected: 0,
+      minterForcedRefresh: 0,
     }
   }
 
@@ -187,6 +193,32 @@ export class MetricsService {
   }
 
   /**
+   * Records the outcome of one app-token exchange.
+   * @param minter - The minter key (bounded: one per minter definition).
+   * @param ok - Whether the exchange produced a token.
+   */
+  minterRefresh(minter: string, ok: boolean): void {
+    const counters = this.minterCounters.get(minter) ?? {
+      minterRefreshOk: 0,
+      minterRefreshFailed: 0,
+    }
+    if (ok) {
+      counters.minterRefreshOk += 1
+    } else {
+      counters.minterRefreshFailed += 1
+    }
+    this.minterCounters.set(minter, counters)
+  }
+
+  /**
+   * Records a forced token refresh after the upstream refused a minted token.
+   * @param provider - The provider key.
+   */
+  minterForcedRefresh(provider: string): void {
+    this.bump(provider, 'minterForcedRefresh')
+  }
+
+  /**
    * Records a token issued without a registration lookup because Postgres
    * could not be reached (the fail-open path).
    */
@@ -206,7 +238,7 @@ export class MetricsService {
   /**
    * Aggregates all counters for the metrics endpoint.
    * @returns A JSON snapshot of per-provider counters plus aggregated totals, and the
-   *   auth counters and gauges, and the budget counters.
+   *   auth counters and gauges, the budget counters and the minter counters.
    */
   snapshot(): Record<string, unknown> {
     const totals = this.empty()
@@ -227,6 +259,11 @@ export class MetricsService {
       auth[name] = read()
     }
 
-    return { totals, providers, auth, budget: { ...this.budgetCounters } }
+    const minters: Record<string, { minterRefreshOk: number; minterRefreshFailed: number }> = {}
+    for (const [minter, counters] of this.minterCounters) {
+      minters[minter] = { ...counters }
+    }
+
+    return { totals, providers, auth, budget: { ...this.budgetCounters }, minters }
   }
 }

@@ -1,5 +1,5 @@
 import type { INestApplication, Type } from '@nestjs/common'
-import { Test, type TestingModule } from '@nestjs/testing'
+import { Test, type TestingModule, type TestingModuleBuilder } from '@nestjs/testing'
 import RedisMock from 'ioredis-mock'
 import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS } from '../src/app.module.js'
 import {
@@ -17,6 +17,7 @@ import { InMemoryRegistrationsRepository } from '../src/db/in-memory-registratio
 import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
 import { UPSTREAM_FETCH } from '../src/proxy/upstream-client.js'
+import { MINTERS } from '../src/minting/minter-definitions.js'
 import { REDIS_CLIENT, STATE_REDIS_CLIENT } from '../src/redis/redis.constants.js'
 
 /** The last ioredis-mock port pair handed out. */
@@ -26,8 +27,18 @@ let mockPort = 16_000
 export interface TestAppOptions {
   /** The fake upstream. Required: nothing may reach a real provider. */
   upstreamFetch: FetchFn
+  /**
+   * The fake token endpoints the minters POST to. Defaults to issuing a token
+   * (`fakeTokenEndpoint`) so every minted provider has one.
+   */
+  tokenFetch?: FetchFn
   /** Extra controllers mounted beside AppModule's, e.g. to probe the global guard. */
   controllers?: Type<unknown>[]
+  /**
+   * Further overrides on top of the defaults, for a spec that needs to swap one
+   * more provider (a minter clock, a provider configuration).
+   */
+  overrides?: (builder: TestingModuleBuilder) => TestingModuleBuilder
 }
 
 /** A running app on fakes, plus handles to every fake. */
@@ -65,32 +76,36 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   const stateRedis = new RedisMock({ port: mockPort + 1 })
   const registrations = new InMemoryRegistrationsRepository()
 
-  const moduleRef = await Test.createTestingModule({
-    imports: [AppModule],
-    controllers: options.controllers ?? [],
-  })
-    .overrideProvider(REDIS_CLIENT)
-    .useValue(redis)
-    .overrideProvider(STATE_REDIS_CLIENT)
-    .useValue(stateRedis)
-    .overrideProvider(REGISTRATIONS_REPOSITORY)
-    .useValue(registrations)
-    .overrideProvider(UPSTREAM_FETCH)
-    .useValue(options.upstreamFetch)
-    // The same limits, in process memory: the state store here is ioredis-mock.
-    .overrideProvider(IP_LIMITERS)
-    .useFactory({
-      factory: (configService: ConfigService) =>
-        buildMemoryIpLimiters(readIpLimitSettings(configService)),
-      inject: [ConfigService],
+  const moduleRef = await applyOverrides(
+    options,
+    Test.createTestingModule({
+      imports: [AppModule],
+      controllers: options.controllers ?? [],
     })
-    .overrideProvider(BUDGET_LIMITERS)
-    .useFactory({
-      factory: (configService: ConfigService) =>
-        buildMemoryBudgetLimiters(readBudgetSettings(configService)),
-      inject: [ConfigService],
-    })
-    .compile()
+      .overrideProvider(REDIS_CLIENT)
+      .useValue(redis)
+      .overrideProvider(STATE_REDIS_CLIENT)
+      .useValue(stateRedis)
+      .overrideProvider(REGISTRATIONS_REPOSITORY)
+      .useValue(registrations)
+      .overrideProvider(UPSTREAM_FETCH)
+      .useValue(
+        withTokenEndpoints(options.upstreamFetch, options.tokenFetch ?? fakeTokenEndpoint()),
+      )
+      // The same limits, in process memory: the state store here is ioredis-mock.
+      .overrideProvider(IP_LIMITERS)
+      .useFactory({
+        factory: (configService: ConfigService) =>
+          buildMemoryIpLimiters(readIpLimitSettings(configService)),
+        inject: [ConfigService],
+      })
+      .overrideProvider(BUDGET_LIMITERS)
+      .useFactory({
+        factory: (configService: ConfigService) =>
+          buildMemoryBudgetLimiters(readBudgetSettings(configService)),
+        inject: [ConfigService],
+      }),
+  ).compile()
 
   // The production adapter, so specs exercise the routing production runs
   // (case-sensitive), not Express's default.
@@ -98,4 +113,59 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   await app.init()
 
   return { app, moduleRef, redis, stateRedis, registrations }
+}
+
+/** The token endpoint URLs the minters POST to. */
+const TOKEN_URLS = new Set(Object.values(MINTERS).map((minter): string => minter.tokenUrl))
+
+/**
+ * Routes the minters' token requests to `tokenFetch` and everything else to the
+ * spec's upstream fake.
+ * @param upstreamFetch - The spec's fake for proxied requests.
+ * @param tokenFetch - The fake token endpoints.
+ * @returns One fetch for UPSTREAM_FETCH.
+ */
+export function withTokenEndpoints(upstreamFetch: FetchFn, tokenFetch: FetchFn): FetchFn {
+  return (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    return TOKEN_URLS.has(url) ? tokenFetch(input, init) : upstreamFetch(input, init)
+  }
+}
+
+/**
+ * A token endpoint that issues a fresh token on every exchange.
+ * @param options - `expiresIn` for the issued tokens (default 3600); `tokens`
+ *   collects every token issued, so a spec can look for it where it must not be.
+ * @returns The fake.
+ */
+export function fakeTokenEndpoint(
+  options: { expiresIn?: number; tokens?: string[] } = {},
+): FetchFn {
+  let issued = 0
+  return async (): Promise<Response> => {
+    issued += 1
+    const token = `test-minted-token-${issued}-${Math.random().toString(36).slice(2)}`
+    options.tokens?.push(token)
+    return new Response(
+      JSON.stringify({
+        access_token: token,
+        token_type: 'Bearer',
+        expires_in: options.expiresIn ?? 3600,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }
+}
+
+/**
+ * Applies a spec's extra overrides, if any.
+ * @param options - The spec's options.
+ * @param builder - The builder with the defaults applied.
+ * @returns The builder.
+ */
+function applyOverrides(
+  options: TestAppOptions,
+  builder: TestingModuleBuilder,
+): TestingModuleBuilder {
+  return options.overrides === undefined ? builder : options.overrides(builder)
 }

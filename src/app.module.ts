@@ -28,6 +28,8 @@ import { AuthStateService } from './auth/auth-state.service.js'
 import { loadExpress } from './shared/express.js'
 import { parseTrustProxy } from './shared/trust-proxy.js'
 import { ProxyModule } from './proxy/proxy.module.js'
+import { MintingModule } from './minting/minting.module.js'
+import { MinterRegistry } from './minting/minter.registry.js'
 import { MetricsModule } from './metrics/metrics.module.js'
 import { HealthControllerConfigParams, HealthModule } from './health/health.module.js'
 import type { Version } from './health/health.models.js'
@@ -473,16 +475,25 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
     // Registers the global token guard: every route below needs a proxy token
     // unless it is marked @Public().
     AuthModule,
+    // Global: the app-token minters and the shared UPSTREAM_FETCH.
+    MintingModule,
     ProxyModule,
     MetricsModule,
     HealthModule.forRootAsync({
       imports: [RedisModule],
-      inject: [RedisCacheService, StateRedisService, AuthStateService, ConfigService],
+      inject: [
+        RedisCacheService,
+        StateRedisService,
+        AuthStateService,
+        ConfigService,
+        MinterRegistry,
+      ],
       useFactory: (
         redis: RedisCacheService,
         stateRedis: StateRedisService,
         authState: AuthStateService,
         configService: ConfigService,
+        minters: MinterRegistry,
       ): HealthControllerConfigParams => ({
         version: buildVersionInfo(configService.get<string>('GIT_COMMIT')),
         // Reported, never failing: the heartbeat answers 200 whatever these
@@ -499,6 +510,12 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
             // From auth's outage clock, refreshed by its once-a-minute sync:
             // no query of its own, so the heartbeat cannot be slowed by it.
             postgres: authState.postgresDownSeconds() === 0 ? 'ok' : 'down',
+            // Each app-token minter: unconfigured, ok, refreshing or no-token. Like
+            // /metrics, this reveals credential state, which is why the nginx
+            // reference keeps both off the public surface.
+            ...Object.fromEntries(
+              Object.entries(minters.states()).map(([key, state]) => [`minter.${key}`, state]),
+            ),
           }
         },
       }),

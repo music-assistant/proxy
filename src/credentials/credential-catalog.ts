@@ -7,10 +7,15 @@ import { SecretDefinition, SecretName } from './credential.types.js'
  * of custody, so a `hold` secret is still scrubbed out of logs, exceptions and
  * Sentry payloads if it ever reaches them by accident.
  *
+ * `exchange` secrets are POSTed by the proxy's own token minters
+ * (`src/minting/`) to obtain its app tokens; that is the only request this
+ * service ever sends that is not a client's GET or HEAD, and the secrets never
+ * ride on a proxied request.
+ *
  * `hold` is not a TODO. Each one records a mechanism this proxy structurally
- * cannot serve: the proxy is GET/HEAD only and never vends a secret value to a
- * caller, so OAuth token-exchange material (POST) and non-HTTP secrets have no
- * injection point here.
+ * cannot serve: clients only GET and HEAD, nothing is ever vended to a caller,
+ * and a user token is never proxied, so per-user OAuth material and non-HTTP
+ * secrets have no use here.
  */
 export const SECRETS: Record<SecretName, SecretDefinition> = {
   qobuz_app_id: {
@@ -27,42 +32,33 @@ export const SECRETS: Record<SecretName, SecretDefinition> = {
       'time-bound, never cacheable and requires the caller X-User-Auth-Token. ' +
       'Nothing is gained by signing it here.',
   },
+  // MA's Spotify app (Extended Quota Mode), used for the proxy's own
+  // client-credentials token.
   spotify_client_id: {
     name: 'spotify_client_id',
     envVar: 'SPOTIFY_CLIENT_ID',
-    custody: 'hold',
-    holdReason:
-      'PKCE public client id, sent only in the POST body to accounts.spotify.com/api/token. ' +
-      'api.spotify.com accepts no app credential, and the value is public by design ' +
-      '(it appears in the authorize URL the user browser loads).',
+    custody: 'exchange',
+    exchangedBy: 'spotify',
   },
-  // The three below are reserved for the proxy's own Spotify and Tidal app
-  // tokens (client-credentials grant). Until the token minters land they are
-  // only validated and registered for redaction; the credential-model change
-  // moves them, and spotify_client_id, to the `exchange` custody class.
   spotify_client_secret: {
     name: 'spotify_client_secret',
     envVar: 'SPOTIFY_CLIENT_SECRET',
-    custody: 'hold',
-    holdReason:
-      'Client secret for the proxy-side client-credentials token exchange. Held, and ' +
-      'redacted, until the token minters exist; never attached to a proxied request.',
+    custody: 'exchange',
+    exchangedBy: 'spotify',
   },
+  // The OHF Tidal developer-portal app, used for the proxy's own
+  // client-credentials token.
   tidal_app_client_id: {
     name: 'tidal_app_client_id',
     envVar: 'TIDAL_APP_CLIENT_ID',
-    custody: 'hold',
-    holdReason:
-      'OHF Tidal developer-portal app, for the proxy-side client-credentials token exchange. ' +
-      'Held, and redacted, until the token minters exist.',
+    custody: 'exchange',
+    exchangedBy: 'tidal',
   },
   tidal_app_client_secret: {
     name: 'tidal_app_client_secret',
     envVar: 'TIDAL_APP_CLIENT_SECRET',
-    custody: 'hold',
-    holdReason:
-      'Client secret of the OHF Tidal developer-portal app. Held, and redacted, until the ' +
-      'token minters exist; never attached to a proxied request.',
+    custody: 'exchange',
+    exchangedBy: 'tidal',
   },
   theaudiodb_api_key: {
     name: 'theaudiodb_api_key',
@@ -110,16 +106,17 @@ export const SECRETS: Record<SecretName, SecretDefinition> = {
     envVar: 'TIDAL_CLIENT_ID_V2',
     custody: 'hold',
     holdReason:
-      'Sent only as Authorization: Basic and a form field on POST auth.tidal.com/v1/oauth2/token. ' +
-      'The data plane (openapi.tidal.com) carries a per-user Bearer only, never an app credential.',
+      'The device-login client of Music Assistant, meaningful only for a per-user device-code or refresh exchange on ' +
+      'auth.tidal.com. That pass-through was dropped for good (decision 15, 2026-11-10): a user ' +
+      'token is never proxied. The proxy app token uses tidal_app_client_* instead.',
   },
   tidal_client_secret_v2: {
     name: 'tidal_client_secret_v2',
     envVar: 'TIDAL_CLIENT_SECRET_V2',
     custody: 'hold',
     holdReason:
-      'Half of the Basic auth pair on the POST token endpoint. A GET-only proxy has no ' +
-      'request to attach it to.',
+      'Secret half of the Music Assistant device-login client. Like tidal_client_id_v2 it belongs to the ' +
+      'per-user exchange, whose pass-through was dropped for good (decision 15); never sent.',
   },
   lastfm_api_key: {
     name: 'lastfm_api_key',

@@ -1,7 +1,16 @@
 import { ConfigService } from '@nestjs/config'
-import { assertProviderCredentialsAreInjectable, ProviderConfigService } from './provider-config.js'
+import {
+  assertProviderCredentialsAreInjectable,
+  credentialsConfigured,
+  type CustodyInputs,
+  ProviderConfigService,
+} from './provider-config.js'
+import { SECRETS } from '../credentials/credential-catalog.js'
+import { MINTERS } from '../minting/minter-definitions.js'
+import { PROVIDERS } from '../providers/provider-registry.js'
+import type { CredentialInjection, ProviderDefinition } from '../providers/provider.types.js'
 import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
-import { SecretName } from '../credentials/credential.types.js'
+import type { MinterKey, SecretName } from '../credentials/credential.types.js'
 
 function fakeConfig(map: Record<string, string>): ConfigService {
   return {
@@ -24,8 +33,149 @@ function makeService(
 }
 
 describe('assertProviderCredentialsAreInjectable', (): void => {
-  it('passes for the shipped registry', (): void => {
+  const base = (): CustodyInputs => ({
+    providers: Object.values(PROVIDERS),
+    secrets: { ...SECRETS },
+    minters: { ...MINTERS },
+  })
+  const minted: ProviderDefinition = {
+    key: 'itunes',
+    baseUrl: 'https://example.test',
+    defaultTtlFloorSec: 60,
+    errorTtlSec: 60,
+    credentials: [{ kind: 'minted-bearer', minter: 'spotify' }],
+  }
+
+  it('passes for the shipped registry, catalog and minters', (): void => {
     expect((): void => assertProviderCredentialsAreInjectable()).not.toThrow()
+  })
+
+  it('passes a provider whose minted bearer names an existing minter', (): void => {
+    const inputs = { ...base(), providers: [...base().providers, minted] }
+    expect((): void => assertProviderCredentialsAreInjectable(inputs)).not.toThrow()
+  })
+
+  describe('rule 1: static injections take inject secrets only', (): void => {
+    it.each([
+      ['an exchange secret', 'spotify_client_secret', 'exchange'],
+      ['a hold secret', 'deezer_decrypt_key', 'hold'],
+    ])('refuses a bearer of %s', (_label, secret, custody): void => {
+      const provider: ProviderDefinition = {
+        ...minted,
+        credentials: [{ kind: 'bearer', secret: secret as SecretName }],
+      }
+      expect((): void =>
+        assertProviderCredentialsAreInjectable({ ...base(), providers: [provider] }),
+      ).toThrow(`custody '${custody}'`)
+    })
+
+    it('refuses an unknown secret', (): void => {
+      const provider: ProviderDefinition = {
+        ...minted,
+        credentials: [{ kind: 'query', name: 'k', secret: 'nope' as SecretName }],
+      }
+      expect((): void =>
+        assertProviderCredentialsAreInjectable({ ...base(), providers: [provider] }),
+      ).toThrow("unknown secret 'nope'")
+    })
+  })
+
+  describe('rule 2: exchange secrets belong to their minter', (): void => {
+    it('refuses a minted bearer from an unknown minter', (): void => {
+      const provider: ProviderDefinition = {
+        ...minted,
+        credentials: [{ kind: 'minted-bearer', minter: 'deezer' as MinterKey }],
+      }
+      expect((): void =>
+        assertProviderCredentialsAreInjectable({ ...base(), providers: [provider] }),
+      ).toThrow("unknown minter 'deezer'")
+    })
+
+    it("refuses a minter that uses another minter's exchange secret", (): void => {
+      const inputs = base()
+      inputs.minters = {
+        ...inputs.minters,
+        tidal: { ...MINTERS.tidal, clientSecret: 'spotify_client_secret' },
+      }
+      expect((): void => assertProviderCredentialsAreInjectable(inputs)).toThrow(
+        "for minter 'spotify'",
+      )
+    })
+
+    it('refuses a minter that uses an inject secret', (): void => {
+      const inputs = base()
+      inputs.minters = {
+        ...inputs.minters,
+        tidal: { ...MINTERS.tidal, clientId: 'lastfm_api_key' },
+      }
+      expect((): void => assertProviderCredentialsAreInjectable(inputs)).toThrow("custody 'inject'")
+    })
+
+    it('refuses an exchange secret naming a minter that does not exist', (): void => {
+      const inputs = base()
+      inputs.secrets = {
+        ...inputs.secrets,
+        spotify_client_id: { ...SECRETS.spotify_client_id, exchangedBy: 'deezer' as MinterKey },
+      }
+      expect((): void => assertProviderCredentialsAreInjectable(inputs)).toThrow()
+    })
+
+    it('refuses an exchange secret its named minter does not use', (): void => {
+      const inputs = base()
+      inputs.providers = []
+      inputs.secrets = {
+        ...inputs.secrets,
+        lastfm_api_key: { ...SECRETS.lastfm_api_key, custody: 'exchange', exchangedBy: 'tidal' },
+      }
+      expect((): void => assertProviderCredentialsAreInjectable(inputs)).toThrow(
+        "names minter 'tidal', which does not use it",
+      )
+    })
+  })
+
+  describe('rule 3: hold secrets are referenced by nothing', (): void => {
+    it('refuses a minter that uses a hold secret', (): void => {
+      const inputs = base()
+      inputs.minters = {
+        ...inputs.minters,
+        tidal: { ...MINTERS.tidal, clientId: 'tidal_client_id_v2' },
+      }
+      expect((): void => assertProviderCredentialsAreInjectable(inputs)).toThrow("custody 'hold'")
+    })
+
+    it('refuses a hold secret that names a minter', (): void => {
+      const inputs = base()
+      inputs.secrets = {
+        ...inputs.secrets,
+        deezer_decrypt_key: { ...SECRETS.deezer_decrypt_key, exchangedBy: 'spotify' },
+      }
+      expect((): void => assertProviderCredentialsAreInjectable(inputs)).toThrow(
+        "custody 'hold' but names minter 'spotify'",
+      )
+    })
+  })
+})
+
+describe('credentialsConfigured', (): void => {
+  const minted: CredentialInjection[] = [{ kind: 'minted-bearer', minter: 'spotify' }]
+
+  it('counts a minted bearer as configured when both exchange secrets are set', (): void => {
+    const has = (name: SecretName): boolean =>
+      name === 'spotify_client_id' || name === 'spotify_client_secret'
+    expect(credentialsConfigured(minted, has)).toBe(true)
+  })
+
+  it('counts it unconfigured when either exchange secret is missing', (): void => {
+    expect(credentialsConfigured(minted, (name) => name === 'spotify_client_id')).toBe(false)
+  })
+
+  it('does not ask about the other minter', (): void => {
+    const asked: SecretName[] = []
+    credentialsConfigured(minted, (name): boolean => {
+      asked.push(name)
+      return true
+    })
+    expect(asked.sort()).toEqual(['spotify_client_id', 'spotify_client_secret'])
   })
 })
 

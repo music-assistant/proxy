@@ -1,8 +1,15 @@
 import { Injectable } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { isProviderKey, PROVIDERS } from '../providers/provider-registry.js'
-import { ProviderKey, ResolvedProvider } from '../providers/provider.types.js'
+import type {
+  CredentialInjection,
+  ProviderDefinition,
+  ProviderKey,
+  ResolvedProvider,
+} from '../providers/provider.types.js'
 import { SECRETS } from '../credentials/credential-catalog.js'
+import type { SecretDefinition, SecretName } from '../credentials/credential.types.js'
+import { type MinterDefinition, MINTERS, minterSecrets } from '../minting/minter-definitions.js'
 import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
 
 /**
@@ -10,36 +17,126 @@ import { CredentialRegistryService } from '../credentials/credential-registry.se
  */
 export type ProviderRejectionReason = 'unknown' | 'unconfigured'
 
+/** What the custody check reads; the shipped values unless a spec substitutes them. */
+export interface CustodyInputs {
+  providers: Iterable<ProviderDefinition>
+  secrets: Readonly<Record<string, SecretDefinition | undefined>>
+  minters: Readonly<Record<string, MinterDefinition | undefined>>
+}
+
 /**
- * Checks that every secret a provider declares is one the catalog marks as
- * injectable. A 'hold' secret is held for a purpose other than being attached
- * to an outbound upstream request, so it must never be reachable through a
- * provider declaration. Runs at module load, which turns a bad declaration
- * into a boot failure rather than a runtime leak.
- * @returns Nothing; throws when a declaration references a non-injectable secret.
+ * Enforces the custody classes at boot, so a mistake is a startup failure
+ * rather than a runtime leak. Runs at module load.
+ *
+ * 1. A `query`, `header` or `bearer` injection may reference only an `inject`
+ *    secret.
+ * 2. An `exchange` secret may be used only by the minter its catalog entry
+ *    names, every minter's secrets must be `exchange` secrets naming it, and a
+ *    `minted-bearer` injection must name a minter that exists.
+ * 3. A `hold` secret is referenced by nothing: rules 1 and 2 leave it no
+ *    reference that passes, and it must not carry `exchangedBy` either.
+ * @param inputs - The registry, catalog and minters to check.
+ * @returns Nothing; throws on the first violation.
  */
-export function assertProviderCredentialsAreInjectable(): void {
-  for (const definition of Object.values(PROVIDERS)) {
-    for (const credential of definition.credentials ?? []) {
-      const secret = SECRETS[credential.secret]
+export function assertProviderCredentialsAreInjectable(
+  inputs: CustodyInputs = {
+    providers: Object.values(PROVIDERS),
+    secrets: SECRETS,
+    minters: MINTERS,
+  },
+): void {
+  const secretNamed = (name: string, usedBy: string): SecretDefinition => {
+    const secret = inputs.secrets[name]
+    if (secret === undefined) {
+      throw new Error(`${usedBy} declares unknown secret '${name}'`)
+    }
+    return secret
+  }
 
-      if (secret === undefined) {
-        throw new Error(
-          `Provider '${definition.key}' declares unknown secret '${credential.secret}'`,
-        )
+  // Rules 1 and 2 (injection side).
+  for (const provider of inputs.providers) {
+    for (const credential of provider.credentials ?? []) {
+      if (credential.kind === 'minted-bearer') {
+        if (inputs.minters[credential.minter] === undefined) {
+          throw new Error(
+            `Provider '${provider.key}' declares a minted bearer from unknown minter ` +
+              `'${credential.minter}'`,
+          )
+        }
+        continue
       }
-
+      const secret = secretNamed(credential.secret, `Provider '${provider.key}'`)
       if (secret.custody !== 'inject') {
         throw new Error(
-          `Provider '${definition.key}' declares secret '${credential.secret}' with custody ` +
+          `Provider '${provider.key}' declares secret '${credential.secret}' with custody ` +
             `'${secret.custody}'; only 'inject' secrets may be attached to upstream requests`,
         )
       }
     }
   }
+
+  // Rule 2 (minter side): each minter uses only exchange secrets naming it.
+  const exchangedByMinter = new Set<string>()
+  for (const minter of Object.values(inputs.minters)) {
+    if (minter === undefined) {
+      continue
+    }
+    for (const name of minterSecrets(minter)) {
+      const secret = secretNamed(name, `Minter '${minter.key}'`)
+      if (secret.custody !== 'exchange' || secret.exchangedBy !== minter.key) {
+        throw new Error(
+          `Minter '${minter.key}' uses secret '${name}' with custody '${secret.custody}'` +
+            `${secret.exchangedBy === undefined ? '' : ` for minter '${secret.exchangedBy}'`}; ` +
+            `a minter may use only 'exchange' secrets that name it`,
+        )
+      }
+      exchangedByMinter.add(name)
+    }
+  }
+
+  // Rules 2 and 3 (catalog side).
+  for (const secret of Object.values(inputs.secrets)) {
+    if (secret === undefined) {
+      continue
+    }
+    if (secret.custody === 'exchange') {
+      if (secret.exchangedBy === undefined || inputs.minters[secret.exchangedBy] === undefined) {
+        throw new Error(`Exchange secret '${secret.name}' does not name an existing minter`)
+      }
+      if (!exchangedByMinter.has(secret.name)) {
+        throw new Error(
+          `Exchange secret '${secret.name}' names minter '${secret.exchangedBy}', which does not use it`,
+        )
+      }
+    } else if (secret.exchangedBy !== undefined) {
+      throw new Error(
+        `Secret '${secret.name}' has custody '${secret.custody}' but names minter ` +
+          `'${secret.exchangedBy}'; only 'exchange' secrets are used by minters`,
+      )
+    }
+  }
 }
 
 assertProviderCredentialsAreInjectable()
+
+/**
+ * Whether every credential a provider declares can be served from configuration.
+ * A minted bearer counts when its minter's `exchange` secrets are set (see
+ * ProviderConfigService.hasAllCredentials for why not on a live token).
+ * @param credentials - The provider's declarations.
+ * @param has - Whether a secret is configured.
+ * @returns True when all are configured.
+ */
+export function credentialsConfigured(
+  credentials: readonly CredentialInjection[] | undefined,
+  has: (name: SecretName) => boolean,
+): boolean {
+  return (credentials ?? []).every((credential): boolean =>
+    credential.kind === 'minted-bearer'
+      ? minterSecrets(MINTERS[credential.minter]).every(has)
+      : has(credential.secret),
+  )
+}
 
 /**
  * Resolves provider definitions against runtime configuration:
@@ -119,11 +216,16 @@ export class ProviderConfigService {
 
   /**
    * Checks that every secret the provider declares is configured.
+   *
+   * A minted bearer counts as configured when its minter's `exchange` secrets
+   * are set, NOT when a token is currently live. Token state changes at runtime;
+   * letting it decide resolution would flip a failed refresh from the
+   * proxy-owned 502 to the shared 404 and tell an outsider which providers this
+   * deployment holds working credentials for.
    * @param key - The provider key to check.
    * @returns True when all declared secrets are present in the registry.
    */
   private hasAllCredentials(key: ProviderKey): boolean {
-    const credentials = PROVIDERS[key].credentials ?? []
-    return credentials.every((credential): boolean => this.secrets.has(credential.secret))
+    return credentialsConfigured(PROVIDERS[key].credentials, (name) => this.secrets.has(name))
   }
 }
