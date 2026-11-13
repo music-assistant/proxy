@@ -223,6 +223,31 @@ describe('cache policy through the proxy', (): void => {
       expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
     })
 
+    it('answers no-store and drops the fallback when the refresh cannot be written', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const cache = app.get(RedisCacheService)
+      const realSet = cache.set.bind(cache)
+      cache.set = async (): Promise<boolean> => false
+      let refreshed: request.Response
+      try {
+        refreshed = await api().get(path)
+      } finally {
+        cache.set = realSet
+      }
+      upstream.answer({ status: 503, body: '{}' })
+
+      const failed = await api().get(path)
+
+      expect(refreshed.body).toEqual({ v: 2 })
+      expect(refreshed.headers['cache-control']).toBe('no-store')
+      expect(refreshed.headers['vary']).toBeUndefined()
+      // The superseded {"v":1} is not revived.
+      expect(failed.status).toBe(503)
+    })
+
     it('keeps the fallback after a HEAD, which says nothing about the body', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)

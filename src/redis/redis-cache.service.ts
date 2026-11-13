@@ -127,7 +127,10 @@ export class RedisCacheService {
   }
 
   /**
-   * Writes a cache entry as a hash and sets its expiry in a single pipeline.
+   * Writes a cache entry as a hash and sets its expiry in one MULTI/EXEC
+   * transaction, so the two land together or not at all: a pipeline could
+   * apply the EXPIRE to the old entry after a refused HSET (OOM), stretching an
+   * expired answer's stale window to the new entry's.
    * The key expires after the TTL plus the stale window: fresh until
    * `freshUntil`, then kept as a stale fallback for the window.
    *
@@ -138,18 +141,19 @@ export class RedisCacheService {
    * @param entry - The entry (status, headers, body, metadata) to store.
    * @param ttlSec - Seconds the entry is fresh.
    * @param staleWindowSec - Seconds it is kept after that as a stale fallback; 0 for none.
+   * @returns True when the entry was written with its expiry.
    */
-  async set(key: string, entry: CachedEntry, ttlSec: number, staleWindowSec = 0): Promise<void> {
+  async set(key: string, entry: CachedEntry, ttlSec: number, staleWindowSec = 0): Promise<boolean> {
     const expireSec = ttlSec + Math.max(0, staleWindowSec)
     // EXPIRE refuses a non-integer or out-of-range value while the HSET in the
     // same pipeline still lands, which would leave a key that never expires.
     // Config validation bounds every TTL; this keeps the invariant local.
     if (!Number.isSafeInteger(expireSec) || expireSec <= 0) {
       this.logger.error(`Cache write skipped for ${key}: invalid expiry ${expireSec}`)
-      return
+      return false
     }
     try {
-      const pipeline = this.redis.pipeline()
+      const pipeline = this.redis.multi()
       pipeline.hset(key, {
         status: String(entry.status),
         headers: JSON.stringify(entry.headers),
@@ -161,8 +165,9 @@ export class RedisCacheService {
       })
       pipeline.expire(key, expireSec)
 
-      // `exec()` reports a per-command failure INSIDE its result array and only
-      // rejects when the pipeline as a whole could not be run, so an `OOM
+      // A command refused while queueing (OOM) aborts the whole transaction and
+      // `exec()` rejects. A command that fails while running is reported INSIDE
+      // the result array instead, so an `OOM
       // command not allowed` against a full `maxmemory` instance resolves
       // normally with the error tucked inside. Without this check the single
       // most likely cache-write failure in production was silently discarded and
@@ -173,9 +178,12 @@ export class RedisCacheService {
         this.logger.error(
           `Cache write failed for ${key}, response not cached: ${describe(failed[0])}`,
         )
+        return false
       }
+      return results !== null
     } catch (error) {
       this.logger.error(`Cache write failed for ${key}, response not cached: ${describe(error)}`)
+      return false
     }
   }
 

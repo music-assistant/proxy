@@ -41,7 +41,7 @@ function fakeRedis(behaviour: FakeRedisBehaviour): Redis {
       )()
       return [body, ...fields.map((field) => (field === null ? null : Buffer.from(field, 'utf8')))]
     },
-    pipeline: (): unknown => ({
+    multi: (): unknown => ({
       hset,
       expire,
       exec: (): Promise<PipelineResult[] | null> =>
@@ -195,7 +195,7 @@ describe('RedisCacheService', (): void => {
       )
 
       const logs = await captureLogs(async (): Promise<void> => {
-        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBeUndefined()
+        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBe(false)
       })
 
       expect(logs.some((line): boolean => line.startsWith('error:'))).toBe(true)
@@ -218,7 +218,7 @@ describe('RedisCacheService', (): void => {
       )
 
       const logs = await captureLogs(async (): Promise<void> => {
-        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBeUndefined()
+        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBe(false)
       })
 
       expect(logs.some((line): boolean => line.startsWith('error:'))).toBe(true)
@@ -231,7 +231,7 @@ describe('RedisCacheService', (): void => {
       const service = new RedisCacheService(fakeRedis({}))
 
       const logs = await captureLogs(async (): Promise<void> => {
-        await service.set(KEY, ENTRY, 3600)
+        await expect(service.set(KEY, ENTRY, 3600)).resolves.toBe(true)
       })
 
       expect(logs).toEqual([])
