@@ -10,6 +10,8 @@ import { CredentialRegistryService } from '../credentials/credential-registry.se
 import { MetricsService } from '../metrics/metrics.service.js'
 import type { ResolvedProvider } from '../providers/provider.types.js'
 import type { FetchFn } from '../proxy/upstream-client.js'
+import { UPSTREAM_DECODE_BYTES, UPSTREAM_EXCERPT_CHARS } from '../proxy/proxy.service.js'
+import { MAX_TOKEN_LENGTH } from './token-endpoint.client.js'
 import type { MinterClock } from './client-credentials.minter.js'
 import { MINTER_CLOCK, MINTERS_IN_USE, MinterRegistry } from './minter.registry.js'
 import { FORCED_REFRESH_MIN_INTERVAL_MS } from './client-credentials.minter.js'
@@ -252,6 +254,32 @@ describe('minted app tokens through the proxy', (): void => {
     expect(res.text).toBe(`{"t":"REDACTED"}`)
   })
 
+  it('masks a maximum-length, fully escaped token in the logged error excerpt', async (): Promise<void> => {
+    // The decode cap must hold the excerpt plus the longest escaped token, or
+    // a cut token would escape the matcher and its start would be logged.
+    expect(UPSTREAM_DECODE_BYTES).toBeGreaterThanOrEqual(
+      UPSTREAM_EXCERPT_CHARS + MAX_TOKEN_LENGTH * 6,
+    )
+    let long = ''
+    while (long.length < MAX_TOKEN_LENGTH) long += Math.random().toString(36).slice(2)
+    tokens.fixed = long.slice(0, MAX_TOKEN_LENGTH)
+    await minters.minter('spotify')?.refreshNow()
+    const token = minters.current('spotify') ?? ''
+    expect(token).toHaveLength(MAX_TOKEN_LENGTH)
+    const escaped = [...token].map((char) => `\\u00${char.charCodeAt(0).toString(16)}`).join('')
+    upstream.respond = (): Response => new Response(`{"t":"${escaped}"}`, { status: 403 })
+    const loggedBefore = logged.length
+
+    const res = await api().get(freshPath())
+
+    expect(res.status).toBe(502)
+    const auth =
+      logged.slice(loggedBefore).find((line) => line.includes('check the configured credential')) ??
+      ''
+    expect(auth).toContain('{"t":"REDACTED"}')
+    expect(auth).not.toContain('\\u00')
+  })
+
   it('still serves a cached entry while the token endpoint fails, and 502s a miss', async (): Promise<void> => {
     const cached = freshPath()
     await api().get(cached).expect(200)
@@ -338,6 +366,30 @@ describe('minted app tokens through the proxy', (): void => {
       `Bearer ${minters.current('spotify')}`,
     ])
     expect(minters.current('spotify')).not.toBe(stale)
+    expect(metrics().providers['itunes']?.minterForcedRefresh).toBe(before + 1)
+  })
+
+  it('counts one forced refresh for concurrent 401s on the same token', async (): Promise<void> => {
+    pastForcedRefreshFloor()
+    const stale = minters.current('spotify')
+    upstream.respond = (authorization): Response =>
+      authorization === `Bearer ${stale}`
+        ? new Response('{"error":"invalid_token"}', { status: 401 })
+        : new Response('{"ok":true}', {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+    const before = metrics().providers['itunes']?.minterForcedRefresh ?? 0
+    const issued = tokens.issued.length
+
+    const responses = await Promise.all([
+      api().get(freshPath()),
+      api().get(freshPath()),
+      api().get(freshPath()),
+    ])
+
+    for (const res of responses) expect(res.status).toBe(200)
+    expect(tokens.issued.length).toBe(issued + 1)
     expect(metrics().providers['itunes']?.minterForcedRefresh).toBe(before + 1)
   })
 

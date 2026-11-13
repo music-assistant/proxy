@@ -119,7 +119,7 @@ export class MinterRegistry implements OnApplicationBootstrap, OnModuleDestroy {
    * Refreshes a minter after the upstream refused its token (see
    * ClientCredentialsMinter.forceRefresh).
    * @param key - The minter.
-   * @returns True when a refresh ran.
+   * @returns True only when this call started an exchange.
    */
   async forceRefresh(key: MinterKey): Promise<boolean> {
     return (await this.minters.get(key)?.forceRefresh()) ?? false
