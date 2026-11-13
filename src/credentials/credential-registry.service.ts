@@ -4,12 +4,12 @@ import { MissingSecretException } from '../shared/exceptions/app.exceptions.js'
 import { SECRETS } from './credential-catalog.js'
 import { SecretName } from './credential.types.js'
 import {
-  buildBufferRedactor,
   buildEscapedValueMatcher,
-  buildRedactor,
+  buildLiteralPattern,
+  maskBufferMatches,
+  maskMatches,
   collectSecretValues,
   PROXY_OWN_SECRET_SETTINGS,
-  REDACTED,
   redactQueryParams,
   runtimeSecretValues,
 } from './redaction.js'
@@ -29,16 +29,16 @@ export class CredentialRegistryService implements OnModuleInit {
   /** Configured values, resolved once. Config is immutable after boot. */
   private readonly values: Map<SecretName, string> = new Map()
 
-  private redactor: (text: string) => string = (text: string): string => text
+  /** Every masked value, literally. */
+  private literalPattern: RegExp | undefined
 
   /**
-   * Byte-level counterpart of `redactor`, compiled once alongside it.
-   *
-   * Both are built in the constructor because configuration is immutable after
-   * boot and these run on the hot path: `redact` is called for the path, the
-   * canonical string, the upstream URL and every stored header of a cache miss.
+   * Byte-level counterpart of `literalPattern`, matched over a body read as
+   * latin1. Both are rebuilt only when a minted token is added (rebuildIfStale):
+   * `redact` runs for the path, the canonical string, the upstream URL and
+   * every stored header of a cache miss.
    */
-  private bufferRedactor: (body: Buffer) => Buffer = (body: Buffer): Buffer => body
+  private literalBytePattern: RegExp | undefined
 
   private maskable: string[] = []
 
@@ -89,8 +89,12 @@ export class CredentialRegistryService implements OnModuleInit {
     }
     this.builtVersion = runtimeSecretValues.version
     this.maskable = [...new Set([...this.configuredMaskable, ...runtimeSecretValues.values()])]
-    this.redactor = buildRedactor(this.maskable)
-    this.bufferRedactor = buildBufferRedactor(this.maskable)
+    this.literalPattern = buildLiteralPattern(this.maskable)
+    // Bodies are matched as latin1 (one character per byte), so each value is
+    // matched by the latin1 reading of its UTF-8 bytes.
+    this.literalBytePattern = buildLiteralPattern(
+      this.maskable.map((value) => Buffer.from(value, 'utf8').toString('latin1')),
+    )
     this.escapedMatcher = buildEscapedValueMatcher(runtimeSecretValues.active())
   }
 
@@ -158,10 +162,10 @@ export class CredentialRegistryService implements OnModuleInit {
       return text
     }
     this.rebuildIfStale()
-    const redacted = this.redactor(redactQueryParams(text))
-    return this.escapedMatcher === undefined
-      ? redacted
-      : redacted.replace(this.escapedMatcher, REDACTED)
+    // Both matchers over the same text, matches merged (see matchedSpans): run
+    // one after the other, the first could break an overlapping match of the
+    // second and let its remainder through.
+    return maskMatches(redactQueryParams(text), [this.literalPattern, this.escapedMatcher])
   }
 
   /**
@@ -205,17 +209,9 @@ export class CredentialRegistryService implements OnModuleInit {
       return body
     }
 
-    const literal = this.bufferRedactor(body)
-    if (this.escapedMatcher === undefined) {
-      return literal
-    }
-    // latin1 maps each byte to one character and back, so only the matched
-    // bytes change; and identity still means "nothing was masked".
-    const text = literal.toString('latin1')
-    this.escapedMatcher.lastIndex = 0
-    if (!this.escapedMatcher.test(text)) {
-      return literal
-    }
-    return Buffer.from(text.replace(this.escapedMatcher, REDACTED), 'latin1')
+    // One pass over the bytes for both matchers, matches merged; every byte
+    // outside a match is copied untouched, and an untouched body comes back
+    // as the same object.
+    return maskBufferMatches(body, [this.literalBytePattern, this.escapedMatcher])
   }
 }
