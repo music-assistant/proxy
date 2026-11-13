@@ -164,6 +164,20 @@ export class RedisCacheService {
   }
 
   /**
+   * Removes an entry. A failure is logged, not thrown: the entry then simply
+   * runs out at its hard expiry, as it would have without this call.
+   * @param key - Redis hash key for the entry.
+   * @returns Nothing.
+   */
+  async delete(key: string): Promise<void> {
+    try {
+      await this.redis.del(key)
+    } catch (error) {
+      this.logger.error(`Cache delete failed for ${key}: ${describe(error)}`)
+    }
+  }
+
+  /**
    * Checks Redis connectivity.
    * @returns True if the server responded to PING, false on error.
    */
