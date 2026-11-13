@@ -309,6 +309,27 @@ describe('RedisCacheService freshness schema (round trip)', (): void => {
     },
   )
 
+  it('deletes an entry that is still the write that was read', async (): Promise<void> => {
+    await service.set(KEY, ENTRY, 60)
+    const read = (await service.get(KEY))!
+
+    expect(await service.deleteIfUnchanged(KEY, read)).toBe(true)
+    expect(await redis.exists(KEY)).toBe(0)
+  })
+
+  it('keeps an entry another worker rewrote since it was read', async (): Promise<void> => {
+    await service.set(KEY, ENTRY, 60)
+    const read = (await service.get(KEY))!
+    await service.set(
+      KEY,
+      { ...ENTRY, storedAt: ENTRY.storedAt + 5, freshUntil: ENTRY.freshUntil + 5 },
+      60,
+    )
+
+    expect(await service.deleteIfUnchanged(KEY, read)).toBe(false)
+    expect((await service.get(KEY))?.storedAt).toBe(ENTRY.storedAt + 5)
+  })
+
   it('reads a corrupt storedAt as 0, never NaN', async (): Promise<void> => {
     await service.set(KEY, ENTRY, 60)
     await redis.hset(KEY, 'storedAt', 'yesterday')
