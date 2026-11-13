@@ -124,6 +124,14 @@ export class RedisCacheService {
    * @param staleWindowSec - Seconds it is kept after that as a stale fallback; 0 for none.
    */
   async set(key: string, entry: CachedEntry, ttlSec: number, staleWindowSec = 0): Promise<void> {
+    const expireSec = ttlSec + Math.max(0, staleWindowSec)
+    // EXPIRE refuses a non-integer or out-of-range value while the HSET in the
+    // same pipeline still lands, which would leave a key that never expires.
+    // Config validation bounds every TTL; this keeps the invariant local.
+    if (!Number.isSafeInteger(expireSec) || expireSec <= 0) {
+      this.logger.error(`Cache write skipped for ${key}: invalid expiry ${expireSec}`)
+      return
+    }
     try {
       const pipeline = this.redis.pipeline()
       pipeline.hset(key, {
@@ -135,7 +143,7 @@ export class RedisCacheService {
         canon: entry.canon,
         body: entry.body,
       })
-      pipeline.expire(key, ttlSec + Math.max(0, staleWindowSec))
+      pipeline.expire(key, expireSec)
 
       // `exec()` reports a per-command failure INSIDE its result array and only
       // rejects when the pipeline as a whole could not be run, so an `OOM

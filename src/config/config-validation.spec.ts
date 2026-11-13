@@ -229,6 +229,22 @@ describe('validate', (): void => {
     expect(isSecretProperty('STATE_REDIS_URL')).toBe(true)
   })
 
+  it.each(['1'.repeat(400), '1e9', '1.5', '-60', '123456789'])(
+    'refuses a TTL_FLOOR_ or ERROR_TTL_SECONDS value of %s',
+    (value): void => {
+      expect(messageFor({ ...VALID_CONFIG, TTL_FLOOR_ACOUSTID: value })).toContain(
+        'TTL_FLOOR_ACOUSTID',
+      )
+      expect(messageFor({ ...VALID_CONFIG, ERROR_TTL_SECONDS: value })).toContain(
+        'ERROR_TTL_SECONDS',
+      )
+    },
+  )
+
+  it.each(['0', '60', '7776000', '99999999'])('accepts a TTL of %s seconds', (value): void => {
+    expect(validate({ ...VALID_CONFIG, TTL_FLOOR_ACOUSTID: value }).TTL_FLOOR_ACOUSTID).toBe(value)
+  })
+
   it('reports every failing property in one message', (): void => {
     const message = messageFor({ REDIS_URL: 'not-a-redis-url', PORT: 'notanumber' })
 

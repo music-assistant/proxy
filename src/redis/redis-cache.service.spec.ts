@@ -297,6 +297,18 @@ describe('RedisCacheService freshness schema (round trip)', (): void => {
     expect((await service.get(KEY))?.freshUntil).toBe(0)
   })
 
+  it.each([Infinity, NaN, 1.5, 0])(
+    'writes nothing rather than a key without expiry for a TTL of %s',
+    async (ttl): Promise<void> => {
+      const logs = await captureLogs(async (): Promise<void> => {
+        await service.set(KEY, ENTRY, ttl)
+      })
+
+      expect(await redis.exists(KEY)).toBe(0)
+      expect(logs.join('\n')).toContain('Cache write skipped')
+    },
+  )
+
   it('reads a corrupt storedAt as 0, never NaN', async (): Promise<void> => {
     await service.set(KEY, ENTRY, 60)
     await redis.hset(KEY, 'storedAt', 'yesterday')

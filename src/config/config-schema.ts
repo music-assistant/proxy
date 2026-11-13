@@ -17,6 +17,14 @@ import { isTrustProxyEntry } from '../shared/trust-proxy.js'
 /** A whole number of at least 1, written without sign, decimals or leading zeros. */
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/
 
+/**
+ * A cache TTL in whole seconds: 0, or up to eight digits (just over three
+ * years, room for AcoustID's 90-day row). `@IsNumberString` accepted decimals,
+ * signs, exponents and a 400-digit value that converts to Infinity, which
+ * Redis refuses as an EXPIRE, leaving a stored key with no hard expiry.
+ */
+const TTL_SECONDS = /^(?:0|[1-9][0-9]{0,7})$/
+
 /** A `postgres://` or `postgresql://` connection string. */
 const POSTGRES_URL = /^postgres(ql)?:\/\//
 
@@ -249,7 +257,7 @@ export class EnvironmentVariables {
   MAX_FETCH_BYTES?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'ERROR_TTL_SECONDS must be whole seconds, at most 8 digits' })
   ERROR_TTL_SECONDS?: string
 
   // Sentry error reporting (disabled when DSN is unset)
@@ -348,54 +356,58 @@ export class EnvironmentVariables {
 
   // Per-provider TTL floor overrides (seconds)
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_THEAUDIODB must be whole seconds, at most 8 digits' })
   TTL_FLOOR_THEAUDIODB?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_FANARTTV must be whole seconds, at most 8 digits' })
   TTL_FLOOR_FANARTTV?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_LRCLIB must be whole seconds, at most 8 digits' })
   TTL_FLOOR_LRCLIB?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_TUNEIN must be whole seconds, at most 8 digits' })
   TTL_FLOOR_TUNEIN?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, {
+    message: 'TTL_FLOOR_RADIOPARADISE must be whole seconds, at most 8 digits',
+  })
   TTL_FLOOR_RADIOPARADISE?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_ITUNES must be whole seconds, at most 8 digits' })
   TTL_FLOOR_ITUNES?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_ARCHIVE must be whole seconds, at most 8 digits' })
   TTL_FLOOR_ARCHIVE?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_PHISHIN must be whole seconds, at most 8 digits' })
   TTL_FLOOR_PHISHIN?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, {
+    message: 'TTL_FLOOR_RADIOBROWSER must be whole seconds, at most 8 digits',
+  })
   TTL_FLOOR_RADIOBROWSER?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_APPLEMUSIC must be whole seconds, at most 8 digits' })
   TTL_FLOOR_APPLEMUSIC?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_LASTFM must be whole seconds, at most 8 digits' })
   TTL_FLOOR_LASTFM?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_ACOUSTID must be whole seconds, at most 8 digits' })
   TTL_FLOOR_ACOUSTID?: string
 
   @IsOptional()
-  @IsNumberString()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_QOBUZ must be whole seconds, at most 8 digits' })
   TTL_FLOOR_QOBUZ?: string
 }
