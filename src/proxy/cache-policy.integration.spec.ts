@@ -186,6 +186,42 @@ describe('cache policy through the proxy', (): void => {
       expect(ttl).toBeLessThanOrEqual(60)
     })
 
+    it.each([
+      ['an uncacheable 404', { status: 404, body: '{}', headers: { 'cache-control': 'no-store' } }],
+      [
+        'an uncacheable 200',
+        { status: 200, body: '{"v":2}', headers: { 'cache-control': 'no-store' } },
+      ],
+    ])('drops the fallback when %s supersedes it', async (_label, reply): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer(reply)
+      await api().get(path)
+      upstream.answer({ status: 503, body: '{}' })
+
+      const res = await api().get(path)
+
+      // Not the old 200, which the upstream has since replaced.
+      expect(res.status).toBe(503)
+      expect(res.headers['x-cache']).toBe('MISS')
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+    })
+
+    it('keeps the fallback after a HEAD, which says nothing about the body', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      advance(LRCLIB_TTL + HOUR)
+      upstream.answer({ status: 200, body: '' })
+      await api().head(path)
+      upstream.answer({ status: 503, body: '{}' })
+
+      const res = await api().get(path)
+
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.body).toEqual({ v: 1 })
+    })
+
     it('answers the upstream error once the entry is gone (past its stale window)', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)

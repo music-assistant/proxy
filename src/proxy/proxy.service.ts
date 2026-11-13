@@ -747,6 +747,16 @@ export class ProxyService {
       }
     }
 
+    // A 2xx or a 404/410 is the upstream's current answer and supersedes the
+    // stale fallback, even when it cannot be stored itself (no-store, too
+    // large, a zero TTL). Left in place, the fallback would be served as STALE
+    // on the next upstream failure, reviving an answer the upstream has since
+    // replaced. A HEAD says nothing about the body, so it leaves the entry.
+    const superseding = (status >= 200 && status <= 299) || status === 404 || status === 410
+    if (stale !== undefined && storable && superseding && storedTtl === 0) {
+      await this.redis.delete(key)
+    }
+
     this.metrics.cacheMiss(request.provider)
     this.logger.debug(
       `MISS   ${request.provider} ${request.method} ${request.safePath} <- ${status} ` +
