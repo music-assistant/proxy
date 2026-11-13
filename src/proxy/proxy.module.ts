@@ -2,17 +2,19 @@ import { Module } from '@nestjs/common'
 import { RedisModule } from '../redis/redis.module.js'
 import { CredentialsModule } from '../credentials/credentials.module.js'
 import { BudgetModule } from '../budget/budget.module.js'
+import { MintingModule } from '../minting/minting.module.js'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { ProxyController } from './proxy.controller.js'
 import { ProxyService } from './proxy.service.js'
 import { CacheKeyService } from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
-import { FetchFn, UpstreamClient, UPSTREAM_FETCH } from './upstream-client.js'
+import { UpstreamClient } from './upstream-client.js'
 
 @Module({
-  // CredentialsModule is @Global, but is imported here explicitly so the proxy
-  // never depends on some other module having pulled it in first.
-  imports: [RedisModule, CredentialsModule, BudgetModule],
+  // CredentialsModule and MintingModule are @Global, but are imported here
+  // explicitly so the proxy never depends on some other module having pulled
+  // them in first.
+  imports: [RedisModule, CredentialsModule, BudgetModule, MintingModule],
   controllers: [ProxyController],
   providers: [
     ProxyService,
@@ -20,10 +22,8 @@ import { FetchFn, UpstreamClient, UPSTREAM_FETCH } from './upstream-client.js'
     SingleFlightService,
     UpstreamClient,
     ProviderConfigService,
-    {
-      provide: UPSTREAM_FETCH,
-      useFactory: (): FetchFn => (input, init) => fetch(input, init),
-    },
+    // UPSTREAM_FETCH comes from the global MintingModule, shared with the token
+    // exchanges.
   ],
   exports: [ProxyService],
 })

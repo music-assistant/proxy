@@ -5,7 +5,8 @@ import {
   isDeniedQueryParam,
   normalizeQueryParamName,
 } from '../credentials/credential-names.js'
-import { SecretName } from '../credentials/credential.types.js'
+import type { MinterKey, SecretName } from '../credentials/credential.types.js'
+import { NoUpstreamTokenError } from '../minting/no-upstream-token.error.js'
 
 /**
  * Placeholder written in place of credential material in any text that may be
@@ -311,17 +312,29 @@ export function redactCredentialParams(query: string, extraNames: string[] = [])
  * @param readSecret - Reader for a configured secret value; expected to throw
  * when the secret is unconfigured (the provider should already have been
  * refused upstream of this call).
+ * @param readMinted - Reader for a minter's current app token; undefined when it
+ * holds no valid one.
  * @returns The injections split into query parameters and lower-cased headers.
  * @throws Whatever `readSecret` throws when a declared secret is unconfigured.
+ * @throws NoUpstreamTokenError when a minted bearer has no valid token.
  */
 export function resolveCredentialInjections(
   credentials: CredentialInjection[] | undefined,
   readSecret: (name: SecretName) => string,
+  readMinted: (minter: MinterKey) => string | undefined = (): undefined => undefined,
 ): ResolvedInjections {
   const query: ResolvedInjection[] = []
   const headers: ResolvedInjection[] = []
 
   for (const credential of credentials ?? []) {
+    if (credential.kind === 'minted-bearer') {
+      const token = readMinted(credential.minter)
+      if (token === undefined) {
+        throw new NoUpstreamTokenError(credential.minter)
+      }
+      headers.push({ name: BEARER_HEADER, value: `Bearer ${token}` })
+      continue
+    }
     const value = readSecret(credential.secret)
     if (credential.kind === 'query') {
       query.push({ name: credential.name, value })

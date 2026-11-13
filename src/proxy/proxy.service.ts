@@ -8,6 +8,9 @@ import {
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
 import { BudgetService, DEFAULT_MISS_COST } from '../budget/budget.service.js'
+import type { MinterKey } from '../credentials/credential.types.js'
+import { MinterRegistry } from '../minting/minter.registry.js'
+import { NoUpstreamTokenError } from '../minting/no-upstream-token.error.js'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
@@ -166,6 +169,7 @@ export class ProxyService {
     private readonly secrets: CredentialRegistryService,
     private readonly config: ConfigService,
     private readonly budget: BudgetService,
+    private readonly minters: MinterRegistry,
   ) {}
 
   /**
@@ -514,7 +518,23 @@ export class ProxyService {
     this.logger.debug(
       `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
     )
-    const raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+    let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+
+    // A 401 on a minted app token may only mean the token went stale before its
+    // stated expiry (revoked, or superseded by another worker's refresh). One
+    // forced refresh and one retry; whatever comes back then takes the normal
+    // path, so a second 401 is the proxy-owned 502 below. A 403 is about what
+    // the token may do, not whether it is valid, and is not retried. The minter
+    // skips a forced refresh right after a successful one, so a path that
+    // answers 401 to any app token cannot make the proxy hammer the endpoint.
+    const minter = this.mintedBy(resolved)
+    if (minter !== undefined && raw.status === 401 && (await this.minters.forceRefresh(minter))) {
+      this.metrics.minterForcedRefresh(request.provider)
+      this.logger.debug(
+        `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, token refreshed)`,
+      )
+      raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+    }
 
     if (this.isCredentialStateOracle(resolved, raw.status)) {
       // An upstream 401/403 tells the client whether our key is missing, valid,
@@ -871,7 +891,39 @@ export class ProxyService {
    * @returns The query and header injections for this request.
    */
   private injections(resolved: ResolvedProvider): ResolvedInjections {
-    return resolveCredentialInjections(resolved.credentials, (name) => this.secrets.require(name))
+    try {
+      return resolveCredentialInjections(
+        resolved.credentials,
+        (name) => this.secrets.require(name),
+        (minter) => this.minters.current(minter),
+      )
+    } catch (error) {
+      if (error instanceof NoUpstreamTokenError) {
+        // The provider is configured (its exchange secrets are set) but its
+        // minter holds no valid token right now. That is an upstream failure,
+        // answered like one: the proxy-owned 502, never the 404 a provider
+        // without credentials gets, so token state is not an oracle. Only the
+        // miss path gets here; hits are still served.
+        this.metrics.upstreamError(resolved.key)
+        this.logger.warn(`NOTOKEN ${resolved.key}: ${error.message}`)
+        throw new BadGatewayException(GENERIC_ERROR_MESSAGE)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * The minter behind a provider's minted bearer, if it has one.
+   * @param resolved - The resolved provider definition.
+   * @returns The minter key, or undefined for a provider without a minted token.
+   */
+  private mintedBy(resolved: ResolvedProvider): MinterKey | undefined {
+    for (const credential of resolved.credentials ?? []) {
+      if (credential.kind === 'minted-bearer') {
+        return credential.minter
+      }
+    }
+    return undefined
   }
 
   /**

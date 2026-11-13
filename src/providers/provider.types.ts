@@ -1,4 +1,6 @@
-import { SecretName } from '../credentials/credential.types.js'
+import type { MinterKey, SecretName } from '../credentials/credential.types.js'
+
+export type { MinterKey }
 
 export type ProviderKey =
   | 'theaudiodb'
@@ -26,6 +28,12 @@ export type CredentialInjection =
   | { kind: 'query'; name: string; secret: SecretName }
   | { kind: 'header'; name: string; secret: SecretName }
   | { kind: 'bearer'; secret: SecretName }
+  /**
+   * `Authorization: Bearer` carrying the proxy's own app token, minted by the
+   * named minter from its `exchange` secrets. Read at the moment of use; when the
+   * minter holds no valid token the request fails with the proxy-owned 502.
+   */
+  | { kind: 'minted-bearer'; minter: MinterKey }
 
 export interface ProviderDefinition {
   key: ProviderKey

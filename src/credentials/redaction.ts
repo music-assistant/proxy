@@ -45,6 +45,73 @@ export function collectSecretValues(env: Record<string, string | undefined>): st
   return [...values]
 }
 
+/**
+ * Secret values that only exist at runtime: the proxy's minted upstream app
+ * tokens. A value is added before it is first used, and a superseded token
+ * stays masked long after it stopped being valid, so a token that turns up in
+ * a late log line is still caught. Bounded: past MAX_RUNTIME_SECRET_VALUES the
+ * oldest is dropped. Every redactor scans for every value on the response
+ * path, so an unbounded set would grow that cost for the life of the process;
+ * the oldest of 64 tokens is a day or more past its expiry at normal lifetimes.
+ *
+ * Every redactor reads it: `scrubText` (logs, exceptions, Sentry) and
+ * CredentialRegistryService (responses, cache audit fields). Each rebuilds its
+ * matcher when `version` moves, so adding a value is enough to mask it
+ * everywhere from then on.
+ */
+export class SecretValueSet {
+  /**
+   * @param limit - How many values to keep; the oldest is dropped past it.
+   */
+  constructor(private readonly limit: number = MAX_RUNTIME_SECRET_VALUES) {}
+
+  private readonly entries = new Set<string>()
+  private changes = 0
+
+  /**
+   * Adds a value to mask. Values too short to mask safely are ignored.
+   * @param value - The secret value.
+   * @returns True when the value is now masked, false when it was too short.
+   */
+  add(value: string): boolean {
+    if (value.length < MIN_MASKABLE_LENGTH) {
+      return false
+    }
+    if (!this.entries.has(value)) {
+      this.entries.add(value)
+      if (this.entries.size > this.limit) {
+        // A Set iterates in insertion order: the first is the oldest.
+        this.entries.delete(this.entries.values().next().value as string)
+      }
+      this.changes += 1
+    }
+    return true
+  }
+
+  /**
+   * The values added so far, oldest first.
+   * @returns A snapshot.
+   */
+  values(): string[] {
+    return [...this.entries]
+  }
+
+  /**
+   * Moves every time the values change; redactors compare it to know when to
+   * rebuild.
+   * @returns The change counter.
+   */
+  get version(): number {
+    return this.changes
+  }
+}
+
+/** How many minted tokens stay masked; see SecretValueSet. */
+export const MAX_RUNTIME_SECRET_VALUES = 64
+
+/** The process-wide runtime secret values (see SecretValueSet). */
+export const runtimeSecretValues = new SecretValueSet()
+
 /** Settings whose value is a connection URL that may embed a password. */
 const CONNECTION_URL_SETTINGS = [
   'REDIS_URL',
@@ -305,7 +372,9 @@ function sameValues(left: string[], right: string[]): boolean {
  * @returns A replacer masking every configured secret value.
  */
 function redactorFor(env: Record<string, string | undefined>): (text: string) => string {
-  const values = collectSecretValues(env)
+  // Runtime values (minted tokens) go last, so the list only ever grows at the
+  // end and a new token makes it unequal to the cached one.
+  const values = [...collectSecretValues(env), ...runtimeSecretValues.values()]
   if (
     cachedRedactor === undefined ||
     cachedValues === undefined ||

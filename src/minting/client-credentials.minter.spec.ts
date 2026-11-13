@@ -1,0 +1,410 @@
+import {
+  MAX_RUNTIME_SECRET_VALUES,
+  runtimeSecretValues,
+  SecretValueSet,
+} from '../credentials/redaction.js'
+import {
+  ClientCredentialsMinter,
+  FORCED_REFRESH_MIN_INTERVAL_MS,
+  MAX_TOKEN_LIFETIME_MS,
+  MIN_REFRESH_DELAY_MS,
+  refreshDelayMs,
+  type MinterClock,
+  type MinterDeps,
+  RETRY_CAP_MS,
+} from './client-credentials.minter.js'
+import { MINTERS } from './minter-definitions.js'
+import { type IssuedToken, TokenEndpointError } from './token-endpoint.client.js'
+
+/** A clock whose time only moves when the spec says, firing due timers in order. */
+class FakeClock implements MinterClock {
+  private time = 1_800_000_000_000
+  private nextId = 0
+  readonly timers = new Map<number, { at: number; callback: () => void }>()
+
+  now(): number {
+    return this.time
+  }
+
+  setTimer(callback: () => void, ms: number): number {
+    this.nextId += 1
+    this.timers.set(this.nextId, { at: this.time + ms, callback })
+    return this.nextId
+  }
+
+  clearTimer(handle: unknown): void {
+    this.timers.delete(handle as number)
+  }
+
+  /** The delay of the one pending timer. */
+  pendingDelay(): number | undefined {
+    const [timer] = [...this.timers.values()]
+    return timer === undefined ? undefined : timer.at - this.time
+  }
+
+  /**
+   * Moves time forward, firing every timer that comes due.
+   * @param ms - How far.
+   */
+  async advance(ms: number): Promise<void> {
+    const until = this.time + ms
+    for (;;) {
+      const due = [...this.timers.entries()]
+        .filter(([, timer]) => timer.at <= until)
+        .sort(([, a], [, b]) => a.at - b.at)[0]
+      if (due === undefined) {
+        break
+      }
+      const [id, timer] = due
+      this.timers.delete(id)
+      this.time = timer.at
+      timer.callback()
+      await settle()
+    }
+    this.time = until
+  }
+}
+
+/** Lets pending promise callbacks run. */
+const settle = async (): Promise<void> => {
+  for (let tick = 0; tick < 10; tick += 1) {
+    await Promise.resolve()
+  }
+}
+
+interface Harness {
+  minter: ClientCredentialsMinter
+  clock: FakeClock
+  exchanges: () => number
+  outcomes: boolean[]
+  reasons: string[]
+  /** What the next exchanges answer, in order; the last one repeats. */
+  answers: Array<IssuedToken | Error | (() => Promise<IssuedToken>)>
+}
+
+/**
+ * A spotify minter over a fake clock and a scripted token endpoint.
+ * @param options - Whether it is configured, and the random source.
+ * @returns The harness.
+ */
+function harness(
+  options: { configured?: boolean; random?: number; throwingReporter?: boolean } = {},
+): Harness {
+  const clock = new FakeClock()
+  let exchanges = 0
+  const outcomes: boolean[] = []
+  const reasons: string[] = []
+  const answers: Harness['answers'] = []
+  let issued = 0
+  const deps: MinterDeps = {
+    exchange: async (): Promise<IssuedToken> => {
+      exchanges += 1
+      const answer = answers.length > 1 ? answers.shift() : answers[0]
+      if (answer === undefined) {
+        issued += 1
+        return {
+          accessToken: `token-${issued}-${Math.random().toString(36).slice(2)}`,
+          expiresInSec: 3600,
+        }
+      }
+      if (answer instanceof Error) {
+        throw answer
+      }
+      return typeof answer === 'function' ? answer() : answer
+    },
+    readCredentials: () =>
+      options.configured === false ? undefined : { clientId: 'id', clientSecret: 'secret' },
+    clock,
+    random: () => options.random ?? 0.999,
+    onRefresh: (ok: boolean, reason?: string): void => {
+      outcomes.push(ok)
+      if (reason !== undefined) reasons.push(reason)
+      if (options.throwingReporter === true) throw new Error('metrics down')
+    },
+  }
+  return {
+    minter: new ClientCredentialsMinter(MINTERS.spotify, deps),
+    clock,
+    exchanges: () => exchanges,
+    outcomes,
+    reasons,
+    answers,
+  }
+}
+
+const token = (value: string, expiresInSec = 3600): IssuedToken => ({
+  accessToken: `${value}-${Math.random().toString(36).slice(2)}`,
+  expiresInSec,
+})
+
+describe('ClientCredentialsMinter', (): void => {
+  it('fetches the first token at start without blocking, and reports ok', async (): Promise<void> => {
+    const h = harness()
+
+    h.minter.start()
+    expect(h.minter.state()).toBe('refreshing')
+    await settle()
+
+    expect(h.exchanges()).toBe(1)
+    expect(h.minter.current()).toBeDefined()
+    expect(h.minter.state()).toBe('ok')
+  })
+
+  it('never starts when unconfigured', async (): Promise<void> => {
+    const h = harness({ configured: false })
+
+    h.minter.start()
+    await settle()
+
+    expect(h.exchanges()).toBe(0)
+    expect(h.minter.state()).toBe('unconfigured')
+    expect(h.clock.timers.size).toBe(0)
+  })
+
+  it('masks a token before it becomes current', async (): Promise<void> => {
+    const h = harness()
+    const issued = token('masked')
+    h.answers.push(issued)
+    // Record, at the moment the token is masked, whether it was already usable.
+    let currentWhenMasked: string | undefined | null = null
+    const add = runtimeSecretValues.add.bind(runtimeSecretValues)
+    runtimeSecretValues.add = (value: string): boolean => {
+      if (value === issued.accessToken) {
+        currentWhenMasked = h.minter.current()
+      }
+      return add(value)
+    }
+
+    try {
+      h.minter.start()
+      await settle()
+    } finally {
+      runtimeSecretValues.add = add
+    }
+
+    expect(currentWhenMasked).toBeUndefined()
+    expect(h.minter.current()).toBe(issued.accessToken)
+  })
+
+  it('refuses a token too short to mask, and retries', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push({ accessToken: 'abc', expiresInSec: 3600 })
+
+    h.minter.start()
+    await settle()
+
+    expect(h.minter.current()).toBeUndefined()
+    expect(h.outcomes).toEqual([false])
+    expect(h.reasons).toEqual(['token too short to mask'])
+    expect(h.clock.pendingDelay()).toBeLessThanOrEqual(1000)
+  })
+
+  it('logs fixed text only for a failure outside the token endpoint', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push(new Error('socket closed while sending client_secret=hunter2'))
+
+    h.minter.start()
+    await settle()
+
+    expect(h.reasons).toEqual(['exchange failed'])
+  })
+
+  it('keeps refreshing when the outcome reporter throws', async (): Promise<void> => {
+    const h = harness({ throwingReporter: true })
+
+    h.minter.start()
+    await expect(h.minter.refreshNow()).resolves.toBeUndefined()
+
+    expect(h.minter.current()).toBeDefined()
+    expect(h.clock.timers.size).toBe(1)
+  })
+
+  it('refreshes ahead of expiry, at 80% of the lifetime', async (): Promise<void> => {
+    const h = harness()
+    h.minter.start()
+    await settle()
+    const first = h.minter.current()
+
+    expect(h.clock.pendingDelay()).toBe(3600 * 1000 * 0.8)
+    await h.clock.advance(3600 * 1000 * 0.8)
+
+    expect(h.exchanges()).toBe(2)
+    expect(h.minter.current()).toBeDefined()
+    expect(h.minter.current()).not.toBe(first)
+  })
+
+  it('refreshes at least a minute before a short-lived token expires', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push(token('short', 120))
+    h.minter.start()
+    await settle()
+
+    // 80% of 120 s is 96 s, but that leaves only 24 s; a minute ahead is 60 s.
+    expect(h.clock.pendingDelay()).toBe(60_000)
+  })
+
+  it('keeps the current token through failed refreshes until it expires', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push(token('first', 600), new TokenEndpointError('token endpoint answered 503'))
+    h.minter.start()
+    await settle()
+    const first = h.minter.current()
+
+    await h.clock.advance(480_000)
+    expect(h.outcomes).toEqual([true, false])
+    expect(h.minter.current()).toBe(first)
+    expect(h.minter.state()).toBe('ok')
+
+    await h.clock.advance(120_000)
+    expect(h.minter.current()).toBeUndefined()
+    expect(h.minter.state()).toBe('no-token')
+  })
+
+  it('backs off between failed exchanges, doubling to the cap', async (): Promise<void> => {
+    const h = harness({ random: 0.999 })
+    h.answers.push(new TokenEndpointError('token endpoint unreachable'))
+    h.minter.start()
+    await settle()
+
+    const delays: number[] = []
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      const delay = h.clock.pendingDelay() ?? 0
+      delays.push(Math.round(delay / 1000))
+      await h.clock.advance(delay)
+    }
+
+    expect(delays).toEqual([1, 2, 4, 8, 16, 32, 60, 60, 60])
+    expect(h.clock.pendingDelay()).toBeLessThanOrEqual(RETRY_CAP_MS)
+  })
+
+  it('jitters the backoff down to half', async (): Promise<void> => {
+    const h = harness({ random: 0 })
+    h.answers.push(new TokenEndpointError('token endpoint unreachable'))
+    h.minter.start()
+    await settle()
+    await h.clock.advance(h.clock.pendingDelay() ?? 0)
+    await h.clock.advance(h.clock.pendingDelay() ?? 0)
+
+    // Third failure: ceiling 4 s, jittered to half.
+    expect(h.clock.pendingDelay()).toBe(2000)
+  })
+
+  it('shares one exchange between concurrent refreshNow calls', async (): Promise<void> => {
+    const h = harness()
+    let release!: (issued: IssuedToken) => void
+    h.answers.push(() => new Promise<IssuedToken>((resolve) => (release = resolve)))
+
+    const calls = [h.minter.refreshNow(), h.minter.refreshNow(), h.minter.refreshNow()]
+    release(token('shared'))
+    await Promise.all(calls)
+
+    expect(h.exchanges()).toBe(1)
+  })
+
+  it('skips a forced refresh right after a successful one', async (): Promise<void> => {
+    const h = harness()
+    h.minter.start()
+    await settle()
+
+    await expect(h.minter.forceRefresh()).resolves.toBe(false)
+    expect(h.exchanges()).toBe(1)
+
+    await h.clock.advance(FORCED_REFRESH_MIN_INTERVAL_MS)
+    await expect(h.minter.forceRefresh()).resolves.toBe(true)
+    expect(h.exchanges()).toBe(2)
+  })
+
+  it('clears its timer on stop, and an exchange in flight schedules nothing', async (): Promise<void> => {
+    const h = harness()
+    let release!: (issued: IssuedToken) => void
+    h.answers.push(() => new Promise<IssuedToken>((resolve) => (release = resolve)))
+    h.minter.start()
+
+    h.minter.stop()
+    release(token('late'))
+    await settle()
+
+    expect(h.clock.timers.size).toBe(0)
+  })
+
+  it('stops with a pending refresh timer cleared', async (): Promise<void> => {
+    const h = harness()
+    h.minter.start()
+    await settle()
+    expect(h.clock.timers.size).toBe(1)
+
+    h.minter.stop()
+
+    expect(h.clock.timers.size).toBe(0)
+  })
+
+  it('does not force another exchange while a failed one is backing off', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push(new TokenEndpointError('token endpoint answered 503'))
+    h.minter.start()
+    await settle()
+    expect(h.exchanges()).toBe(1)
+
+    await expect(h.minter.forceRefresh()).resolves.toBe(false)
+    expect(h.exchanges()).toBe(1)
+  })
+
+  it('reports a forced refresh that failed as not refreshed', async (): Promise<void> => {
+    const h = harness()
+    h.minter.start()
+    await settle()
+    h.answers.length = 0
+    h.answers.push(new TokenEndpointError('token endpoint answered 503'))
+    await h.clock.advance(FORCED_REFRESH_MIN_INTERVAL_MS)
+
+    await expect(h.minter.forceRefresh()).resolves.toBe(false)
+    expect(h.exchanges()).toBe(2)
+  })
+
+  it('believes at most a day of lifetime', async (): Promise<void> => {
+    const h = harness()
+    h.answers.push(token('long', 365 * 86_400))
+    h.minter.start()
+    await settle()
+
+    expect(h.clock.pendingDelay()).toBe(refreshDelayMs(MAX_TOKEN_LIFETIME_MS))
+    expect(h.clock.pendingDelay()).toBeLessThan(2 ** 31 - 1)
+    // Without refreshes, the token stops being current after a day, however
+    // long the endpoint said it lives.
+    h.minter.stop()
+    await h.clock.advance(MAX_TOKEN_LIFETIME_MS)
+    expect(h.minter.current()).toBeUndefined()
+  })
+})
+
+describe('refreshDelayMs', (): void => {
+  it.each([
+    ['an hour', 3_600_000, 2_880_000],
+    ['two minutes', 120_000, 60_000],
+    ['ninety seconds', 90_000, 45_000],
+    ['five seconds', 5_000, MIN_REFRESH_DELAY_MS],
+    ['nothing', 0, MIN_REFRESH_DELAY_MS],
+  ])('refreshes a token that lives %s after %i ms', (_label, lifetime, expected): void => {
+    expect(refreshDelayMs(lifetime)).toBe(expected)
+  })
+})
+
+describe('SecretValueSet', (): void => {
+  it('drops the oldest value past its limit, and says so through version', (): void => {
+    const set = new SecretValueSet(3)
+    for (const value of ['value-1', 'value-2', 'value-3']) set.add(value)
+    const before = set.version
+
+    set.add('value-4')
+
+    expect(set.values()).toEqual(['value-2', 'value-3', 'value-4'])
+    expect(set.version).toBeGreaterThan(before)
+  })
+
+  it('keeps the process-wide set bounded', (): void => {
+    for (let n = 0; n < MAX_RUNTIME_SECRET_VALUES + 5; n += 1) {
+      runtimeSecretValues.add(`bounded-${n}-${Math.random().toString(36).slice(2)}`)
+    }
+    expect(runtimeSecretValues.values().length).toBe(MAX_RUNTIME_SECRET_VALUES)
+  })
+})
