@@ -185,12 +185,17 @@ export class ClientCredentialsMinter implements TokenMinter {
    * attempts rather than successes is what keeps a client from driving one
    * exchange per request at a failing token endpoint; and a token minted moments
    * ago being refused is not the token's fault, so another would not help.
-   * @returns True only when a new token became current, so the caller retries
-   * only with a token it has not tried.
+   *
+   * A caller arriving while an exchange is already in flight waits for it, so
+   * it sees the result, but did not cause it.
+   * @returns True only when this call started an exchange, for counting forced
+   * refreshes. Whether to retry is the caller's to decide from the token itself:
+   * an exchange can hand back the very token that was refused.
    */
   async forceRefresh(): Promise<boolean> {
     if (this.inFlight !== undefined) {
-      return this.inFlight
+      await this.inFlight
+      return false
     }
     // While exchanges are failing, the backoff timer owns the retries; a forced
     // refresh would only add calls to an endpoint that is already refusing.
@@ -200,7 +205,8 @@ export class ClientCredentialsMinter implements TokenMinter {
     ) {
       return false
     }
-    return this.refresh()
+    await this.refresh()
+    return true
   }
 
   /**

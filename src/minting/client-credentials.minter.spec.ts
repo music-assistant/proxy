@@ -390,7 +390,7 @@ describe('ClientCredentialsMinter', (): void => {
     expect(h.exchanges()).toBe(1)
   })
 
-  it('reports a forced refresh that failed as not refreshed', async (): Promise<void> => {
+  it('counts a forced refresh it started, even one that failed', async (): Promise<void> => {
     const h = harness()
     h.minter.start()
     await settle()
@@ -398,7 +398,25 @@ describe('ClientCredentialsMinter', (): void => {
     h.answers.push(new TokenEndpointError('token endpoint answered 503'))
     await h.clock.advance(FORCED_REFRESH_MIN_INTERVAL_MS)
 
-    await expect(h.minter.forceRefresh()).resolves.toBe(false)
+    await expect(h.minter.forceRefresh()).resolves.toBe(true)
+    expect(h.exchanges()).toBe(2)
+    expect(h.minter.current()).toBeDefined()
+  })
+
+  it('counts concurrent forced refreshes once', async (): Promise<void> => {
+    const h = harness()
+    h.minter.start()
+    await settle()
+    await h.clock.advance(FORCED_REFRESH_MIN_INTERVAL_MS)
+    let release!: (issued: IssuedToken) => void
+    h.answers.length = 0
+    h.answers.push(() => new Promise<IssuedToken>((resolve) => (release = resolve)))
+
+    const first = h.minter.forceRefresh()
+    const second = h.minter.forceRefresh()
+    release(token('forced'))
+
+    await expect(Promise.all([first, second])).resolves.toEqual([true, false])
     expect(h.exchanges()).toBe(2)
   })
 

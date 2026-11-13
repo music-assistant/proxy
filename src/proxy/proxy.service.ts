@@ -62,20 +62,22 @@ const DEFAULT_TIMEOUT_MS = 10000
 const MAX_FLIGHT_ATTEMPTS = 3
 
 /** Characters of an upstream error body rendered into the debug log. */
-const UPSTREAM_EXCERPT_CHARS = 300
+export const UPSTREAM_EXCERPT_CHARS = 300
 
 /**
  * Bytes of an upstream error body decoded before redaction runs.
  *
  * Redaction has to see a whole secret to mask it, so it runs on the decoded
  * prefix rather than on the excerpt; the cap is what keeps a multi-megabyte
- * error body from being stringified on the error path. It is safe at this size
- * because it is more than an order of magnitude past the excerpt budget: for a
- * secret to be cut in half by the cap AND still show its prefix inside the
- * rendered excerpt, it would have to be longer than the distance between them,
- * which is far longer than any credential this proxy holds.
+ * error body from being stringified on the error path. For a secret to be cut in
+ * half by the cap AND still show its prefix inside the rendered excerpt, its
+ * encoding would have to be longer than the distance between them. The longest
+ * is a minted token (MAX_TOKEN_LENGTH characters) with every character written
+ * as a six-byte JSON `\\u00XX` escape, which the escaped matcher still masks only
+ * when it sees all of it; the cap covers that plus the excerpt with room to
+ * spare, and a spec holds it there.
  */
-const UPSTREAM_DECODE_BYTES = 8192
+export const UPSTREAM_DECODE_BYTES = 32 * 1024
 const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
 const DEFAULT_ERROR_TTL_SEC = 60
