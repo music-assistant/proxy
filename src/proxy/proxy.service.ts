@@ -754,7 +754,9 @@ export class ProxyService {
     // replaced. A HEAD says nothing about the body, so it leaves the entry.
     const superseding = (status >= 200 && status <= 299) || status === 404 || status === 410
     if (stale !== undefined && storable && superseding && storedTtl === 0) {
-      await this.redis.delete(key)
+      // Only the entry this request read: another worker may have stored a
+      // fresh answer since.
+      await this.redis.deleteIfUnchanged(key, stale)
     }
 
     this.metrics.cacheMiss(request.provider)

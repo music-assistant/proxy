@@ -26,6 +26,15 @@ function parseEpoch(value: string | null): number {
   return value !== null && value !== '' && Number.isFinite(parsed) ? parsed : 0
 }
 
+/** Deletes KEYS[1] only while its storedAt and freshUntil equal ARGV[1] and ARGV[2]. */
+const DELETE_IF_UNCHANGED = `
+local fields = redis.call('HMGET', KEYS[1], 'storedAt', 'freshUntil')
+if fields[1] == ARGV[1] and fields[2] == ARGV[2] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`
+
 /**
  * Binary-safe Redis-backed cache for proxied upstream responses.
  * Entries are stored as a hash; the body is written/read as a raw Buffer.
@@ -164,16 +173,31 @@ export class RedisCacheService {
   }
 
   /**
-   * Removes an entry. A failure is logged, not thrown: the entry then simply
-   * runs out at its hard expiry, as it would have without this call.
+   * Removes an entry only if it is still the write that was read: same
+   * `storedAt` and `freshUntil`, compared and deleted in one script. Another
+   * worker may have stored a fresh answer under the same key since, and an
+   * unconditional DEL would throw that away along with the fallback. A
+   * failure is logged, not thrown: the entry then runs out at its hard expiry.
    * @param key - Redis hash key for the entry.
-   * @returns Nothing.
+   * @param read - The entry as it was read.
+   * @returns True when the entry was deleted.
    */
-  async delete(key: string): Promise<void> {
+  async deleteIfUnchanged(
+    key: string,
+    read: Pick<CachedEntry, 'storedAt' | 'freshUntil'>,
+  ): Promise<boolean> {
     try {
-      await this.redis.del(key)
+      const deleted = await this.redis.eval(
+        DELETE_IF_UNCHANGED,
+        1,
+        key,
+        String(read.storedAt),
+        String(read.freshUntil),
+      )
+      return deleted === 1
     } catch (error) {
       this.logger.error(`Cache delete failed for ${key}: ${describe(error)}`)
+      return false
     }
   }
 
