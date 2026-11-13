@@ -87,6 +87,70 @@ model {
     icon https://icons.terrastruct.com/essentials%2F112-server.svg
   }
 
+  // Credentialed providers: the proxy injects an app-level key or a token it mints
+  applemusic = system 'Apple Music' {
+    description 'Catalog metadata (static developer token, injected)'
+    technology 'Public REST API'
+    link https://api.music.apple.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  lastfm = system 'Last.fm' {
+    description 'Artist, album and track metadata (api_key, injected)'
+    technology 'Public REST API'
+    link https://ws.audioscrobbler.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  acoustid = system 'AcoustID' {
+    description 'Fingerprint lookup (client key, injected)'
+    technology 'Public REST API'
+    link https://api.acoustid.org
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  qobuz = system 'Qobuz' {
+    description 'Catalog metadata (app id, injected; needs a user token today)'
+    technology 'Public REST API'
+    link https://www.qobuz.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  spotify = system 'Spotify Web API' {
+    description 'Catalog, search and public playlists (minted app token)'
+    technology 'Public REST API, OAuth client credentials'
+    link https://api.spotify.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  tidal = system 'Tidal API' {
+    description 'Catalog and search (minted app token)'
+    technology 'Public REST API, OAuth client credentials'
+    link https://openapi.tidal.com
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  // Edge
+  nginx = system 'nginx' {
+    description 'TLS, hash $request_uri consistent over 4-6 loopback workers per node, X-Forwarded-For overwritten; only /register, /token and /v1/ are public'
+    technology 'nginx'
+    icon https://icon.icepanel.io/Technology/svg/NGINX.svg
+  }
+
+  // State store
+  stateStore = system 'State Valkey' {
+    description 'noeviction instance: budgets, per-address limits, assertion jti, revoked-client mirror, outage registration queue, last_seen counts'
+    technology 'Valkey'
+    icon https://icon.icepanel.io/Technology/svg/Redis.svg
+  }
+
+  // Registrations
+  postgres = system 'Postgres' {
+    description 'registrations table (client key, created_at, revoked_at, last_seen_at); primary for writes, replica for reads'
+    technology 'PostgreSQL, Kysely'
+    icon https://icon.icepanel.io/Technology/svg/PostgresSQL.svg
+  }
+
   // Cache store
   redisCache = system 'Redis / Valkey' {
     description 'Shared response cache for the fleet'
@@ -102,31 +166,76 @@ model {
 
   // Main Application System
   maProxy = system 'Music Assistant Proxy' {
-    description 'Transparent shared caching reverse-proxy for public music-metadata APIs'
+    description 'Shared caching reverse-proxy for music-metadata APIs; clients authenticate with their own key and a short-lived proxy token'
     technology 'NestJS'
     icon https://icon.icepanel.io/Technology/svg/Nest.js.svg
 
     // Application Container
     nestjsApp = container 'NestJS Proxy App' {
       description 'Main proxy server'
-      technology 'Node.js 24, NestJS, TypeScript'
+      technology 'Node.js 26, NestJS, TypeScript'
       icon https://icon.icepanel.io/Technology/svg/Node.js.svg
 
+      authController = component 'AuthController' {
+        description 'POST /register (RFC 7591, Ed25519 key) and POST /token (client credentials with a private_key_jwt assertion); per-address limits'
+        technology 'NestJS Controller'
+        icon https://icons.terrastruct.com/essentials%2F190-play.svg
+        -> authService 'delegates to'
+      }
+
+      authService = component 'AuthService' {
+        description 'Registers keys, verifies assertions, signs 15-minute EdDSA proxy tokens; fails open while Postgres is unreachable'
+        technology 'NestJS Service, jose'
+        icon https://icons.terrastruct.com/essentials%2F092-network.svg
+        -> stateStore 'remembers jti, queues registrations, limits addresses in' {
+          technology 'RESP / ioredis'
+        }
+        -> postgres 'reads and writes registrations in' {
+          technology 'SQL'
+        }
+      }
+
+      proxyTokenGuard = component 'ProxyTokenGuard' {
+        description 'Global, deny-by-default: verifies the proxy token on every non-public route without any store; 400 for a provider or user token'
+        technology 'NestJS Guard, jose'
+        icon https://icons.terrastruct.com/essentials%2F092-network.svg
+        -> proxyController 'admits authenticated requests to'
+      }
+
+      budgetService = component 'BudgetService' {
+        description 'Charges the leader of each upstream miss its row cost x the new-key ramp; sustained and burst windows; 429 with its own Retry-After'
+        technology 'NestJS Service, rate-limiter-flexible'
+        icon https://icons.terrastruct.com/essentials%2F326-gauge.svg
+        -> stateStore 'counts points in' {
+          technology 'RESP / ioredis'
+        }
+      }
+
+      minterRegistry = component 'MinterRegistry' {
+        description 'Keeps a warm Spotify and Tidal app token per worker (OAuth client credentials); tokens are never stored'
+        technology 'NestJS Service'
+        icon https://icons.terrastruct.com/essentials%2F092-network.svg
+        -> spotify 'mints app token from' { technology 'HTTPS' }
+        -> tidal 'mints app token from' { technology 'HTTPS' }
+      }
+
       proxyController = component 'ProxyController' {
-        description 'Handles GET/HEAD /v1/<provider>/<path>; splits the raw URL into upstream path and query'
+        description 'Handles GET/HEAD /v1/<provider>/<path> behind the guard; splits the raw URL into upstream path and query; writes X-Cache, Cache-Control and Age'
         technology 'NestJS Controller'
         icon https://icons.terrastruct.com/essentials%2F190-play.svg
         -> proxyService 'delegates request to'
       }
 
       proxyService = component 'ProxyService' {
-        description 'Enforces the provider allowlist; orchestrates HIT/MISS flow, single-flight coalescing, TTL and storage decisions (MAX_CACHEABLE_BYTES)'
+        description 'Refuses client credentials, enforces the provider allowlist, resolves the policy row; orchestrates HIT/MISS/STALE, single-flight with leader-pays charging, Spotify playlist snapshots, TTL and storage decisions'
         technology 'NestJS Service'
         icon https://icons.terrastruct.com/essentials%2F308-link.svg
         -> cacheKeyService 'builds cache key with'
         -> redisCacheService 'reads/writes cached responses via'
         -> upstreamClient 'fetches on miss via'
         -> metricsService 'records hit/miss/error via'
+        -> budgetService 'charges misses via'
+        -> minterRegistry 'reads minted tokens from'
       }
 
       cacheKeyService = component 'CacheKeyService' {
@@ -136,7 +245,7 @@ model {
       }
 
       redisCacheService = component 'RedisCacheService' {
-        description 'Binary-safe storage/replay of response Hashes; pipelined hset+expire'
+        description 'Binary-safe storage/replay of response Hashes; hset+expire in one MULTI/EXEC'
         technology 'NestJS Service, ioredis'
         icon https://icon.icepanel.io/Technology/svg/Redis.svg
         -> redisCache.redisStore 'stores and retrieves entries' {
@@ -157,10 +266,16 @@ model {
         -> archive 'fetches on miss' { technology 'HTTPS' }
         -> phishin 'fetches on miss' { technology 'HTTPS' }
         -> radiobrowser 'fetches on miss' { technology 'HTTPS' }
+        -> applemusic 'fetches on miss' { technology 'HTTPS' }
+        -> lastfm 'fetches on miss' { technology 'HTTPS' }
+        -> acoustid 'fetches on miss' { technology 'HTTPS' }
+        -> qobuz 'fetches on miss' { technology 'HTTPS' }
+        -> spotify 'fetches on miss' { technology 'HTTPS' }
+        -> tidal 'fetches on miss' { technology 'HTTPS' }
       }
 
       metricsService = component 'MetricsService' {
-        description 'In-memory per-provider counters (hits, misses, coalesced, errors, rejected, bypass) served as a JSON snapshot at GET /metrics'
+        description 'In-memory counters served as a JSON snapshot at GET /metrics: per provider, auth, budget, minters, credential expiry'
         technology 'NestJS Service'
         icon https://icons.terrastruct.com/essentials%2F326-gauge.svg
       }
@@ -168,8 +283,20 @@ model {
   }
 
   // External Actor to System Relationships
-  massInstall -> maProxy 'requests metadata' {
-    technology 'HTTPS, GET /v1/<provider>/<path>'
+  massInstall -> nginx 'registers, gets tokens, requests metadata' {
+    technology 'HTTPS: POST /register, POST /token, GET /v1/<provider>/<path>'
+  }
+
+  nginx -> maProxy 'forwards public routes to' {
+    technology 'HTTP over loopback'
+  }
+
+  maProxy -> stateStore 'keeps budgets and auth state in' {
+    technology 'Valkey'
+  }
+
+  maProxy -> postgres 'stores registrations in' {
+    technology 'SQL'
   }
 
   maProxy -> redisCache 'caches responses in' {
@@ -185,6 +312,12 @@ model {
   maProxy -> archive 'fetches on miss' { technology 'HTTPS' }
   maProxy -> phishin 'fetches on miss' { technology 'HTTPS' }
   maProxy -> radiobrowser 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> applemusic 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> lastfm 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> acoustid 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> qobuz 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> spotify 'mints tokens from and fetches on miss' { technology 'HTTPS' }
+  maProxy -> tidal 'mints tokens from and fetches on miss' { technology 'HTTPS' }
 }
 
 views {
@@ -203,7 +336,10 @@ views {
 
     include
       massInstall,
+      nginx,
       redisCache,
+      stateStore,
+      postgres,
       theaudiodb,
       fanarttv,
       lrclib,
@@ -213,6 +349,12 @@ views {
       archive,
       phishin,
       radiobrowser,
+      applemusic,
+      lastfm,
+      acoustid,
+      qobuz,
+      spotify,
+      tidal,
       maProxy.nestjsApp
 
     exclude maProxy.nestjsApp.*

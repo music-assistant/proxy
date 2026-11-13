@@ -29,7 +29,9 @@ services:
   # Capped all the same, so a flood of client ids cannot grow it until the host
   # runs out of memory. At the cap, noeviction refuses writes (OOM errors): the
   # budget and address limiters fall back to their per-worker in-memory
-  # insurance limiters, which is the same degraded mode as the store being down.
+  # insurance limiters, as when the store is down, but /token fails CLOSED
+  # (503): a store that answers and refuses the replay marker must not switch
+  # the replay check off. See docs/RUNBOOK.md ("State Valkey outage").
   state:
     image: valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
     container_name: map-state
@@ -123,6 +125,17 @@ services:
       # ranges too, or every client would share one address limit.
       TRUST_PROXY: ${TRUST_PROXY:-loopback, uniquelocal}
       PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
+      UPSTREAM_TIMEOUT_MS: ${UPSTREAM_TIMEOUT_MS:-10000}
+      MAX_CACHEABLE_BYTES: ${MAX_CACHEABLE_BYTES:-10485760}
+      MAX_FETCH_BYTES: ${MAX_FETCH_BYTES:-104857600}
+      ERROR_TTL_SECONDS: ${ERROR_TTL_SECONDS:-60}
+      # Error reporting, off while SENTRY_DSN is empty.
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0}
+      # TTL_FLOOR_<KEY> is not forwarded: a blank value fails validation, and
+      # the container runs the registry's default rows. Add a line here to
+      # override one.
       # Forwarded so the documented settings take effect. The defaults are the
       # app's own; an empty value would fail LOG_LEVEL's validation at boot.
       LOG_LEVEL: ${LOG_LEVEL:-error}
@@ -143,8 +156,7 @@ services:
       QOBUZ_APP_ID: ${QOBUZ_APP_ID:-}
       # For the proxy's own Spotify and Tidal app tokens: used server-side only,
       # by a token minter, in the OAuth client-credentials grant ("exchange"
-      # custody). Never injected and never vended. The app does not use them
-      # until the token minters land.
+      # custody). Never injected and never vended.
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
       TIDAL_APP_CLIENT_ID: ${TIDAL_APP_CLIENT_ID:-}

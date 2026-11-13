@@ -10,8 +10,10 @@ import {
   UnauthorizedException,
   UseFilters,
 } from '@nestjs/common'
+import { ApiBearerAuth, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { BudgetExhaustedFilter } from '../budget/budget-exhausted.exception.js'
+import { PROXY_TOKEN_SCHEME } from '../swagger.constants.js'
 import { ProxyService } from './proxy.service.js'
 
 /** The scheme and authority of an absolute-form request target, if present. */
@@ -27,6 +29,37 @@ const ABSOLUTE_FORM_PREFIX = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
  * spelling downstream so the fetched URL and the key it is stored under cannot
  * disagree; see `stripCredentialParams`.
  */
+@ApiTags('Proxy')
+@ApiBearerAuth(PROXY_TOKEN_SCHEME)
+@ApiParam({ name: 'provider', description: 'Provider key, e.g. spotify, lastfm, theaudiodb' })
+@ApiParam({
+  name: 'path',
+  description: "The provider's own path, without any credential; the query is passed through",
+})
+@ApiResponse({
+  status: 200,
+  description: "The provider's answer; Cache-Control, Age and X-Cache are the proxy's own",
+  headers: {
+    'X-Cache': { description: 'HIT, MISS, STALE or BYPASS', schema: { type: 'string' } },
+    'Cache-Control': {
+      description: 'private, max-age=<seconds> on a stored answer; no-store otherwise',
+      schema: { type: 'string' },
+    },
+    Age: {
+      description: 'Seconds since the entry was stored (HIT, STALE)',
+      schema: { type: 'integer' },
+    },
+  },
+})
+@ApiResponse({ status: 400, description: 'A provider credential or a non-proxy bearer was sent' })
+@ApiResponse({ status: 401, description: 'Missing, expired or invalid proxy token' })
+@ApiResponse({
+  status: 404,
+  description:
+    'Unknown or unconfigured provider, or a path outside its allowlist (one shared body)',
+})
+@ApiResponse({ status: 429, description: 'Request budget exhausted, with Retry-After' })
+@ApiResponse({ status: 502, description: 'Upstream failure or the proxy credential failed' })
 @Controller('v1')
 @UseFilters(BudgetExhaustedFilter)
 export class ProxyController {
@@ -41,6 +74,7 @@ export class ProxyController {
    * @param res - The Express response to write to.
    */
   @Get(':provider/*path')
+  @ApiOperation({ summary: 'Proxy a GET to a provider through the shared cache' })
   async proxyGet(
     @Param('provider') provider: string,
     @Req() req: Request,
@@ -56,6 +90,7 @@ export class ProxyController {
    * @param res - The Express response to write to.
    */
   @Head(':provider/*path')
+  @ApiOperation({ summary: 'Proxy a HEAD; answered from the cache when an entry exists' })
   async proxyHead(
     @Param('provider') provider: string,
     @Req() req: Request,

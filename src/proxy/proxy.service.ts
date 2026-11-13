@@ -98,8 +98,14 @@ const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 const GENERIC_ERROR_MESSAGE = 'Upstream request failed'
 const GENERIC_ERROR_BODY = Buffer.from(JSON.stringify({ error: GENERIC_ERROR_MESSAGE }))
 
-/** Headers returned alongside a synthesized error body. */
-const GENERIC_ERROR_HEADERS: Record<string, string> = { 'content-type': 'application/json' }
+/**
+ * Headers returned alongside a synthesized error body. Spelled exactly as
+ * Express writes it for the thrown 502, so the two failures match byte for
+ * byte, headers included.
+ */
+const GENERIC_ERROR_HEADERS: Record<string, string> = {
+  'content-type': 'application/json; charset=utf-8',
+}
 
 /**
  * The single message behind every "this proxy will not serve that" refusal:
@@ -1223,10 +1229,18 @@ export class ProxyService {
       // tooling as an unhandled exception for what is routine flakiness on
       // community-run mirrors. UpstreamClient has already logged the cause
       // against the redacted URL, so nothing further is logged here.
+      //
+      // The body is the same one proxyOwnedFailure answers for credential
+      // trouble. Nest's default shape here would be a second 502 body, and the
+      // difference would tell a caller whether our key failed or the network
+      // did.
       this.metrics.upstreamError(request.provider)
-      throw new BadGatewayException(GENERIC_ERROR_MESSAGE, {
-        cause: error instanceof Error ? error : undefined,
-      })
+      throw new BadGatewayException(
+        { error: GENERIC_ERROR_MESSAGE },
+        {
+          cause: error instanceof Error ? error : undefined,
+        },
+      )
     }
   }
 

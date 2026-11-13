@@ -1,7 +1,9 @@
 import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
-import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
-import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS, readPackageVersion } from './app.module.js'
+import { SwaggerModule } from '@nestjs/swagger'
+import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS } from './app.module.js'
+import { listenHost, nestLogLevels } from './bootstrap-options.js'
+import { buildSwaggerDocument } from './swagger.js'
 import { Logger } from '@nestjs/common'
 import contextHolder from './shared/context-holder.js'
 
@@ -24,7 +26,7 @@ async function bootstrap(): Promise<void> {
   const swaggerEnabled = isDevelopment || process.env.SWAGGER_ENABLED === 'true'
   const app = await NestFactory.create<NestExpressApplication>(AppModule, createHttpAdapter(), {
     ...HTTP_APP_OPTIONS,
-    logger: isDevelopment ? ['debug', 'verbose', 'log', 'warn', 'error'] : ['error'],
+    logger: nestLogLevels(process.env.NODE_ENV),
   })
 
   // x-powered-by is stripped by removePoweredByHeader, registered for every
@@ -34,28 +36,33 @@ async function bootstrap(): Promise<void> {
   //We store the context here so it is accesible in custom decorators as a singleton -- Do not remove
   contextHolder.setContext(app)
 
-  // Setup Swagger documentation (dev/test by default, or SWAGGER_ENABLED=true -
-  // the proxy's public surface is documented in the README; no need to serve
-  // API docs in prod unless explicitly opted in)
+  // Setup Swagger documentation (dev/test by default, or SWAGGER_ENABLED=true;
+  // the client contract is docs/INTERFACE.md, so production serves no docs
+  // unless opted in, and the nginx reference keeps /api off the public edge)
   if (swaggerEnabled) {
-    const config = new DocumentBuilder()
-      .setTitle('Music Assistant Proxy')
-      .setDescription('Caching reverse proxy for Music Assistant metadata providers')
-      .setVersion(readPackageVersion())
-      .build()
-    const document = SwaggerModule.createDocument(app, config)
-    SwaggerModule.setup('api', app, document)
+    SwaggerModule.setup('api', app, buildSwaggerDocument(app))
   }
+
+  // SIGTERM/SIGINT run onModuleDestroy (Redis quit, pool destroy, minter
+  // timers) before the process exits, so a rolling restart closes cleanly.
+  app.enableShutdownHooks()
 
   // Get port from environment or default to 3002
   const port = process.env.PORT || 3002
+  // Every interface unless LISTEN_HOST is set. A bare-metal worker behind
+  // nginx sets 127.0.0.1, so it cannot be reached past the edge's rules.
+  const host = listenHost(process.env.LISTEN_HOST)
 
   // Start listening
-  await app.listen(port)
+  if (host === undefined) {
+    await app.listen(port)
+  } else {
+    await app.listen(port, host)
+  }
 
-  logger.log(`Application is running on: http://localhost:${port}`)
+  logger.log(`Application is running on port ${port}${host === undefined ? '' : ` (${host})`}`)
   if (swaggerEnabled) {
-    logger.log(`Swagger documentation available at: http://localhost:${port}/api`)
+    logger.log(`Swagger documentation available at /api`)
   }
 }
 

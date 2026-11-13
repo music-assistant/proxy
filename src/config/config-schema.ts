@@ -6,6 +6,7 @@ import {
   Matches,
   IsIn,
   IsUrl,
+  IsIP,
   ValidateIf,
   MinLength,
   Validate,
@@ -212,6 +213,12 @@ export class EnvironmentVariables {
     },
   )
   PORT?: string
+
+  // Address to bind. Unset: every interface (a container needs that). A
+  // bare-metal worker behind nginx sets 127.0.0.1. An IP literal only.
+  @WhenSet('LISTEN_HOST')
+  @IsIP(undefined, { message: 'LISTEN_HOST must be an IPv4 or IPv6 address' })
+  LISTEN_HOST?: string
 
   // Node Environment
   @IsString()
