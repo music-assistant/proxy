@@ -147,12 +147,31 @@ defaults to `DATABASE_URL`) and `MIGRATE_DATABASE_URL` only at boot.
    - **Revocations.** A revocation that had not replicated is gone from the
      new primary, and the workers' revoked set (re-read from the replica
      every minute and mirrored to the state Valkey) no longer has it either:
-     that client is **un-revoked** until this is done. Re-run the revocation `UPDATE` on
-     the new primary for every client revoked around or after the outage
-     started, and check them with `SELECT client_id, revoked_at FROM
-     registrations WHERE client_id IN (...)`.
-   - **Registrations.** Those clients get `401 invalid_client` and register
-     again with the same key; nothing to do.
+     that client is **un-revoked** until this is done. For every client
+     revoked around or after the outage started, run this on the new primary
+     (not the plain revocation `UPDATE`):
+
+     ```sql
+     INSERT INTO registrations (client_id, public_jwk, revoked_at)
+     VALUES ('<client_id>', '{"restored":"revocation"}'::jsonb, now())
+     ON CONFLICT (client_id) DO UPDATE SET revoked_at = now();
+     ```
+
+     If the client registered after the replica's last replay too, its whole
+     row is gone, an `UPDATE` would match nothing, and the client could
+     register again with the same key, unrevoked. The insert leaves a revoked
+     row in its place; a later `/register` with that key is a replay of it,
+     and `/token` refuses it. The placeholder `public_jwk` is never used to
+     verify anything (an assertion carries its own key). Check them with
+     `SELECT client_id, revoked_at FROM registrations WHERE client_id IN
+     (...)`.
+   - **Registrations.** Clients that registered but were not revoked get
+     `401 invalid_client` and register again with the same key; nothing to
+     do.
+
+   This step only works from a record of the revoked `client_id`s kept
+   outside the database. Keep every revocation in such a record (the ticket
+   or change log the `UPDATE` was run under).
 
    Within a minute of the `UPDATE`, every worker's revoked set has it
    again. Then reopen `/token` (restore the location block, reload nginx).
