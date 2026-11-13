@@ -28,8 +28,14 @@ function parseEpoch(value: string | null): number {
 
 /** Deletes KEYS[1] only while its storedAt and freshUntil equal ARGV[1] and ARGV[2]. */
 const DELETE_IF_UNCHANGED = `
+-- A missing field is false in Redis (a null in some clients' emulation): any
+-- non-string reads as '', as the client side records an absent field.
+local function raw(value)
+  if type(value) == 'string' then return value end
+  return ''
+end
 local fields = redis.call('HMGET', KEYS[1], 'storedAt', 'freshUntil')
-if fields[1] == ARGV[1] and fields[2] == ARGV[2] then
+if raw(fields[1]) == ARGV[1] and raw(fields[2]) == ARGV[2] then
   return redis.call('DEL', KEYS[1])
 end
 return 0
@@ -108,6 +114,7 @@ export class RedisCacheService {
         freshUntil: parseEpoch(freshUntil),
         upstreamUrl: upstream ?? '',
         canon: canon ?? '',
+        version: [storedAt ?? '', freshUntil ?? ''],
       }
     } catch (error) {
       // Deliberately also catches a JSON.parse of a corrupt `headers` field: an
@@ -179,21 +186,18 @@ export class RedisCacheService {
    * unconditional DEL would throw that away along with the fallback. A
    * failure is logged, not thrown: the entry then runs out at its hard expiry.
    * @param key - Redis hash key for the entry.
+   * The comparison uses the raw fields the read saw (`version`), so an entry
+   * whose timestamps were missing or corrupt, and parsed to 0, still matches.
    * @param read - The entry as it was read.
    * @returns True when the entry was deleted.
    */
   async deleteIfUnchanged(
     key: string,
-    read: Pick<CachedEntry, 'storedAt' | 'freshUntil'>,
+    read: Pick<CachedEntry, 'storedAt' | 'freshUntil' | 'version'>,
   ): Promise<boolean> {
+    const [storedAt, freshUntil] = read.version ?? [String(read.storedAt), String(read.freshUntil)]
     try {
-      const deleted = await this.redis.eval(
-        DELETE_IF_UNCHANGED,
-        1,
-        key,
-        String(read.storedAt),
-        String(read.freshUntil),
-      )
+      const deleted = await this.redis.eval(DELETE_IF_UNCHANGED, 1, key, storedAt, freshUntil)
       return deleted === 1
     } catch (error) {
       this.logger.error(`Cache delete failed for ${key}: ${describe(error)}`)

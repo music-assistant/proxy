@@ -10,6 +10,12 @@ export interface CachedEntry {
   freshUntil: number
   upstreamUrl: string
   canon: string
+  /**
+   * `storedAt` and `freshUntil` exactly as Redis held them when read (`''`
+   * when absent), before parsing turned a missing or corrupt value into 0.
+   * Identifies the write for a compare-and-delete. Set by reads only.
+   */
+  version?: readonly [storedAt: string, freshUntil: string]
 }
 
 export interface UpstreamResponse {

@@ -208,6 +208,21 @@ describe('cache policy through the proxy', (): void => {
       expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
     })
 
+    it('drops a superseded fallback whose freshUntil was missing', async (): Promise<void> => {
+      const path = lrclib()
+      await api().get(path).expect(200)
+      const [key] = await redis.keys('mapx:v3:*')
+      await redis.hdel(key, 'freshUntil')
+      upstream.answer({ status: 404, body: '{}', headers: { 'cache-control': 'no-store' } })
+      await api().get(path)
+      upstream.answer({ status: 503, body: '{}' })
+
+      const res = await api().get(path)
+
+      expect(res.status).toBe(503)
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+    })
+
     it('keeps the fallback after a HEAD, which says nothing about the body', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)

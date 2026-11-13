@@ -317,6 +317,24 @@ describe('RedisCacheService freshness schema (round trip)', (): void => {
     expect(await redis.exists(KEY)).toBe(0)
   })
 
+  it.each([
+    ['missing', undefined],
+    ['corrupt', 'soon'],
+    ['empty', ''],
+  ])('deletes an unchanged entry whose freshUntil was %s', async (_label, value): Promise<void> => {
+    await service.set(KEY, ENTRY, 60)
+    if (value === undefined) {
+      await redis.hdel(KEY, 'freshUntil')
+    } else {
+      await redis.hset(KEY, 'freshUntil', value)
+    }
+    const read = (await service.get(KEY))!
+    expect(read.freshUntil).toBe(0)
+
+    expect(await service.deleteIfUnchanged(KEY, read)).toBe(true)
+    expect(await redis.exists(KEY)).toBe(0)
+  })
+
   it('keeps an entry another worker rewrote since it was read', async (): Promise<void> => {
     await service.set(KEY, ENTRY, 60)
     const read = (await service.get(KEY))!
