@@ -9,7 +9,9 @@ type PipelineResult = [Error | null, unknown]
 
 /** The behaviour a fake Redis should exhibit for one call. */
 interface FakeRedisBehaviour {
+  /** The body field, read with the metadata in one command. */
   hgetBuffer?: () => Promise<Buffer | null>
+  /** The metadata fields, after the body. */
   hmget?: () => Promise<(string | null)[]>
   /** Rejects the whole pipeline, as a disconnect or a retry exhaustion does. */
   execRejects?: Error
@@ -27,11 +29,18 @@ function fakeRedis(behaviour: FakeRedisBehaviour): Redis {
   const expire = (): void => {}
 
   return {
-    hgetBuffer:
-      behaviour.hgetBuffer ?? ((): Promise<Buffer | null> => Promise.resolve(Buffer.from('b'))),
-    hmget:
-      behaviour.hmget ??
-      ((): Promise<(string | null)[]> => Promise.resolve(['200', '{}', '1', 'u', 'c'])),
+    // The service reads every field in one hmgetBuffer; the double builds that
+    // answer from the two scripted parts.
+    hmgetBuffer: async (): Promise<(Buffer | null)[]> => {
+      const body = await (
+        behaviour.hgetBuffer ?? ((): Promise<Buffer> => Promise.resolve(Buffer.from('b')))
+      )()
+      const fields = await (
+        behaviour.hmget ??
+        ((): Promise<(string | null)[]> => Promise.resolve(['200', '{}', '1', '2', 'u', 'c']))
+      )()
+      return [body, ...fields.map((field) => (field === null ? null : Buffer.from(field, 'utf8')))]
+    },
     pipeline: (): unknown => ({
       hset,
       expire,
@@ -96,7 +105,14 @@ describe('RedisCacheService', (): void => {
         fakeRedis({
           hgetBuffer: (): Promise<Buffer | null> => Promise.resolve(Buffer.from('body-bytes')),
           hmget: (): Promise<(string | null)[]> =>
-            Promise.resolve(['200', '{"content-type":"image/png"}', '42', 'https://x.test', 'c']),
+            Promise.resolve([
+              '200',
+              '{"content-type":"image/png"}',
+              '42',
+              '3642',
+              'https://x.test',
+              'c',
+            ]),
         }),
       )
 
@@ -106,6 +122,9 @@ describe('RedisCacheService', (): void => {
       expect(hit?.status).toBe(200)
       expect(hit?.headers).toEqual({ 'content-type': 'image/png' })
       expect(hit?.storedAt).toBe(42)
+      expect(hit?.freshUntil).toBe(3642)
+      expect(hit?.body.toString()).toBe('body-bytes')
+      expect(hit?.upstreamUrl).toBe('https://x.test')
     })
 
     it('reports a genuine miss as null', async (): Promise<void> => {

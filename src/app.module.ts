@@ -427,6 +427,22 @@ export function removePoweredByHeader(_req: Request, res: Response, next: NextFu
 }
 
 /**
+ * Marks every response `Cache-Control: no-store` until a handler says
+ * otherwise. Middleware runs before guards, so this also covers what the
+ * global token guard refuses (a missing, malformed or expired token) and
+ * anything an exception filter answers; the proxy replaces it only on an
+ * answer it stored, with `private, max-age`.
+ * @param _req - The inbound request, unused.
+ * @param res - The outbound response.
+ * @param next - The next middleware in the chain.
+ * @returns Nothing.
+ */
+export function defaultNoStore(_req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Cache-Control', 'no-store')
+  next()
+}
+
+/**
  * Registers the middleware that runs for every request the app serves.
  *
  * Separate from `AppModule.configure` so a spec can mount the identical wiring -
@@ -438,7 +454,9 @@ export function removePoweredByHeader(_req: Request, res: Response, next: NextFu
 export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
   // `*path` rather than `*`: Nest 11 matches routes with path-to-regexp v8,
   // where a bare wildcard is no longer a valid pattern and must be named.
-  consumer.apply(removePoweredByHeader).forRoutes({ path: '*path', method: RequestMethod.ALL })
+  consumer
+    .apply(removePoweredByHeader, defaultNoStore)
+    .forRoutes({ path: '*path', method: RequestMethod.ALL })
 }
 
 @Module({
