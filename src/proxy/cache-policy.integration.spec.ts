@@ -93,6 +93,12 @@ describe('cache policy through the proxy', (): void => {
   const advance = (seconds: number): void => {
     clock += seconds * 1000
   }
+  const charged = (provider: string): number =>
+    (
+      app.get(MetricsService).snapshot() as {
+        providers: Record<string, { budgetPointsCharged?: number } | undefined>
+      }
+    ).providers[provider]?.budgetPointsCharged ?? 0
   const stale = (): number =>
     (app.get(MetricsService).snapshot() as { totals: { cacheStale: number } }).totals.cacheStale
 
@@ -157,10 +163,16 @@ describe('cache policy through the proxy', (): void => {
       await api().get(path).expect(200)
       advance(LRCLIB_TTL + HOUR)
       upstream.answer({ status: 200, body: '{"v":2}' })
+      const before = charged('lrclib')
 
       const res = await api().get(path)
+      const afterRefresh = charged('lrclib')
       const again = await api().get(path)
 
+      // Refreshing an expired entry is a miss like any other: charged once,
+      // and the hit that follows is free.
+      expect(afterRefresh).toBeGreaterThan(before)
+      expect(charged('lrclib')).toBe(afterRefresh)
       expect(res.headers['x-cache']).toBe('MISS')
       expect(res.body).toEqual({ v: 2 })
       expect(again.headers['x-cache']).toBe('HIT')

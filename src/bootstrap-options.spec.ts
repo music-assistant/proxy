@@ -1,4 +1,4 @@
-import { listenHost, nestLogLevels } from './bootstrap-options.js'
+import { listenHost, nestLogLevels, swaggerEnabled } from './bootstrap-options.js'
 
 describe('nestLogLevels', (): void => {
   it('keeps warn and log in production, where the runbook signals live', (): void => {
@@ -10,6 +10,21 @@ describe('nestLogLevels', (): void => {
       expect(nestLogLevels(env)).toEqual(
         expect.arrayContaining(['error', 'warn', 'log', 'debug', 'verbose']),
       )
+    }
+  })
+})
+
+describe('swaggerEnabled', (): void => {
+  it('serves the docs outside production', (): void => {
+    expect(swaggerEnabled('development', undefined)).toBe(true)
+    expect(swaggerEnabled('test', 'false')).toBe(true)
+    expect(swaggerEnabled(undefined, undefined)).toBe(true)
+  })
+
+  it('serves them in production only when SWAGGER_ENABLED is exactly true', (): void => {
+    expect(swaggerEnabled('production', 'true')).toBe(true)
+    for (const flag of [undefined, '', 'false', 'TRUE', '1', 'yes']) {
+      expect(swaggerEnabled('production', flag)).toBe(false)
     }
   })
 })
