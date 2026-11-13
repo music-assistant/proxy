@@ -411,3 +411,49 @@ describe('escaped echoes of an active minted token', (): void => {
     expect(registry.redactBuffer(body)).toBe(body)
   })
 })
+
+describe('overlapping matches', (): void => {
+  // A configured secret that happens to occur inside an active token. Run one
+  // after the other, the literal pass would mask it first, break the token's
+  // escaped spelling, and let the rest of the token through.
+  const inner = `INNER${Math.random().toString(36).slice(2, 10).toUpperCase()}`
+  const token = `ovl-${Math.random().toString(36).slice(2)}-${inner}-tail0123456789`
+  const echoed = `%${'o'.charCodeAt(0).toString(16)}${token.slice(1)}`
+
+  beforeAll((): void => {
+    runtimeSecretValues.pin('overlap-spec', token)
+  })
+
+  it('masks the whole token in text', (): void => {
+    const registry = registryFor({ [LASTFM]: inner })
+
+    const out = registry.redact(`{"t":"${echoed}"}`)
+
+    expect(out).toBe(`{"t":"${REDACTED}"}`)
+  })
+
+  it('masks the whole token in bytes', (): void => {
+    const registry = registryFor({ [LASTFM]: inner })
+
+    const out = registry.redactBuffer(Buffer.from(`{"t":"${echoed}"}`))
+
+    expect(out.toString()).toBe(`{"t":"${REDACTED}"}`)
+  })
+
+  it('masks the whole token in scrubText', (): void => {
+    expect(scrubText(`t=${echoed}`, { [LASTFM]: inner })).toBe(`t=${REDACTED}`)
+  })
+
+  it('still masks a non-ASCII configured secret inside a binary body', (): void => {
+    const registry = registryFor({ [LASTFM]: 'clé-secrète-ü' })
+    const body = Buffer.concat([
+      Buffer.from([0xff, 0x00]),
+      Buffer.from('clé-secrète-ü', 'utf8'),
+      Buffer.from([0xfe]),
+    ])
+
+    expect(registry.redactBuffer(body)).toEqual(
+      Buffer.concat([Buffer.from([0xff, 0x00]), Buffer.from(REDACTED), Buffer.from([0xfe])]),
+    )
+  })
+})

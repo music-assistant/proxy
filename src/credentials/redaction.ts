@@ -312,17 +312,109 @@ export function collectProxyOwnSecretValues(env: Record<string, string | undefin
  * @returns A function replacing every occurrence with the redaction placeholder.
  */
 export function buildRedactor(values: string[]): (text: string) => string {
+  const pattern = buildLiteralPattern(values)
+  return pattern === undefined
+    ? (text: string): string => text
+    : (text: string): string => maskMatches(text, [pattern])
+}
+
+/**
+ * One global regex matching any of the values literally, longest first.
+ * @param values - The values.
+ * @returns The regex, or undefined when no value is long enough to mask.
+ */
+export function buildLiteralPattern(values: string[]): RegExp | undefined {
   const maskable = values
     .filter((value) => value.length >= MIN_MASKABLE_LENGTH)
     .sort((a, b) => b.length - a.length)
+  return maskable.length === 0 ? undefined : new RegExp(maskable.map(escapeRegExp).join('|'), 'g')
+}
 
-  if (maskable.length === 0) {
-    return (text: string): string => text
+/** A matched span, end exclusive. */
+type Span = [start: number, end: number]
+
+/**
+ * Every span any of the patterns matches in the ORIGINAL text, overlaps merged.
+ *
+ * Finding all matches before replacing any is what makes several matchers safe
+ * together: replacing one match first can break an overlapping one (a literal
+ * value inside an escaped token's spelling, say), and the broken remainder would
+ * then match nothing and pass through. Merged, the union is masked as one span.
+ * @param text - The text, or a buffer decoded as latin1.
+ * @param patterns - Global regexes; undefined ones are skipped.
+ * @returns Sorted, non-overlapping spans.
+ */
+export function matchedSpans(text: string, patterns: Array<RegExp | undefined>): Span[] {
+  const spans: Span[] = []
+  for (const pattern of patterns) {
+    if (pattern === undefined) {
+      continue
+    }
+    pattern.lastIndex = 0
+    for (const match of text.matchAll(pattern)) {
+      if (match[0].length > 0) {
+        spans.push([match.index, match.index + match[0].length])
+      }
+    }
   }
+  spans.sort((a, b) => a[0] - b[0])
+  const merged: Span[] = []
+  for (const span of spans) {
+    const last = merged[merged.length - 1]
+    if (last !== undefined && span[0] <= last[1]) {
+      last[1] = Math.max(last[1], span[1])
+    } else {
+      merged.push([span[0], span[1]])
+    }
+  }
+  return merged
+}
 
-  const pattern = new RegExp(maskable.map(escapeRegExp).join('|'), 'g')
+/**
+ * Replaces every span any pattern matches with the placeholder, in one pass.
+ * @param text - The text.
+ * @param patterns - Global regexes; undefined ones are skipped.
+ * @returns The masked text, or the same string when nothing matched.
+ */
+export function maskMatches(text: string, patterns: Array<RegExp | undefined>): string {
+  const spans = matchedSpans(text, patterns)
+  if (spans.length === 0) {
+    return text
+  }
+  let out = ''
+  let copied = 0
+  for (const [start, end] of spans) {
+    out += text.slice(copied, start) + REDACTED
+    copied = end
+  }
+  return out + text.slice(copied)
+}
 
-  return (text: string): string => text.replace(pattern, REDACTED)
+/**
+ * The byte counterpart of maskMatches. The patterns run over the body decoded
+ * as latin1, which maps each byte to exactly one character, so span indexes are
+ * byte offsets and every byte outside a span is copied untouched.
+ * @param body - The body.
+ * @param patterns - Global regexes over ASCII values; undefined ones are skipped.
+ * @returns The very same buffer when nothing matched, else a masked copy.
+ */
+export function maskBufferMatches(body: Buffer, patterns: Array<RegExp | undefined>): Buffer {
+  if (body.length === 0 || patterns.every((pattern) => pattern === undefined)) {
+    return body
+  }
+  const spans = matchedSpans(body.toString('latin1'), patterns)
+  if (spans.length === 0) {
+    return body
+  }
+  const placeholder = Buffer.from(REDACTED, 'utf8')
+  const pieces: Buffer[] = []
+  let copied = 0
+  for (const [start, end] of spans) {
+    pieces.push(body.subarray(copied, start), placeholder)
+    copied = end
+  }
+  pieces.push(body.subarray(copied))
+  return Buffer.concat(pieces)
 }
 
 /**
@@ -472,7 +564,8 @@ export function redactQueryParams(text: string): string {
  * running process; a spec that alternates environments simply rebuilds.
  */
 let cachedValues: string[] | undefined
-let cachedRedactor: ((text: string) => string) | undefined
+let cachedPattern: RegExp | undefined
+let cachedPatternBuilt = false
 
 /**
  * Compares two secret-value lists for equality.
@@ -491,24 +584,21 @@ function sameValues(left: string[], right: string[]): boolean {
 }
 
 /**
- * Returns a redactor for an environment, reusing the last one when the
- * configured secret values have not changed.
+ * Returns the literal pattern for an environment, reusing the last one when the
+ * secret values have not changed.
  * @param env - The environment to read secret values from.
- * @returns A replacer masking every configured secret value.
+ * @returns A pattern matching every configured and runtime secret value.
  */
-function redactorFor(env: Record<string, string | undefined>): (text: string) => string {
+function literalPatternFor(env: Record<string, string | undefined>): RegExp | undefined {
   // Runtime values (minted tokens) go last, so the list only ever grows at the
   // end and a new token makes it unequal to the cached one.
   const values = [...collectSecretValues(env), ...runtimeSecretValues.values()]
-  if (
-    cachedRedactor === undefined ||
-    cachedValues === undefined ||
-    !sameValues(values, cachedValues)
-  ) {
+  if (!cachedPatternBuilt || cachedValues === undefined || !sameValues(values, cachedValues)) {
     cachedValues = values
-    cachedRedactor = buildRedactor(values)
+    cachedPattern = buildLiteralPattern(values)
+    cachedPatternBuilt = true
   }
-  return cachedRedactor
+  return cachedPattern
 }
 
 /** The escaped-spelling matcher scrubText last built, and the runtime version it is for. */
@@ -516,16 +606,16 @@ let cachedEscapedVersion = -1
 let cachedEscaped: RegExp | undefined
 
 /**
- * Masks the active runtime values in escaped spellings too.
- * @param text - Text the literal redactor already ran over.
- * @returns The text with escaped echoes masked.
+ * The escaped-spelling matcher for the active runtime values, rebuilt when
+ * they change.
+ * @returns The matcher, or undefined while there are none.
  */
-function redactEscaped(text: string): string {
+function escapedPattern(): RegExp | undefined {
   if (cachedEscapedVersion !== runtimeSecretValues.version) {
     cachedEscapedVersion = runtimeSecretValues.version
     cachedEscaped = buildEscapedValueMatcher(runtimeSecretValues.active())
   }
-  return cachedEscaped === undefined ? text : text.replace(cachedEscaped, REDACTED)
+  return cachedEscaped
 }
 
 /**
@@ -549,7 +639,8 @@ export function scrubText(
   }
 
   try {
-    return redactEscaped(redactorFor(env)(redactQueryParams(text)))
+    // Both matchers over the same text, matches merged: see matchedSpans.
+    return maskMatches(redactQueryParams(text), [literalPatternFor(env), escapedPattern()])
   } catch {
     return REDACTED
   }
