@@ -45,12 +45,24 @@ describe('AppModule wiring', (): void => {
     await testApp.redis.del('wiring-probe')
   })
 
+  it('reports the Apple Music token expiry gauge on /metrics', async (): Promise<void> => {
+    const response = await request(testApp.app.getHttpServer()).get('/metrics').expect(200)
+
+    // Registered at boot; null because the test env's token is not a JWT.
+    expect((response.body as { credentials: unknown }).credentials).toEqual({
+      appleMusicTokenDaysToExpiry: null,
+    })
+  })
+
   it('reports both stores and Postgres on the heartbeat', async (): Promise<void> => {
     const response = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
 
     expect(response.body).toMatchObject({ redis: 'ok', stateRedis: 'ok', postgres: 'ok' })
+    // The test env's Apple Music token is not a JWT, so its expiry is unknown.
+    expect((response.body as Record<string, string>).appleMusicToken).toBe('unknown')
     // Every minter is reported, and nothing else is added.
     expect(Object.keys(response.body as object).sort()).toEqual([
+      'appleMusicToken',
       'minter.spotify',
       'minter.tidal',
       'postgres',
@@ -58,9 +70,9 @@ describe('AppModule wiring', (): void => {
       'stateRedis',
     ])
     for (const key of ['minter.spotify', 'minter.tidal']) {
-      // No registered provider uses a minter yet (spotify and tidal arrive in
-      // Phase 6), so neither runs.
-      expect((response.body as Record<string, string>)[key]).toBe('unused')
+      // spotify and tidal each use their minter, which has minted from the
+      // fake token endpoint by now.
+      expect((response.body as Record<string, string>)[key]).toBe('ok')
     }
   })
 

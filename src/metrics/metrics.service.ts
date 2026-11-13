@@ -29,6 +29,7 @@ export class MetricsService {
   private readonly counters = new Map<string, ProviderCounters>()
   private readonly authCounters = { failOpenTokens: 0 }
   private readonly authGauges = new Map<string, () => number>()
+  private readonly credentialGauges = new Map<string, () => number | null>()
   private readonly budgetCounters = { insurance: 0 }
   private readonly minterCounters = new Map<
     string,
@@ -246,9 +247,19 @@ export class MetricsService {
   }
 
   /**
+   * Registers a value read at snapshot time, reported under `credentials`.
+   * @param name - The key in the snapshot.
+   * @param read - Returns the current value, or null when it is not known.
+   */
+  registerCredentialGauge(name: string, read: () => number | null): void {
+    this.credentialGauges.set(name, read)
+  }
+
+  /**
    * Aggregates all counters for the metrics endpoint.
    * @returns A JSON snapshot of per-provider counters plus aggregated totals, and the
-   *   auth counters and gauges, the budget counters and the minter counters.
+   *   auth counters and gauges, the budget counters, the minter counters and the
+   *   credential gauges.
    */
   snapshot(): Record<string, unknown> {
     const totals = this.empty()
@@ -274,6 +285,11 @@ export class MetricsService {
       minters[minter] = { ...counters }
     }
 
-    return { totals, providers, auth, budget: { ...this.budgetCounters }, minters }
+    const credentials: Record<string, number | null> = {}
+    for (const [name, read] of this.credentialGauges) {
+      credentials[name] = read()
+    }
+
+    return { totals, providers, auth, budget: { ...this.budgetCounters }, minters, credentials }
   }
 }

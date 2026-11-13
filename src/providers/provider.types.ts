@@ -17,6 +17,8 @@ export type ProviderKey =
   | 'lastfm'
   | 'acoustid'
   | 'qobuz'
+  | 'spotify'
+  | 'tidal'
 
 /**
  * How one shared secret is attached to an outbound upstream request.
@@ -57,6 +59,14 @@ export interface ProviderDefinition {
    * makes omitting one a compile error rather than a silent oracle.
    */
   allowedPathPrefixes?: string[]
+  /**
+   * Whole paths this provider will serve besides its prefixes, for a surface
+   * whose sub-resources cannot all be admitted: Spotify serves a playlist and
+   * its items, but not the per-user `/followers` under the same id. Tested
+   * against the lower-cased canonical path with a leading slash, so each must
+   * be anchored, case-insensitive, and have no `g` or `y` flag.
+   */
+  allowedPathPatterns?: RegExp[]
   /**
    * Path prefixes always refused, even when they match an allowed prefix.
    * Covers mutating and credential-bearing endpoints that upstreams expose

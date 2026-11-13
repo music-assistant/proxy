@@ -51,6 +51,7 @@ import {
 import { computeTtl, DEFAULT_MAX_SEC } from './ttl.js'
 import { type PolicyRow, resolvePolicy, staleWindowOf } from '../providers/policy.types.js'
 import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
+import { parseSnapshotId, SNAPSHOT_LOOKUP_QUERY, snapshotLookupPath } from './playlist-snapshot.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
 
@@ -141,6 +142,24 @@ export interface ProxyRequest {
  * Everything downstream works from this shape, so no un-stripped query and no
  * un-redacted path can reach the cache key, an upstream URL or a log line.
  */
+/** The negotiation that shapes a cache key, bounded once in handle(). */
+interface Negotiation {
+  accept?: string
+  acceptLanguage?: string
+  /** Names left out of the key: the provider's injected query names. */
+  ignoreParams: string[]
+  /** A version the entry is pinned to; see CacheKeyService.build. */
+  variant?: string
+}
+
+/** How a miss this request leads is paid for. */
+interface Payment {
+  /** Already paid for by an upstream call made on this request's behalf. */
+  prepaid?: boolean
+  /** Told once this request's charge has gone through. */
+  onPaid?: () => void
+}
+
 interface GuardedRequest {
   provider: string
   client: ProxyClient
@@ -322,14 +341,152 @@ export class ProxyService {
       return this.handleBypass(resolved, request)
     }
 
+    const negotiation: Negotiation = { accept, acceptLanguage, ignoreParams: injectedNames.query }
+    const keyedTtlSec = request.policy.snapshotKeyedTtlSec
+    if (keyedTtlSec !== undefined && request.provider === 'spotify') {
+      return this.servePlaylistPage(resolved, request, negotiation, keyedTtlSec)
+    }
+    return this.serveCached(resolved, request, negotiation)
+  }
+
+  /**
+   * Serves a Spotify playlist page keyed by the playlist's current
+   * `snapshot_id`, so it can be stored a day and still change the moment the
+   * playlist does.
+   *
+   * The snapshot comes from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`,
+   * served through the same cache as any request: its own entry, its own row
+   * (10 minutes), single-flighted. Then:
+   * - a 2xx with a snapshot id appends it to the page's key (never its URL),
+   *   and the page is stored for the keyed TTL;
+   * - a 2xx without one (a body that is not a small JSON object with a
+   *   token-shaped `snapshot_id`) falls back to the unkeyed page and its own
+   *   10-minute row;
+   * - any other answer is the page's answer too: a 404 or 410 (a private or
+   *   deleted playlist), and a failure (429, 5xx, the proxy-owned 502, a
+   *   refusal), which the page would only repeat with a second upstream call,
+   *   during a cool-down the lookup may just have started.
+   *
+   * A stale lookup counts: its snapshot still picks the page, and a cached page
+   * it picks is answered STALE.
+   *
+   * Charging: a lookup fetched from upstream is charged at the page's miss
+   * cost to the caller that leads it, like any miss, and that caller's page
+   * fetch is then not charged again. A cached lookup is free. Leaving the
+   * lookup unpaid would let a caller drive unmetered upstream calls with the
+   * proxy's token, one unknown playlist id at a time.
+   * @param resolved - The resolved provider.
+   * @param request - The page request.
+   * @param negotiation - The bounded negotiation headers and ignored names.
+   * @param keyedTtlSec - How long a snapshot-keyed page is stored.
+   * @returns The page, or the lookup's negative answer.
+   */
+  private async servePlaylistPage(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+    negotiation: Negotiation,
+    keyedTtlSec: number,
+  ): Promise<ProxyResult> {
+    const lookupPath = snapshotLookupPath(request.normPath)
+    // The lookup is a second path built here, so it passes the same allowlist
+    // as anything a client sends.
+    if (lookupPath === undefined || !isPathAllowed(resolved, lookupPath)) {
+      return this.serveCached(resolved, request, negotiation)
+    }
+
+    let paid = false
+    const lookupRequest: GuardedRequest = {
+      provider: request.provider,
+      client: request.client,
+      method: 'GET',
+      // No negotiation: the lookup is the proxy's own request, and one entry
+      // serves every caller whatever they asked for.
+      headers: {},
+      normPath: lookupPath,
+      safePath: this.safePath(lookupPath, []),
+      query: SNAPSHOT_LOOKUP_QUERY,
+      policy: {
+        ...resolvePolicy(resolved.policies, lookupPath, SNAPSHOT_LOOKUP_QUERY),
+        missCost: request.policy.missCost,
+      },
+    }
+    // A refusal or a 502 the lookup raises propagates: it is the page's answer.
+    const lookup = await this.serveCached(
+      resolved,
+      lookupRequest,
+      { ignoreParams: negotiation.ignoreParams },
+      {
+        onPaid: (): void => {
+          paid = true
+        },
+      },
+    )
+
+    if (lookup.status < 200 || lookup.status > 299) {
+      this.logger.debug(`SNAPSHOT ${request.provider} ${request.safePath} <- ${lookup.status}`)
+      return lookup
+    }
+    const snapshotId = parseSnapshotId(lookup.body)
+    if (snapshotId === undefined) {
+      this.logger.debug(`SNAPSHOT ${request.provider} ${request.safePath} unreadable, unkeyed`)
+      return this.serveCached(resolved, request, negotiation, { prepaid: paid })
+    }
+
+    const page = await this.serveCached(
+      resolved,
+      { ...request, policy: { ...request.policy, ttlSec: keyedTtlSec } },
+      { ...negotiation, variant: snapshotId },
+      { prepaid: paid },
+    )
+    // A stored negative page keeps its own lifetime: only content is vouched
+    // for by the snapshot.
+    if (
+      page.cache === 'STALE' ||
+      page.maxAgeSec === undefined ||
+      page.status < 200 ||
+      page.status > 299
+    ) {
+      return page
+    }
+    // The client may keep the page only as long as the snapshot that vouches
+    // for it: the unkeyed row's lifetime, aged from when the snapshot was
+    // fetched, as a revalidated response would be. A stale snapshot (the
+    // lookup's upstream failing or cooling down) still picks the page, so a
+    // Spotify outage does not turn into page fetches, but a page it picks from
+    // the cache is answered as the STALE answer it is.
+    const warrantStale = lookup.cache === 'STALE'
+    return {
+      ...page,
+      cache: warrantStale && page.cache === 'HIT' ? 'STALE' : page.cache,
+      maxAgeSec: request.policy.ttlSec,
+      ageSec: lookup.ageSec,
+    }
+  }
+
+  /**
+   * Answers from the cache, or loads the miss under single-flight with the
+   * leader paying, keeping any expired entry as the stale fallback.
+   * @param resolved - The resolved provider.
+   * @param request - The guarded request.
+   * @param negotiation - The bounded negotiation headers, ignored names and key variant.
+   * @param payment - Passed to leaderPays.
+   * @returns The result.
+   */
+  private async serveCached(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+    negotiation: Negotiation,
+    payment: Payment = {},
+  ): Promise<ProxyResult> {
     const { key, canon } = this.cacheKey.build({
       provider: request.provider,
       method: request.method,
       path: request.normPath,
       query: request.query,
-      accept,
-      acceptLanguage,
-      ignoreParams: injectedNames.query,
+      accept: negotiation.accept,
+      acceptLanguage: negotiation.acceptLanguage,
+      ignoreParams: negotiation.ignoreParams,
+      variant: negotiation.variant,
     })
 
     const cached = await this.redis.get(key)
@@ -362,6 +519,7 @@ export class ProxyService {
       onJoin,
       () => this.loadMiss(resolved, request, key, canon, stale),
       stale,
+      payment,
     )
   }
 
@@ -384,6 +542,9 @@ export class ProxyService {
    * @param onJoin - Counts a join.
    * @param load - Loads the miss once the leader has paid.
    * @param stale - A stale fallback for this key, if one is stored.
+   * @param payment - `prepaid` when this caller already paid for an upstream
+   * call made for this request (a playlist snapshot lookup), and `onPaid`,
+   * told once the charge has gone through.
    * @returns The flight's result.
    * @throws BudgetExhaustedException when this caller led, was refused, and has
    * no stale fallback; with one, the fallback is the answer.
@@ -396,6 +557,7 @@ export class ProxyService {
     onJoin: () => void,
     load: () => Promise<ProxyResult>,
     stale?: CachedEntry,
+    payment: Payment = {},
   ): Promise<ProxyResult> {
     for (let attempt = 0; attempt < MAX_FLIGHT_ATTEMPTS; attempt += 1) {
       let led = false
@@ -403,7 +565,10 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
-          await this.budget.charge(request.client, request.policy.missCost, request.provider)
+          if (payment.prepaid !== true) {
+            await this.budget.charge(request.client, request.policy.missCost, request.provider)
+            payment.onPaid?.()
+          }
           return load()
         },
         onJoin,

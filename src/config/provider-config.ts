@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
-import { isProviderKey, PROVIDERS } from '../providers/provider-registry.js'
+import { isProviderKey, PROVIDERS, withTidalPlaylists } from '../providers/provider-registry.js'
 import type {
   CredentialInjection,
   ProviderDefinition,
@@ -156,6 +156,7 @@ export function withDefaultTtl(policies: PolicyTable, ttlSec: number): PolicyTab
  * - validates the requested provider is allow-listed
  * - applies TTL_FLOOR_<UPPER> to the TTL of the default (last) policy row only,
  *   so one variable cannot flatten the per-path rows
+ * - adds Tidal's playlist path and row while TIDAL_PLAYLISTS_ENABLED is on
  * - fails closed when a declared credential has no configured secret
  *
  * The resolved provider carries no secret values. The proxy reads them from
@@ -164,6 +165,9 @@ export function withDefaultTtl(policies: PolicyTable, ttlSec: number): PolicyTab
  */
 @Injectable()
 export class ProviderConfigService {
+  /** Tidal with its playlist surface, built once on first use. */
+  private tidalWithPlaylists: ProviderDefinition | undefined
+
   constructor(
     private readonly configService: ConfigService,
     private readonly secrets: CredentialRegistryService,
@@ -195,11 +199,16 @@ export class ProviderConfigService {
       return undefined
     }
 
-    const definition = PROVIDERS[key]
-
     if (!this.hasAllCredentials(key)) {
       return undefined
     }
+
+    // Tidal playlists join the allowlist only once a live call has shown that
+    // an app token reads them; off, the path is refused like any other.
+    const definition =
+      key === 'tidal' && this.configService.get<string>('TIDAL_PLAYLISTS_ENABLED') === 'true'
+        ? (this.tidalWithPlaylists ??= withTidalPlaylists(PROVIDERS.tidal))
+        : PROVIDERS[key]
 
     const ttlOverride = this.configService.get<string>(`TTL_FLOOR_${key.toUpperCase()}`)
     if (ttlOverride === undefined || ttlOverride === '') {

@@ -38,6 +38,11 @@ export interface PolicyRow {
   missCost: number
   /** Seconds past freshness the entry may be served on failure; default 7 days, 0 = off. */
   staleWindowSec?: number
+  /**
+   * Spotify playlist pages only: when the playlist's current `snapshot_id` is
+   * known, the page is keyed by it and stored this long instead of `ttlSec`.
+   */
+  snapshotKeyedTtlSec?: number
 }
 
 /**

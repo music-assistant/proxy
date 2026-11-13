@@ -45,14 +45,16 @@ Health endpoints: `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`. Metrics:
 | `archive`      | https://archive.org                 | 7d        | none                    |
 | `phishin`      | https://phish.in                    | 7d        | none                    |
 | `radiobrowser` | https://all.api.radio-browser.info  | 1d        | none                    |
-| `applemusic`   | https://api.music.apple.com         | 30d       | `Authorization: Bearer` |
+| `applemusic`   | https://api.music.apple.com         | 24h       | `Authorization: Bearer` |
 | `lastfm`       | https://ws.audioscrobbler.com       | 7d        | `api_key` query         |
-| `acoustid`     | https://api.acoustid.org            | 30d       | `client` query          |
+| `acoustid`     | https://api.acoustid.org            | 90d       | `client` query          |
 | `qobuz`        | https://www.qobuz.com               | 30d       | `X-App-Id` header       |
+| `spotify`      | https://api.spotify.com             | 6h        | minted app token        |
+| `tidal`        | https://openapi.tidal.com           | 24h       | minted app token        |
 
-Injected keys are shared **app-level** keys, never per-user credentials. Six of the thirteen providers are credentialed; the other seven are anonymous. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
+Injected keys are shared **app-level** keys, never per-user credentials. Eight of the fifteen providers are credentialed; the other seven are anonymous. `spotify` and `tidal` carry a bearer token the proxy mints for itself with the OAuth client-credentials grant (`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`, `TIDAL_APP_CLIENT_ID`/`TIDAL_APP_CLIENT_SECRET`), never a user's token. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
 
-Each of the six credentialed providers is limited to part of its host; anything else returns `404`:
+Each of the eight credentialed providers is limited to part of its host; anything else returns `404`:
 
 - `theaudiodb`: `/api/v2/` only (v1 spells the key in the path and is refused - see the caveat below; the rest of the host is the web site)
 - `fanarttv`: `/v3/` only
@@ -60,17 +62,20 @@ Each of the six credentialed providers is limited to part of its host; anything 
 - `lastfm`: `/2.0/` only
 - `acoustid`: `/v2/lookup` only
 - `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
+- `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
+- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults/` and `/v2/searchSuggestions/` only; `/v2/playlists/` joins only with `TIDAL_PLAYLISTS_ENABLED=true`, which stays off until a live check shows an app token can read public playlists
 
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
 ### Operational caveats
 
 - **`qobuz` does not currently work.** Catalog reads answer `401 "User authentication is required"` upstream: the `X-App-Id` app credential is not enough, and Qobuz wants a per-user token the proxy does not hold. Because upstream `401`s from a credentialed provider are never relayed, every `qobuz` request comes back as a proxy-owned `502`. Do not route traffic to it.
-- **Four providers override the upstream's cache directives.** `applemusic`, `phishin`, `archive` and `radioparadise` send `private`, `no-store` or `no-cache` on every response. Their policy rows are `fixed`, so their responses are stored for the row's TTL anyway (Apple Music catalog: 24 hours; search: 6 hours). Every other provider still honours the upstream's directives. See "TTL Policy" in [docs/DESIGN.md](docs/DESIGN.md).
+- **Six providers override the upstream's cache directives.** `applemusic`, `phishin`, `archive` and `radioparadise` send `private`, `no-store` or `no-cache` on every response, and `spotify` and `tidal` answer one app token identically for every caller. Their policy rows are `fixed`, so their responses are stored for the row's TTL anyway (Apple Music catalog: 24 hours; search: 6 hours). Every other provider still honours the upstream's directives. See "TTL Policy" in [docs/DESIGN.md](docs/DESIGN.md).
 - **`TTL_FLOOR_<KEY>` sets a provider's default policy row only.** Remove `TTL_FLOOR_APPLEMUSIC` and `TTL_FLOOR_ACOUSTID` from an existing `.env`: the old 30-day values would override Apple Music's 24-hour and AcoustID's 90-day default rows.
 - **Expired entries are served on upstream failure.** An entry past its freshness is kept for its row's stale window (7 days, 1 hour for search rows) and answered with `X-Cache: STALE` when the upstream fails, rate-limits, or the caller's budget is exhausted. The proxy sends its own `Cache-Control` and `Age`, never the upstream's.
+- **The Apple Music token expires and is not renewed.** `APPLE_MUSIC_TOKEN` is a developer JWT valid for at most six months. The proxy warns at boot inside its last 30 days and logs an error once it has expired, `/metrics` reports `credentials.appleMusicTokenDaysToExpiry`, and `__heartbeat__` reports `appleMusicToken`. Mint a new one before it runs out: after that every `applemusic` miss is a `502`.
 - **TheAudioDB v1 is not usable through the proxy.** v1 spells the API key as a path segment (`/api/v1/json/<key>/...`), and the proxy refuses any caller-supplied credential, including that one, with a `400`. It has its own TheAudioDB key and sends it as the v2 `X-API-KEY` header, so use `/api/v2/` endpoints. See "TheAudioDB v1 is refused" in [docs/DESIGN.md](docs/DESIGN.md).
-- **`Range` requests are never cached.** Anonymous providers forward them straight through, uncached; the six credentialed providers refuse them with the same `404` as an unknown provider, so the refusal does not reveal which keys this deployment holds. Look for the `bypassRefused` counter in `/metrics` rather than for a distinct status.
+- **`Range` requests are never cached.** Anonymous providers forward them straight through, uncached; the eight credentialed providers refuse them with the same `404` as an unknown provider, so the refusal does not reveal which keys this deployment holds. Look for the `bypassRefused` counter in `/metrics` rather than for a distinct status.
 - **A Redis fault degrades, it does not fail the request.** A failed cache read is served as a miss; a failed cache write returns the response anyway. Both are logged (read at `warn`, write at `error`) and that log is the only signal - from the outside a broken cache looks like a cache with a poor hit rate.
 
 The proxy is also given eight further Music Assistant secrets (Deezer, Spotify, Tidal, and the Last.fm and Qobuz signing secrets) that it validates at startup and redacts from logs, but **never** injects into a request and never returns to a caller. See "Secret Custody" in [docs/DESIGN.md](docs/DESIGN.md).

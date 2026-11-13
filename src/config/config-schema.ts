@@ -410,4 +410,12 @@ export class EnvironmentVariables {
   @IsOptional()
   @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_QOBUZ must be whole seconds, at most 8 digits' })
   TTL_FLOOR_QOBUZ?: string
+
+  @IsOptional()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_SPOTIFY must be whole seconds, at most 8 digits' })
+  TTL_FLOOR_SPOTIFY?: string
+
+  @IsOptional()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_TIDAL must be whole seconds, at most 8 digits' })
+  TTL_FLOOR_TIDAL?: string
 }

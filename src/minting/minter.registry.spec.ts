@@ -114,9 +114,9 @@ describe('MinterRegistry', (): void => {
 })
 
 describe('mintersInUse', (): void => {
-  it('finds no minter in the shipped registry until a provider injects a minted token', async (): Promise<void> => {
+  it('finds the spotify and tidal minters in the shipped registry', async (): Promise<void> => {
     const { PROVIDERS } = await import('../providers/provider-registry.js')
-    expect(mintersInUse(Object.values(PROVIDERS))).toEqual([])
+    expect(mintersInUse(Object.values(PROVIDERS)).sort()).toEqual(['spotify', 'tidal'])
   })
 
   it('lists each minter a provider names, once', (): void => {

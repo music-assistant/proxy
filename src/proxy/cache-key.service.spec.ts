@@ -479,3 +479,29 @@ describe('negotiation header bounding', (): void => {
     expect(normalizeAcceptLanguage('zz9')).toBeUndefined()
   })
 })
+
+describe('cache-key variant', (): void => {
+  const service = new CacheKeyService()
+  const base = {
+    provider: 'spotify',
+    method: 'GET',
+    path: 'v1/playlists/abc/items',
+    query: 'offset=0',
+  }
+
+  it('leaves the canonical string of an unkeyed request exactly as it was', (): void => {
+    expect(canonicalize(base)).toBe(
+      'spotify\nGET\nv1/playlists/abc/items\noffset=0\naccept=;accept-language=',
+    )
+  })
+
+  it('appends the variant to the canonical string, so the key moves with it', (): void => {
+    const plain = service.build(base)
+    const first = service.build({ ...base, variant: 'AAAA1' })
+    const second = service.build({ ...base, variant: 'AAAA2' })
+
+    expect(first.canon).toBe(`${plain.canon}\nvariant=AAAA1`)
+    expect(new Set([plain.key, first.key, second.key]).size).toBe(3)
+    expect(service.build({ ...base, variant: 'AAAA1' }).key).toBe(first.key)
+  })
+})
