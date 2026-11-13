@@ -107,7 +107,9 @@ export class ProxyController {
     // stored): a stored entry advertises its freshness lifetime, `private`
     // because each answer goes to one registered client; anything not stored
     // is `no-store`. `Age` on a HIT and on a STALE answer, where it exceeds
-    // `max-age` as RFC 9111 requires; not on a MISS, which is new.
+    // `max-age` as RFC 9111 requires; on a MISS only when an older cached answer
+    // vouches for it (a playlist page behind a cached snapshot), whose age the
+    // client must count against `max-age`. A plain MISS is new and has none.
     res.setHeader(
       'Cache-Control',
       result.maxAgeSec === undefined ? 'no-store' : `private, max-age=${result.maxAgeSec}`,
@@ -117,7 +119,7 @@ export class ProxyController {
       // client cache reusing this answer must key on them too.
       res.setHeader('Vary', 'Accept, Accept-Language')
     }
-    if (result.cache === 'HIT' || result.cache === 'STALE') {
+    if (result.cache === 'HIT' || result.cache === 'STALE' || result.ageSec > 0) {
       res.setHeader('Age', String(result.ageSec))
     }
 
