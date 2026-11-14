@@ -64,7 +64,7 @@ describe('DbModule shutdown', (): void => {
     const primary = pool(false)
     const replica = pool(false)
 
-    await new DbModule(primary.db, replica.db).onModuleDestroy()
+    await new DbModule(primary.db, replica.db).onApplicationShutdown()
 
     expect([primary.destroyed(), replica.destroyed()]).toEqual([true, true])
   })
@@ -73,7 +73,9 @@ describe('DbModule shutdown', (): void => {
     const primary = pool(true)
     const replica = pool(false)
 
-    await expect(new DbModule(primary.db, replica.db).onModuleDestroy()).resolves.toBeUndefined()
+    await expect(
+      new DbModule(primary.db, replica.db).onApplicationShutdown(),
+    ).resolves.toBeUndefined()
     expect(replica.destroyed()).toBe(true)
   })
 })

@@ -2,7 +2,13 @@ import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { SwaggerModule } from '@nestjs/swagger'
 import { AppModule, createHttpAdapter, HTTP_APP_OPTIONS } from './app.module.js'
-import { listenHost, nestLogLevels, swaggerEnabled } from './bootstrap-options.js'
+import {
+  exitAfterDeadline,
+  listenHost,
+  nestLogLevels,
+  SHUTDOWN_HARD_DEADLINE_MS,
+  swaggerEnabled,
+} from './bootstrap-options.js'
 import { buildSwaggerDocument } from './swagger.js'
 import { Logger } from '@nestjs/common'
 import contextHolder from './shared/context-holder.js'
@@ -42,9 +48,14 @@ async function bootstrap(): Promise<void> {
     SwaggerModule.setup('api', app, buildSwaggerDocument(app))
   }
 
-  // SIGTERM/SIGINT run onModuleDestroy (Redis quit, pool destroy, minter
-  // timers) before the process exits, so a rolling restart closes cleanly.
+  // SIGTERM/SIGINT stop the timers, drain the HTTP server (HttpDrainService),
+  // then close the stores, so a rolling restart cuts off no request. The
+  // deadline is for a shutdown that hangs anyway.
   app.enableShutdownHooks()
+  exitAfterDeadline(process, SHUTDOWN_HARD_DEADLINE_MS, (): void => {
+    Logger.error('Shutdown did not finish in time; exiting', undefined, 'Bootstrap')
+    process.exit(1)
+  })
 
   // Get port from environment or default to 3002
   const port = process.env.PORT || 3002

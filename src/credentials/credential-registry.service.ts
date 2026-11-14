@@ -19,7 +19,6 @@ import {
  * in it, say) cannot be sent as a header, and fetch names the whole value in
  * the error it throws for it.
  */
-// eslint-disable-next-line no-control-regex -- matching control characters is the point
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/
 
 /**

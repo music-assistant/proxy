@@ -42,3 +42,36 @@ export function listenHost(value: string | undefined): string | undefined {
   const host = value?.trim()
   return host === undefined || host === '' ? undefined : host
 }
+
+/**
+ * How long a shutdown may take before the process exits regardless: the drain
+ * deadline (30 s, see HttpDrainService) plus room for the stores to close.
+ */
+export const SHUTDOWN_HARD_DEADLINE_MS = 40_000
+
+/**
+ * Arms a last-resort exit for a shutdown that hangs.
+ *
+ * The first SIGTERM or SIGINT starts a timer; if the process is still alive
+ * when it fires, `exit` is called. The timer is unref'd, so it never keeps a
+ * process alive that would otherwise have ended.
+ * @param target - The process (or a stand-in) to listen on.
+ * @param deadlineMs - How long the shutdown gets.
+ * @param exit - Called when the deadline passes.
+ */
+export function exitAfterDeadline(
+  target: Pick<NodeJS.Process, 'once'>,
+  deadlineMs: number,
+  exit: () => void,
+): void {
+  let armed = false
+  const arm = (): void => {
+    if (armed) {
+      return
+    }
+    armed = true
+    setTimeout(exit, deadlineMs).unref()
+  }
+  target.once('SIGTERM', arm)
+  target.once('SIGINT', arm)
+}
