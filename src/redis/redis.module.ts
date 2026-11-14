@@ -1,4 +1,4 @@
-import { Global, Inject, Logger, Module, OnModuleDestroy } from '@nestjs/common'
+import { Global, Inject, Logger, Module, OnApplicationShutdown } from '@nestjs/common'
 import { ConfigModule, ConfigService } from '@nestjs/config'
 import { Redis } from 'ioredis'
 import { RedisCacheService } from './redis-cache.service.js'
@@ -10,6 +10,13 @@ const logger = new Logger('RedisModule')
 
 /** Deadline for any one state-store command. */
 export const STATE_COMMAND_TIMEOUT_MS = 1000
+
+/**
+ * Deadline for any one cache command. Generous, because a read may carry a
+ * body of MAX_CACHEABLE_BYTES; its job is only to stop a hung server holding
+ * requests forever.
+ */
+export const CACHE_COMMAND_TIMEOUT_MS = 5000
 
 /**
  * Builds an ioredis client with the options both stores share.
@@ -27,12 +34,16 @@ function createClient(url: string, store: 'cache' | 'state'): Redis {
   // answer within milliseconds. A deadline turns a hung server (socket open,
   // nothing answering) into a prompt error: callers fall back to their
   // insurance limiters and the heartbeat reports it, instead of waiting forever.
-  // maxRetriesPerRequest bounds reconnects only, not a command in flight. The
-  // cache gets none: a large body may legitimately take longer to read.
+  // maxRetriesPerRequest bounds reconnects only, not a command in flight.
+  //
+  // The cache gets a deadline too, a longer one: without it a hung cache holds
+  // every proxied request in its first read, and each single-flight leader
+  // holds its joiners with it. A timed-out read is a cache fault like any
+  // other: the request goes on as a miss.
   const client = new Redis(url, {
     lazyConnect: false,
     maxRetriesPerRequest: 2,
-    ...(store === 'state' ? { commandTimeout: STATE_COMMAND_TIMEOUT_MS } : {}),
+    commandTimeout: store === 'state' ? STATE_COMMAND_TIMEOUT_MS : CACHE_COMMAND_TIMEOUT_MS,
   })
   let lastLogged: string | undefined
   client.on('error', (error: unknown): void => {
@@ -56,10 +67,9 @@ export const CLOSE_TIMEOUT_MS = 2000
 
 /**
  * Closes a client gracefully, or forcibly when it cannot be closed gracefully:
- * QUIT fails while the server is unreachable, and never answers while it is
- * connected but stalled (the cache client has no command timeout). Bounded,
- * so one stuck store cannot hold a SIGTERM, and with it a rolling restart,
- * open indefinitely.
+ * QUIT fails while the server is unreachable, and may not answer in time
+ * while it is connected but stalled. Bounded, so one stuck store cannot hold
+ * a SIGTERM, and with it a rolling restart, open for long.
  * @param client - The client to close.
  * @param timeoutMs - The deadline for QUIT.
  * @returns Nothing; never rejects.
@@ -106,14 +116,18 @@ export async function closeClient(
   exports: [REDIS_CLIENT, STATE_REDIS_CLIENT, RedisCacheService, StateRedisService],
 })
 /** Global module providing the cache and state ioredis clients. */
-export class RedisModule implements OnModuleDestroy {
+export class RedisModule implements OnApplicationShutdown {
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(STATE_REDIS_CLIENT) private readonly stateRedis: Redis,
   ) {}
 
-  /** Closes both Redis connections on application shutdown, each independently. */
-  async onModuleDestroy(): Promise<void> {
+  /**
+   * Closes both Redis connections, each independently. In
+   * `onApplicationShutdown`, not `onModuleDestroy`: that is after the HTTP
+   * server has drained (HttpDrainService), so no request finds them closed.
+   */
+  async onApplicationShutdown(): Promise<void> {
     await Promise.all([closeClient(this.redis), closeClient(this.stateRedis)])
   }
 }

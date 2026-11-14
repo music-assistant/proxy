@@ -1,4 +1,4 @@
-import { Global, Inject, Logger, Module, OnModuleDestroy } from '@nestjs/common'
+import { Global, Inject, Logger, Module, OnApplicationShutdown } from '@nestjs/common'
 import { ConfigModule, ConfigService } from '@nestjs/config'
 import type { Kysely } from 'kysely'
 import { KYSELY_PRIMARY, KYSELY_REPLICA } from './db.constants.js'
@@ -82,14 +82,17 @@ export function replicaConnectionString(
  * Postgres down; only the auth paths that need a row notice, and they fail
  * open. The app never migrates: `dist/migrate.js` does, as a deploy step.
  */
-export class DbModule implements OnModuleDestroy {
+export class DbModule implements OnApplicationShutdown {
   constructor(
     @Inject(KYSELY_PRIMARY) private readonly primary: Kysely<Database>,
     @Inject(KYSELY_REPLICA) private readonly replica: Kysely<Database>,
   ) {}
 
-  /** Closes both pools on application shutdown. */
-  async onModuleDestroy(): Promise<void> {
+  /**
+   * Closes both pools. In `onApplicationShutdown`, after the HTTP server has
+   * drained (HttpDrainService), so no request in progress loses its pool.
+   */
+  async onApplicationShutdown(): Promise<void> {
     // Each pool closes independently: one failing must not leave the other open.
     const results = await Promise.allSettled([this.primary.destroy(), this.replica.destroy()])
     for (const result of results) {

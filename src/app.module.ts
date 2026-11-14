@@ -8,6 +8,7 @@ import { ExpressAdapter } from '@nestjs/platform-express'
 import { LoggerModule } from 'nestjs-pino'
 import type { Options as PinoHttpOptions } from 'pino-http'
 import { validate } from './config/config-validation.js'
+import { HttpDrainService } from './http-drain.service.js'
 import { CredentialsModule } from './credentials/credentials.module.js'
 import { AppleMusicTokenService } from './credentials/apple-music-token.service.js'
 import {
@@ -552,6 +553,7 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
       provide: APP_FILTER,
       useClass: SentryGlobalFilter,
     },
+    HttpDrainService,
   ],
 })
 export class AppModule implements NestModule {
