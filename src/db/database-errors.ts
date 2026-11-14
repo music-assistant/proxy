@@ -108,6 +108,16 @@ function codeOf(error: unknown): string | undefined {
 }
 
 /**
+ * An error's SQLSTATE, for a log line.
+ * @param error - Any caught value.
+ * @returns The five-character code, or `unknown` when the error carries none.
+ */
+export function sqlStateOf(error: unknown): string {
+  const code = codeOf(error)
+  return code !== undefined && /^[0-9A-Z]{5}$/.test(code) ? code : 'unknown'
+}
+
+/**
  * Reads the member errors of an AggregateError-shaped value.
  * @param error - Any caught value.
  * @returns The members, or an empty list.

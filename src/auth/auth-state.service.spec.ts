@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common'
 import RedisMock from 'ioredis-mock'
 import type { Redis } from 'ioredis'
 import { InMemoryRegistrationsRepository } from '../db/in-memory-registrations.repository.js'
@@ -385,6 +386,89 @@ describe('AuthStateService', (): void => {
       state.noteDatabase(Object.assign(new Error('Postgres is overloaded'), { code: '53300' }))
 
       expect(state.postgresDownSeconds()).toBe(0)
+    })
+  })
+
+  describe('registrations table health', (): void => {
+    const failListing = (error: unknown): (() => void) => {
+      const original = repository.listRevokedIds.bind(repository)
+      repository.listRevokedIds = async (): Promise<string[]> => {
+        throw error
+      }
+      return (): void => {
+        repository.listRevokedIds = original
+      }
+    }
+    const captureErrors = async (run: () => Promise<void>): Promise<string[]> => {
+      const lines: string[] = []
+      const original = Logger.prototype.error
+      Logger.prototype.error = function capture(message: unknown): void {
+        lines.push(String(message))
+      }
+      try {
+        await run()
+      } finally {
+        Logger.prototype.error = original
+      }
+      return lines
+    }
+
+    it('is readable until a read says otherwise', (): void => {
+      expect(state.registrationsReadable()).toBe(true)
+    })
+
+    it('reports a missing table once, by SQLSTATE and never by message', async (): Promise<void> => {
+      const restore = failListing(
+        Object.assign(new Error('relation "registrations" does not exist: select secret'), {
+          code: '42P01',
+        }),
+      )
+      const lines = await captureErrors(async (): Promise<void> => {
+        await state.syncRevoked()
+        await state.syncRevoked()
+      })
+      restore()
+
+      expect(state.registrationsReadable()).toBe(false)
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('SQLSTATE 42P01')
+      expect(lines[0]).toContain('migrations')
+      expect(lines[0]).not.toContain('select secret')
+
+      await state.syncRevoked()
+      expect(state.registrationsReadable()).toBe(true)
+    })
+
+    it('names no SQLSTATE that is not one', async (): Promise<void> => {
+      const restore = failListing(Object.assign(new Error('boom'), { code: 'postgres://u:p@h' }))
+      const lines = await captureErrors((): Promise<void> => state.syncRevoked())
+      restore()
+
+      expect(lines[0]).toContain('SQLSTATE unknown')
+      expect(lines[0]).not.toContain('postgres://')
+    })
+
+    it.each(['unavailable', 'overloaded'] as const)(
+      'does not blame the schema while the database is %s',
+      async (failure): Promise<void> => {
+        repository.failure = failure
+        const lines = await captureErrors((): Promise<void> => state.syncRevoked())
+        repository.failure = undefined
+
+        expect(state.registrationsReadable()).toBe(true)
+        expect(lines).toEqual([])
+      },
+    )
+
+    it('keeps the verdict through an outage that follows it', async (): Promise<void> => {
+      const restore = failListing(Object.assign(new Error('permission denied'), { code: '42501' }))
+      await captureErrors((): Promise<void> => state.syncRevoked())
+      restore()
+      repository.failure = 'unavailable'
+      await state.syncRevoked()
+      repository.failure = undefined
+
+      expect(state.registrationsReadable()).toBe(false)
     })
   })
 

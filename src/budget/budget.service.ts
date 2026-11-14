@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common'
 import type { RateLimiterRes } from 'rate-limiter-flexible'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
+import { errorClass, isProgrammingError } from '../shared/limiter-errors.js'
 import { BudgetExhaustedException } from './budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
@@ -103,13 +104,13 @@ export class BudgetService {
       await sustained.consume(client.clientId, points)
     } catch (sustainedRefusal) {
       if (!isLimiterRes(sustainedRefusal)) {
-        return this.unlimited()
+        return this.unlimited(sustainedRefusal)
       }
       try {
         await burst.consume(client.clientId, points)
       } catch (burstRefusal) {
         if (!isLimiterRes(burstRefusal)) {
-          return this.unlimited()
+          return this.unlimited(burstRefusal)
         }
         this.metrics.budgetRejected(provider)
         // Over its points, the burst limiter reports the rest of its block.
@@ -129,10 +130,19 @@ export class BudgetService {
    * Lets a miss through uncharged when a limiter answered with an error rather
    * than a verdict. The insurance limiter should make this unreachable; the
    * budget is abuse control, not access control, so the request goes ahead.
+   * Counted (`budget.unavailable`) and logged with the error's class. A bug is
+   * not let through this way: it is rethrown, so it fails loudly instead of
+   * quietly turning the budget off.
+   * @param error - What the limiter rejected with.
    * @returns 0, the points charged.
+   * @throws The error itself when it is a programming error.
    */
-  private unlimited(): number {
-    this.logger.warn('Budget limiter unavailable; miss not charged')
+  private unlimited(error: unknown): number {
+    if (isProgrammingError(error)) {
+      throw error
+    }
+    this.metrics.budgetUnavailable()
+    this.logger.warn(`Budget limiter unavailable (${errorClass(error)}); miss not charged`)
     return 0
   }
 

@@ -6,7 +6,9 @@ import {
   RateLimiterMemory,
   RateLimiterRedis,
 } from 'rate-limiter-flexible'
+import { MetricsService } from '../metrics/metrics.service.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
+import { errorClass, isProgrammingError } from '../shared/limiter-errors.js'
 import type { ClientAddressHashes } from './ip-hash.service.js'
 import { OAuthError } from './oauth-error.js'
 
@@ -194,7 +196,10 @@ function limitReachedWait(value: unknown): number | undefined {
 export class IpLimiterService {
   private readonly logger = new Logger(IpLimiterService.name)
 
-  constructor(@Inject(IP_LIMITERS) private readonly limiters: IpLimiters) {}
+  constructor(
+    @Inject(IP_LIMITERS) private readonly limiters: IpLimiters,
+    private readonly metrics: MetricsService,
+  ) {}
 
   /**
    * Charges one registration attempt, at both widths.
@@ -267,8 +272,16 @@ export class IpLimiterService {
       }
       // Neither store answered (the insurance limiter should make this
       // unreachable). An address limit is abuse control, not access control,
-      // so the request goes ahead rather than auth failing outright.
-      this.logger.warn('Address limiter unavailable; request not limited')
+      // so the request goes ahead rather than auth failing outright. A bug
+      // is not let through this way: rethrown, it fails loudly instead of
+      // quietly turning the limit off.
+      if (isProgrammingError(rejection)) {
+        throw rejection
+      }
+      this.metrics.addressLimitUnavailable()
+      this.logger.warn(
+        `Address limiter unavailable (${errorClass(rejection)}); request not limited`,
+      )
     }
   }
 }

@@ -2,12 +2,12 @@ import type { Breadcrumb, Event } from '@sentry/nestjs'
 import {
   SENTRY_DATA_COLLECTION,
   buildSentryOptions,
-  readSetting,
   scrubEvent,
   scrubBreadcrumb,
   scrubSecrets,
 } from './instrument.js'
 import { SECRETS } from './credentials/credential-catalog.js'
+import { readSetting } from './early-settings.js'
 
 // test/setup-env.ts seeds every catalogued secret into process.env before any
 // spec loads, so this is a live secret value as far as the redactor is concerned.
@@ -341,6 +341,19 @@ describe('readSetting', (): void => {
   it('R2 (sentry dead in a .env deployment): reports undefined when configured nowhere', (): void => {
     // Sentry stays disabled, exactly as before, rather than being handed junk.
     expect(readSetting('SENTRY_DSN', {}, {})).toBeUndefined()
+  })
+
+  it.each(['NODE_ENV', 'SWAGGER_ENABLED', 'TRUST_PROXY'])(
+    'finds %s when it is set only in the env file',
+    (name): void => {
+      // main.ts and the HTTP adapter read these before ConfigModule has loaded
+      // the file; missing them means development defaults in production.
+      expect(readSetting(name, { PATH: '/usr/bin' }, { [name]: 'from-file' })).toBe('from-file')
+    },
+  )
+
+  it('reads nothing from the file for a setting the file does not hold', (): void => {
+    expect(readSetting('NODE_ENV', {}, { TRUST_PROXY: 'loopback' })).toBeUndefined()
     expect(readSetting('SENTRY_DSN', { SENTRY_DSN: '' }, { SENTRY_DSN: '' })).toBeUndefined()
   })
 

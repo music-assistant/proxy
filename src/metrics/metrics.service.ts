@@ -27,10 +27,10 @@ type CounterName = keyof ProviderCounters
 @Injectable()
 export class MetricsService {
   private readonly counters = new Map<string, ProviderCounters>()
-  private readonly authCounters = { failOpenTokens: 0 }
+  private readonly authCounters = { failOpenTokens: 0, addressLimitUnavailable: 0 }
   private readonly authGauges = new Map<string, () => number>()
   private readonly credentialGauges = new Map<string, () => number | null>()
-  private readonly budgetCounters = { insurance: 0 }
+  private readonly budgetCounters = { insurance: 0, unavailable: 0 }
   private readonly minterCounters = new Map<
     string,
     { minterRefreshOk: number; minterRefreshFailed: number }
@@ -201,6 +201,22 @@ export class MetricsService {
    */
   budgetInsurance(): void {
     this.budgetCounters.insurance += 1
+  }
+
+  /**
+   * Records a miss let through uncharged because neither the state store nor
+   * the insurance limiter gave a verdict.
+   */
+  budgetUnavailable(): void {
+    this.budgetCounters.unavailable += 1
+  }
+
+  /**
+   * Records an auth request let through unlimited because neither the state
+   * store nor the insurance limiter gave a verdict.
+   */
+  addressLimitUnavailable(): void {
+    this.authCounters.addressLimitUnavailable += 1
   }
 
   /**

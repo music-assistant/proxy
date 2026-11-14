@@ -222,6 +222,37 @@ describe('BudgetService', (): void => {
       service.charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
     ).resolves.toBe(0)
     expect(snapshot().providers['lrclib']).toBeUndefined()
+    expect((metrics.snapshot() as { budget: { unavailable: number } }).budget.unavailable).toBe(1)
+  })
+
+  it.each([
+    ['TypeError', new TypeError('points is not a number')],
+    ['RangeError', new RangeError('bad points')],
+  ])('rethrows a %s instead of turning the budget off', async (_name, bug): Promise<void> => {
+    const failing = new RateLimiterMemory({ points: 1, duration: 1 })
+    failing.consume = (): Promise<never> => Promise.reject(bug)
+    const service = new BudgetService({ sustained: failing, burst: failing }, metrics)
+    const before = (metrics.snapshot() as { budget: { unavailable: number } }).budget.unavailable
+
+    await expect(
+      service.charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
+    ).rejects.toBe(bug)
+    expect((metrics.snapshot() as { budget: { unavailable: number } }).budget.unavailable).toBe(
+      before,
+    )
+  })
+
+  it('rethrows a bug in the burst limiter too', async (): Promise<void> => {
+    const refusing = new RateLimiterMemory({ points: 1, duration: 60 })
+    await refusing.consume('client-a', 1)
+    const broken = new RateLimiterMemory({ points: 1, duration: 1 })
+    const bug = new TypeError('burst is broken')
+    broken.consume = (): Promise<never> => Promise.reject(bug)
+    const service = new BudgetService({ sustained: refusing, burst: broken }, metrics)
+
+    await expect(
+      service.charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
+    ).rejects.toBe(bug)
   })
 
   describe('remembered refusals', (): void => {
