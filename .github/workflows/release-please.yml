@@ -14,6 +14,18 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
+      # A release created with the default token does not trigger the release
+      # workflow, so no image would be built and nothing would say so. Say so
+      # here, on this repository; a fork has no image to publish.
+      - name: Warn when a release would build no image
+        if: github.repository == 'OpenHomeFoundation/music-assistant-proxy'
+        env:
+          HAS_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::warning::RELEASE_PLEASE_TOKEN is not set: a release made now would not build an image."
+          fi
+
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           config-file: .github/release-please-config.json

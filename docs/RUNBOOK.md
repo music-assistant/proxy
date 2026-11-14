@@ -11,20 +11,32 @@ public hostname by nginx; read them from the node, on a worker's loopback
 port):
 
 - `GET /__heartbeat__` — always `200`. Reports `redis` (cache Valkey),
-  `stateRedis`, `postgres` (`ok` or `down`), `minter.spotify` and
-  `minter.tidal` (`unconfigured`, `ok`, `refreshing` or `no-token`) and
-  `appleMusicToken` (`unconfigured`, `ok`, `expiring`, `expired` or
+  `stateRedis`, `postgres` (`ok` or `down`), `registrations` (`ok` or
+  `unreadable`: the database answers but the table cannot be read, see
+  "Running migrations"), `revokedSet` (`loaded` or `not-loaded`; until it has
+  loaded once, `/token` does not fail open), `minter.spotify` and
+  `minter.tidal` (`unused`, `unconfigured`, `ok`, `refreshing` or `no-token`)
+  and `appleMusicToken` (`unconfigured`, `ok`, `expiring`, `expired` or
   `unknown`). It never fails on these: a degraded dependency does not take a
   worker out of rotation.
 - `GET /metrics` — a JSON snapshot for **this worker only**:
   - `auth.postgresDownSeconds` and `auth.failOpenTokens`
+  - `auth.proxyTokensRejected` (proxy tokens that failed verification:
+    expired, or signed with a key this worker does not accept; a jump after a
+    key rotation means a worker is missing the old public key)
   - `budget.insurance` (how often the in-memory insurance limiter answered)
+  - `budget.unavailable` and `auth.addressLimitUnavailable` (requests let
+    through because no limiter gave a verdict at all; both should stay at 0,
+    log: `Budget limiter unavailable (<error class>); miss not charged`,
+    `Address limiter unavailable (<error class>); request not limited`)
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
   - `credentials.appleMusicTokenDaysToExpiry`
   - per-provider counters under `providers.<name>`, summed under `totals`
 - Logs. Messages quoted below are the exact text the app writes. A production
-  worker (`NODE_ENV=production`) writes `error`, `warn` and `log` lines;
-  `debug` and `verbose` are off.
+  worker (`NODE_ENV=production`) writes `error`, `warn` and `log` lines as
+  plain text; `debug` and `verbose` are off, and requests are not logged.
+  `LOG_LEVEL` changes none of this: it sets the level of the request log,
+  which only a development process writes.
 
 Commands below never put a password on the command line, where `ps` and the
 shell history would keep it: `valkey-cli --askpass` prompts for it, and
@@ -34,6 +46,43 @@ production.
 
 The reference nginx configuration is
 [`docs/deploy/nginx.reference.conf`](deploy/nginx.reference.conf).
+
+---
+
+## Restarting workers
+
+Restart one worker at a time. On `SIGTERM` a worker stops accepting
+connections, lets the requests in progress finish, then closes its stores and
+exits. That normally takes well under a second; a request waiting on a slow
+provider can hold it for up to the upstream timeout.
+
+- Requests still running 30 seconds after the signal are cut off (log:
+  `Requests still in progress after 30000 ms of shutdown were cut off`).
+- A shutdown that has not finished after 40 seconds exits with status 1 (log:
+  `Shutdown did not finish in time; exiting`).
+- Give the process manager a stop timeout above 40 seconds (systemd
+  `TimeoutStopSec=45`, Docker `stop_grace_period: 45s`), or it kills the
+  worker in the middle of the drain.
+- nginx sends a worker no new request once its port is closed, but with
+  `proxy_next_upstream off` a request that arrives in the instant the port
+  closes is answered `502`. Clients retry it.
+- A worker that has just started answers `502` for `spotify` and `tidal`
+  until its first token exchange finishes (`minter.<name>: refreshing` on the
+  heartbeat, usually under a second). Those answers are not charged to the
+  client's budget.
+
+---
+
+## A provider credential is ignored at startup
+
+Log, at `error`: `<SETTING> contains a control character (a line break?) and
+is ignored; its provider is refused until the value is fixed`. The startup
+inventory lists the secret as `unusable`.
+
+The value in the environment holds a line break, tab or other control
+character, usually from pasting a wrapped key. The provider answers `404`, as
+if the credential were not set. Set the value again on one line and restart
+the workers.
 
 ---
 
@@ -394,6 +443,17 @@ release, once no worker reads it.
 - It logs each migration it applied, or `nothing to apply`, and exits `0`.
   On failure it logs `failed: <reason>` and exits `1`; the connection string
   is never printed. Do not start new workers after a failed migration.
+- The app does not check the schema itself. A worker started against a
+  database without the `registrations` table (migrations never run, or the
+  app role lacks `SELECT` on it) serves proxied traffic normally, but
+  `/register` and `/token` answer `500`, and nothing fails open because the
+  database is reachable. Signals: the heartbeat reports `postgres: ok` with
+  `registrations: unreadable`, and the log has, at `error`, `The
+  registrations table cannot be read (SQLSTATE 42P01); /register and /token
+  fail until this is fixed. Have the migrations been run?` (`42501` is a
+  missing privilege, see "Database roles"). Run the migration or fix the
+  grant; within a minute the worker logs `The registrations table can be read
+  again`.
 - Kysely records applied migrations in `kysely_migration` and
   `kysely_migration_lock`, created on the first run.
 

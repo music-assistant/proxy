@@ -254,7 +254,7 @@ model {
       }
 
       upstreamClient = component 'UpstreamClient' {
-        description 'Forwards misses upstream with an abort-based timeout and a hard download cap (MAX_FETCH_BYTES); never logs secret-bearing URLs'
+        description 'Forwards misses upstream with an abort-based timeout and download caps (MAX_FETCH_BYTES per response, MAX_DOWNLOADING_BYTES per worker); follows redirects itself, dropping injected credentials off the provider origin and refusing internal targets; never logs secret-bearing URLs'
         technology 'NestJS Service, undici/fetch'
         icon https://icons.terrastruct.com/essentials%2F092-network.svg
         -> theaudiodb 'fetches on miss' { technology 'HTTPS' }

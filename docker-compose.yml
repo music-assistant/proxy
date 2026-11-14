@@ -94,8 +94,14 @@ services:
     # every rule nginx enforces in front of it.
     ports:
       - '127.0.0.1:3002:3002'
+    # Longer than the app's own shutdown: it drains requests for up to 30 s and
+    # exits by 40 s at the latest. Docker's default of 10 s would kill it mid-drain.
+    stop_grace_period: 45s
     environment:
-      NODE_ENV: ${NODE_ENV:-production}
+      # Fixed, not taken from .env: `mise setup` writes NODE_ENV=development
+      # there for `mise dev`, and the container would then serve Swagger and
+      # log at debug level.
+      NODE_ENV: production
       PORT: 3002
       REDIS_URL: redis://redis:6379
       STATE_REDIS_URL: redis://state:6379
@@ -128,6 +134,7 @@ services:
       UPSTREAM_TIMEOUT_MS: ${UPSTREAM_TIMEOUT_MS:-10000}
       MAX_CACHEABLE_BYTES: ${MAX_CACHEABLE_BYTES:-10485760}
       MAX_FETCH_BYTES: ${MAX_FETCH_BYTES:-104857600}
+      MAX_DOWNLOADING_BYTES: ${MAX_DOWNLOADING_BYTES:-536870912}
       ERROR_TTL_SECONDS: ${ERROR_TTL_SECONDS:-60}
       # Error reporting, off while SENTRY_DSN is empty.
       SENTRY_DSN: ${SENTRY_DSN:-}
@@ -136,8 +143,10 @@ services:
       # TTL_FLOOR_<KEY> is not forwarded: a blank value fails validation, and
       # the container runs the registry's default rows. Add a line here to
       # override one.
-      # Forwarded so the documented settings take effect. The defaults are the
-      # app's own; an empty value would fail LOG_LEVEL's validation at boot.
+      # The request log's level and name. Requests are logged only in
+      # development, so in this container they have no visible effect. The
+      # defaults are the app's own; an empty value would fail LOG_LEVEL's
+      # validation at boot.
       LOG_LEVEL: ${LOG_LEVEL:-error}
       LOG_NAME: ${LOG_NAME:-app}
       # Opt in to Swagger docs at /api even in production mode (default off).

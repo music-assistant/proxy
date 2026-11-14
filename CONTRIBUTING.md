@@ -7,8 +7,9 @@ Thank you for contributing to Music Assistant Proxy! This guide will help you ge
 1. Fork and clone the repository
 2. First-time setup: `mise setup` (installs Node.js via mise, dependencies via pnpm, and creates `.env` from the example)
 3. Edit `.env` if you need non-default configuration
-4. Start the cache store: `docker compose up -d redis`
-5. Start the development server: `mise dev`
+4. Start the stores: `docker compose up -d redis state postgres`
+5. Apply the database migrations: `mise migrate`
+6. Start the development server: `mise dev`
 
 After pulling new changes later, run `mise update` to refresh dependencies.
 

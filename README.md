@@ -142,7 +142,7 @@ mise docker:build   # Build image manually
 
 ## Configuration
 
-All configuration is provided via environment variables. [`.env.example`](.env.example) lists every one with its default, grouped as:
+All configuration is provided via environment variables. [`.env.example`](.env.example) lists every one with a working value for development (the defaults, except where it says otherwise), grouped as:
 
 - **Application:** port, `LISTEN_HOST` (set `127.0.0.1` for a bare-metal worker behind nginx), logging, `SWAGGER_ENABLED`, Sentry.
 - **Stores:** `REDIS_URL` (cache), `STATE_REDIS_URL` (state, a separate `noeviction` instance), `DATABASE_URL`, `DATABASE_REPLICA_URL`, `MIGRATE_DATABASE_URL` (read only by `dist/migrate.js`).
@@ -164,7 +164,8 @@ Error reporting is off unless `SENTRY_DSN` is set. It can be set in `.env`.
 - A request that carries credential material of its own is refused with `400`: a provider or user bearer token, a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
 - An unknown provider, an unconfigured one and a path outside an allowlist all answer the same `404`, byte for byte.
 - For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and `Retry-After` is dropped from `429`, so callers cannot use the proxy to probe the state of a shared key.
-- Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB); `MAX_CACHEABLE_BYTES` separately caps what gets stored.
+- Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB) each and by `MAX_DOWNLOADING_BYTES` (default 512 MiB) for all downloads in progress in one worker; `MAX_CACHEABLE_BYTES` separately caps what gets stored.
+- Redirects are followed by the proxy itself: injected credentials are not sent past the provider's own origin, and a redirect to an internal address or from `https` to `http` is refused.
 - Run the cache Valkey with a memory bound and eviction (`maxmemory` + `allkeys-lfu`, see `docker-compose.yml`), since cache keys derive from client-controlled URLs. Run the state Valkey with `noeviction`: evicting a budget or a replay id would quietly lift a limit.
 - Never publish a Valkey, Postgres or app port on a public interface: Docker's published ports bypass host firewalls. The dev compose binds every port to `127.0.0.1`.
 
@@ -181,7 +182,7 @@ Run `mise run` to see all tasks. The ones used most:
 | `mise migrate` | Build, then apply pending database migrations (`node dist/migrate.js`) |
 | `mise test` | Default test suite (no external services) |
 | `mise run test:real` | Specs against real Postgres and Valkey (start them with compose first) |
-| `mise ci` | Lint, typecheck, test, build: what CI runs |
+| `mise ci` | Lint, typecheck, test, build. CI runs the same, plus a dependency audit and the real-services suite (`mise run test:real`) |
 
 ## Contributing
 
