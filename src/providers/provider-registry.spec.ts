@@ -289,8 +289,11 @@ describe('spotify and tidal', (): void => {
     '/v2/albums/251380836',
     '/v2/artists/1566',
     '/v2/tracks',
-    '/v2/searchResults/radiohead',
-    '/v2/searchSuggestions/radio',
+    '/v2/searchResults',
+    '/v2/searchResults/',
+    '/v2/searchResults/LE1YpuD9BXaIdBg2FXagVdVkUBGgQjRYic7/relationships/tracks',
+    '/v2/searchSuggestions',
+    '/v2/searchSuggestions/LE1YpuD9BgyxKU1iVUAQgmU8UVt2w0Kv6p4/relationships/directHits',
   ])('serves the tidal catalog path %s', (path: string): void => {
     expect(served(PROVIDERS.tidal, path)).toBe(true)
   })
@@ -298,6 +301,8 @@ describe('spotify and tidal', (): void => {
   it.each([
     '/v2/playlists/0b6c2a3f',
     '/v2/userCollections/1',
+    '/v2/searchResultsX',
+    '/v2/searchHistory',
     '/v2/users/me',
     '/v2/albums/../users/me',
   ])('refuses the tidal path %s while playlists are off', (path: string): void => {
@@ -343,8 +348,17 @@ describe('spotify and tidal', (): void => {
     ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/images', '', 'spotify.catalog'],
     ['spotify', '/v1/albums/4aawyAB9vmqN3uQ7FjRGTy', '', 'spotify.catalog'],
     ['spotify', '/v1/artists/x/albums', 'limit=50', 'spotify.catalog'],
-    ['tidal', '/v2/searchResults/radiohead', 'countryCode=US', 'tidal.search'],
-    ['tidal', '/v2/searchSuggestions/radio', 'countryCode=US', 'tidal.search'],
+    ['tidal', '/v2/searchResults', 'countryCode=US&filter[query]=radiohead', 'tidal.search'],
+    ['tidal', '/v2/searchResults/', 'countryCode=US&filter[query]=radiohead', 'tidal.search'],
+    [
+      'tidal',
+      '/v2/searchResults/LE1YpuD9BXa/relationships/tracks',
+      'countryCode=US',
+      'tidal.search',
+    ],
+    ['tidal', '/v2/searchSuggestions', 'countryCode=US&filter[query]=radio', 'tidal.search'],
+    // A neighbouring collection is not a search.
+    ['tidal', '/v2/searchResultsX', 'countryCode=US', 'tidal.catalog'],
     ['tidal', '/v2/tracks', 'countryCode=US&filter[isrc]=USUM71703861', 'tidal.lookup.code'],
     ['tidal', '/v2/albums', 'countryCode=US&filter[barcodeId]=00602547924223', 'tidal.lookup.code'],
     // A code filter on any other path does not buy the week.

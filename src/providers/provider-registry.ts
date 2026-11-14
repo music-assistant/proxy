@@ -354,7 +354,10 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     policies: [
       {
         id: 'tidal.search',
-        match: { pathPattern: /^\/v2\/search(?:Results|Suggestions)\//i },
+        // Tidal's search is a collection read, `/v2/searchResults?filter[query]=`,
+        // whose answer names an opaque result id; the pages of one result are
+        // then `/v2/searchResults/{id}/relationships/...`. Both shapes match.
+        match: { pathPattern: /^\/v2\/search(?:Results|Suggestions)(?:\/|$)/i },
         ttlSec: 6 * HOUR,
         mode: 'fixed',
         negativeTtlSec: 10 * MINUTE,
@@ -390,8 +393,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       '/v2/albums',
       '/v2/artists',
       '/v2/tracks',
-      '/v2/searchResults/',
-      '/v2/searchSuggestions/',
+      '/v2/searchResults',
+      '/v2/searchSuggestions',
     ],
   },
 }
