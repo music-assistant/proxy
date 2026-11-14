@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Reads the CI result for the released commit (the first step).
+      checks: read
       packages: write
       # Build provenance: id-token mints the OIDC token the signature is bound
       # to, attestations grants write access to store it. Both are required, and
@@ -25,6 +27,39 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # A release is published moments after its commit lands on main, usually
+      # before CI has finished there. Wait for both CI jobs on that commit, and
+      # build nothing unless both passed.
+      - name: Require CI to have passed on the released commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            pending=0
+            for name in "Lint, Test & Build" "Real Postgres & Valkey suite"; do
+              conclusion=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+                --jq "[.check_runs[] | select(.name == \"$name\")] | sort_by(.started_at) | last | .conclusion // \"pending\"")
+              case "$conclusion" in
+                success) ;;
+                pending) pending=1 ;;
+                *)
+                  echo "::error::CI job '$name' concluded '$conclusion' on $SHA; not releasing."
+                  exit 1
+                  ;;
+              esac
+            done
+            if [ "$pending" -eq 0 ]; then
+              echo "CI passed on $SHA."
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::CI did not finish on $SHA within 30 minutes; not releasing."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

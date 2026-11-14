@@ -60,6 +60,10 @@ const ABSOLUTE_FORM_PREFIX = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
 })
 @ApiResponse({ status: 429, description: 'Request budget exhausted, with Retry-After' })
 @ApiResponse({ status: 502, description: 'Upstream failure or the proxy credential failed' })
+@ApiResponse({
+  status: 503,
+  description: 'Not served: every fetch this request waited on was refused. Retry-After: 1',
+})
 @Controller('v1')
 @UseFilters(BudgetExhaustedFilter)
 export class ProxyController {

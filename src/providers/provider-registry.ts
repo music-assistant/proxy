@@ -57,10 +57,10 @@ export const TIDAL_PLAYLIST_ROW: PolicyRow = {
 export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   theaudiodb: {
     key: 'theaudiodb',
-    // Pinned to the 'www.' host on purpose: the apex 301s to www., and a
-    // cross-origin redirect only strips Authorization and Cookie, so the
-    // injected X-API-KEY would be re-sent to the redirect target. Pinning
-    // avoids both the extra hop and the re-send.
+    // Pinned to the 'www.' host on purpose: the apex 301s to www., which is
+    // another origin. The upstream client drops the injected X-API-KEY on a
+    // hop that leaves the origin, so through the apex every request would
+    // arrive without its key. Pinning also saves the extra hop.
     baseUrl: 'https://www.theaudiodb.com',
     policies: [
       // Name search changes as the catalogue grows; lookups by MBID do not.
