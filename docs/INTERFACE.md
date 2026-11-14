@@ -191,6 +191,8 @@ When MA rewrites a direct URL to the proxy, it must drop the provider's key para
 
 **Forwarded from the client:** `Accept` and `Accept-Language` (both bounded, and part of the cache key), and `Range` (anonymous providers only, never cached). No other client header is forwarded, conditional headers included. The proxy sets its own `User-Agent`.
 
+**Localization.** An answer is cached under exactly what was asked: the path (Apple Music's storefront is in it), every query parameter (`market`, `countryCode`, `l`, `lang`) and the language of `Accept-Language` (its first tag's primary subtag: `de-AT` and `de` share an entry, and the provider is sent `de`). So always send the user's country and language explicitly. A request that leaves the country out is answered by the provider's own default, which is not the user's location (the provider sees the proxy, not MA), and that answer is shared by every client that leaves it out.
+
 **HEAD** is supported. A `HEAD` answered from the cache carries the stored `Content-Length` and validators (the provider's `ETag` and `Last-Modified` when it sent them, otherwise a generated `ETag`). A `HEAD` miss is sent upstream as a `HEAD`; it relays the provider's own `ETag` and `Last-Modified` when present, but carries no `Content-Length` and no generated `ETag`, since the proxy never saw the body.
 
 ## Status codes
@@ -269,7 +271,7 @@ The provider key is the first path segment after `/v1/`. Only the listed paths a
 | `acoustid` | https://api.acoustid.org | `/v2/lookup` | 5 |
 | `qobuz` | https://www.qobuz.com | `/api.json/0.2/` minus login, logout, `track/getFileUrl` and the favorite/playlist mutations. **Not usable today:** Qobuz requires a user token. | 1 |
 | `spotify` | https://api.spotify.com | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/{id}` and its `/tracks`, `/items`, `/images` | 2 |
-| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists/` only where the deployment enables it | 2 |
+| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists/` unless the deployment switches it off | 2 |
 
 A prefix without a trailing slash matches at a path-segment boundary: `/v1/albums` serves `/v1/albums` and `/v1/albums/...`, not `/v1/albumsX`.
 

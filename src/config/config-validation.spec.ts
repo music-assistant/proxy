@@ -139,7 +139,7 @@ describe('validate', (): void => {
     expect(result.BUDGET_BURST_POINTS).toBe('300')
     expect(result.BUDGET_BURST_WINDOW_SECONDS).toBe('600')
     expect(result.BUDGET_BLOCK_SECONDS).toBe('600')
-    expect(result.TIDAL_PLAYLISTS_ENABLED).toBe('false')
+    expect(result.TIDAL_PLAYLISTS_ENABLED).toBe('true')
     // Resolved by the consumer from DATABASE_URL, not defaulted here.
     expect(result.DATABASE_REPLICA_URL).toBeUndefined()
     expect(result.MIGRATE_DATABASE_URL).toBeUndefined()

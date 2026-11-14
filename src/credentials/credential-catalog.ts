@@ -46,8 +46,10 @@ export const SECRETS: Record<SecretName, SecretDefinition> = {
     custody: 'exchange',
     exchangedBy: 'spotify',
   },
-  // The OHF Tidal developer-portal app, used for the proxy's own
-  // client-credentials token.
+  // The Tidal app the proxy mints its own client-credentials token with. It
+  // may be an OHF developer-portal app or the same client as
+  // tidal_client_id_v2: Tidal issues that client an app token too. The value
+  // is then configured under both names, and only this pair is ever sent.
   tidal_app_client_id: {
     name: 'tidal_app_client_id',
     envVar: 'TIDAL_APP_CLIENT_ID',
@@ -108,7 +110,8 @@ export const SECRETS: Record<SecretName, SecretDefinition> = {
     holdReason:
       'The device-login client of Music Assistant, meaningful only for a per-user device-code or refresh exchange on ' +
       'auth.tidal.com. That pass-through was dropped for good (decision 15, 2026-11-10): a user ' +
-      'token is never proxied. The proxy app token uses tidal_app_client_* instead.',
+      'token is never proxied. The proxy app token uses tidal_app_client_* instead, which may be ' +
+      'set to this same client; under this name the value is still never sent.',
   },
   tidal_client_secret_v2: {
     name: 'tidal_client_secret_v2',
