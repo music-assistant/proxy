@@ -7,7 +7,7 @@ import {
   scrubSecrets,
 } from './instrument.js'
 import { SECRETS } from './credentials/credential-catalog.js'
-import { readSetting } from './early-settings.js'
+import { readDefinedSetting, readSetting } from './early-settings.js'
 
 // test/setup-env.ts seeds every catalogued secret into process.env before any
 // spec loads, so this is a live secret value as far as the redactor is concerned.
@@ -351,6 +351,20 @@ describe('readSetting', (): void => {
       expect(readSetting(name, { PATH: '/usr/bin' }, { [name]: 'from-file' })).toBe('from-file')
     },
   )
+
+  it('readDefinedSetting keeps a blank environment value, as ConfigModule does', (): void => {
+    // TRUST_PROXY= in the environment means loopback only; a wider list in
+    // the env file must not replace it.
+    const file = { TRUST_PROXY: 'loopback, uniquelocal', NODE_ENV: 'production' }
+
+    expect(readDefinedSetting('TRUST_PROXY', { TRUST_PROXY: '' }, file)).toBe('')
+    expect(readDefinedSetting('TRUST_PROXY', { TRUST_PROXY: 'loopback' }, file)).toBe('loopback')
+    expect(readDefinedSetting('TRUST_PROXY', {}, file)).toBe('loopback, uniquelocal')
+    expect(readDefinedSetting('NODE_ENV', { PATH: '/usr/bin' }, file)).toBe('production')
+    expect(readDefinedSetting('SWAGGER_ENABLED', {}, file)).toBeUndefined()
+    // readSetting, for the Sentry preload, deliberately treats blank as unset.
+    expect(readSetting('TRUST_PROXY', { TRUST_PROXY: '' }, file)).toBe('loopback, uniquelocal')
+  })
 
   it('reads nothing from the file for a setting the file does not hold', (): void => {
     expect(readSetting('NODE_ENV', {}, { TRUST_PROXY: 'loopback' })).toBeUndefined()
