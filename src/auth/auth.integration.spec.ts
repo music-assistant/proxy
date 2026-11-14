@@ -708,6 +708,28 @@ describe('/register and /token', (): void => {
       expect(await testApp.stateRedis.exists(`auth:jti:${client.clientId}:revoked-jti`)).toBe(0)
     })
 
+    it('keeps accepting a revoked client token until it expires, and issues no new one (by design)', async (): Promise<void> => {
+      // The guard is stateless: it checks the signature and the lifetime, not
+      // the revoked set. Revocation therefore takes effect when the token in
+      // hand expires, at most AUTH_TOKEN_TTL_SECONDS later. DESIGN.md records
+      // this under "The guard is stateless"; this test is here so that
+      // changing it either way is a decision, not an accident.
+      const client = await registered()
+      const issued = await token(tokenForm(mintAssertion(client))).expect(200)
+      testApp.registrations.revoke(client.clientId)
+      await state.syncRevoked()
+
+      const proxied = await request(server())
+        .get('/v1/lrclib/api/get?track=revoked-but-unexpired')
+        .set('Authorization', `Bearer ${issued.body.access_token}`)
+      const renewed = await token(tokenForm(mintAssertion(client)))
+
+      expect(proxied.status).toBe(200)
+      expect(issued.body.expires_in).toBeLessThanOrEqual(900)
+      expect(renewed.status).toBe(401)
+      expect(renewed.body.error).toBe('invalid_client')
+    })
+
     it('lets a client retry the same assertion after a 503', async (): Promise<void> => {
       const client = await registered()
       const assertion = mintAssertion(client)

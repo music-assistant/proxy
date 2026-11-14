@@ -5,6 +5,7 @@ import { createTestApp } from '../../test/app-factory.js'
 import { bearer, mintTestToken } from '../../test/auth-helper.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { MetricsService } from '../metrics/metrics.service.js'
+import { ProxyService } from '../proxy/proxy.service.js'
 import type { FetchFn } from '../proxy/upstream-client.js'
 import { BUDGET_EXHAUSTED_MESSAGE } from './budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
@@ -333,6 +334,41 @@ describe('Budget through the proxy', (): void => {
     expect(served.body).toEqual({ ok: true })
     expect(await spent(paying)).toBe(MISS_COST)
     expect(upstream.calls).toBe(1)
+  })
+
+  it('serves a refused leader its stale entry while the client that joined it fetches and pays', async (): Promise<void> => {
+    const path = freshPath()
+    const broke = newClientId()
+    const paying = newClientId()
+    await getAs(newClientId(), path).expect(200)
+    // Past LRCLIB's two-week freshness, inside its stale window.
+    const proxy = app.get(ProxyService)
+    const realNow = proxy.now
+    proxy.now = (): number => Date.now() + 15 * DAY * 1000
+    try {
+      await exhaust(broke)
+      const coalescedBefore = lrclib().coalesced
+      const callsBefore = upstream.calls
+      const { reached, release } = holdCharge(broke)
+
+      const refusedRequest = getAs(broke, path).then((res) => res)
+      await reached.promise
+      const servedRequest = getAs(paying, path).then((res) => res)
+      await until(() => lrclib().coalesced === coalescedBefore + 1, 'B joining A')
+      release.open()
+      const [refused, served] = await Promise.all([refusedRequest, servedRequest])
+
+      // A cannot pay, and is answered from the expired entry rather than 429.
+      expect(refused.status).toBe(200)
+      expect(refused.headers['x-cache']).toBe('STALE')
+      // B is not handed A's stale answer: it leads its own flight and pays.
+      expect(served.status).toBe(200)
+      expect(served.headers['x-cache']).toBe('MISS')
+      expect(upstream.calls).toBe(callsBefore + 1)
+      expect(await spent(paying)).toBe(MISS_COST)
+    } finally {
+      proxy.now = realNow
+    }
   })
 
   it('lets an exhausted client join a load another client is paying for', async (): Promise<void> => {

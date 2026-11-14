@@ -287,6 +287,25 @@ export function buildPinoHttpOptions(settings: HttpLoggerSettings): PinoHttpOpti
 }
 
 /**
+ * The nestjs-pino parameters for this app: request logging in development
+ * only, always through the redacting options above.
+ *
+ * A named function rather than an inline factory so a spec can build the same
+ * parameters the module does, and send real requests through them.
+ * @param configService - The validated configuration.
+ * @returns The parameters LoggerModule is given.
+ */
+export function httpLoggerParams(configService: ConfigService): { pinoHttp: PinoHttpOptions } {
+  return {
+    pinoHttp: buildPinoHttpOptions({
+      autoLogging: configService.get<string>('NODE_ENV') === 'development',
+      level: configService.get<string>('LOG_LEVEL') || 'error',
+      name: configService.get<string>('LOG_NAME') || 'app',
+    }),
+  }
+}
+
+/**
  * Resolves paths against this module rather than the working directory, so the
  * manifest is found both from `src` under ts-jest and from `dist` in the image.
  *
@@ -484,13 +503,7 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
     LoggerModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: async (configService: ConfigService) => ({
-        pinoHttp: buildPinoHttpOptions({
-          autoLogging: configService.get<string>('NODE_ENV') === 'development',
-          level: configService.get<string>('LOG_LEVEL') || 'error',
-          name: configService.get<string>('LOG_NAME') || 'app',
-        }),
-      }),
+      useFactory: httpLoggerParams,
     }),
     RedisModule,
     // Lazy pools: the app starts and serves cached traffic with Postgres down.

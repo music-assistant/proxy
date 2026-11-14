@@ -8,7 +8,14 @@ import { REAL_STATE_REDIS_URL } from './setup-real-env.js'
  * @returns The client.
  */
 function connect(url: string): Redis {
-  return new Redis(url, { maxRetriesPerRequest: 0, retryStrategy: (): null => null })
+  // disconnectTimeout: ioredis waits this long (2 s by default) before it
+  // destroys the socket of a client that never connected, and the pending
+  // timer keeps the test process alive past the end of the run.
+  return new Redis(url, {
+    maxRetriesPerRequest: 0,
+    retryStrategy: (): null => null,
+    disconnectTimeout: 1,
+  })
 }
 
 describe('StateRedisService against a real Valkey', (): void => {

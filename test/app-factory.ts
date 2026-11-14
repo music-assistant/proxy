@@ -40,6 +40,12 @@ export interface TestAppOptions {
    * more provider (a minter clock, a provider configuration).
    */
   overrides?: (builder: TestingModuleBuilder) => TestingModuleBuilder
+  /**
+   * Another app whose stores this one shares, as two workers of one
+   * deployment share the cache, the state store and the database. Each app
+   * still has its own connections, limiters and in-process state.
+   */
+  sharedWith?: TestApp
 }
 
 /** A running app on fakes, plus handles to every fake. */
@@ -52,6 +58,8 @@ export interface TestApp {
   stateRedis: InstanceType<typeof RedisMock>
   /** The registrations table; set `failure` to simulate an outage or overload. */
   registrations: InMemoryRegistrationsRepository
+  /** The ioredis-mock port of the cache store; the state store is the next one. */
+  storePort: number
 }
 
 /**
@@ -72,10 +80,14 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   // A port pair of its own per app: ioredis-mock shares one keyspace per
   // host:port, so two apps in one file would otherwise share jti, queue and
   // revoked state without anyone noticing.
+  //
+  // An app that shares another's stores takes that app's ports instead, with
+  // clients of its own: closing one worker must not close the other's.
   mockPort += 2
-  const redis = new RedisMock({ port: mockPort })
-  const stateRedis = new RedisMock({ port: mockPort + 1 })
-  const registrations = new InMemoryRegistrationsRepository()
+  const storePort = options.sharedWith?.storePort ?? mockPort
+  const redis = new RedisMock({ port: storePort })
+  const stateRedis = new RedisMock({ port: storePort + 1 })
+  const registrations = options.sharedWith?.registrations ?? new InMemoryRegistrationsRepository()
 
   const moduleRef = await applyOverrides(
     options,
@@ -114,7 +126,7 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   await app.init()
   await mintersSettled(app.get(MinterRegistry))
 
-  return { app, moduleRef, redis, stateRedis, registrations }
+  return { app, moduleRef, redis, stateRedis, registrations, storePort }
 }
 
 /** How long createTestApp waits for the boot-time token exchanges. */
