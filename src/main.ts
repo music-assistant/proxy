@@ -9,7 +9,7 @@ import {
   SHUTDOWN_HARD_DEADLINE_MS,
   swaggerEnabled,
 } from './bootstrap-options.js'
-import { readSetting } from './early-settings.js'
+import { readDefinedSetting } from './early-settings.js'
 import { buildSwaggerDocument } from './swagger.js'
 import { Logger } from '@nestjs/common'
 import contextHolder from './shared/context-holder.js'
@@ -30,12 +30,13 @@ async function bootstrap(): Promise<void> {
   // Docs are served in dev/test by default; SWAGGER_ENABLED=true forces them
   // on anywhere (e.g. a production-mode container) without changing NODE_ENV.
   //
-  // Read through readSetting, not process.env: ConfigModule has not copied
-  // `.env` into the environment yet, and a production worker configured only
-  // there would otherwise get the development defaults (docs served, debug
-  // logging).
-  const nodeEnv = readSetting('NODE_ENV')
-  const serveSwagger = swaggerEnabled(nodeEnv, readSetting('SWAGGER_ENABLED'))
+  // Read through readDefinedSetting, not process.env: ConfigModule has not
+  // copied `.env` into the environment yet, and a production worker
+  // configured only there would otherwise get the development defaults (docs
+  // served, debug logging). Same precedence as ConfigModule: the environment
+  // wins whenever it defines the variable.
+  const nodeEnv = readDefinedSetting('NODE_ENV')
+  const serveSwagger = swaggerEnabled(nodeEnv, readDefinedSetting('SWAGGER_ENABLED'))
   const app = await NestFactory.create<NestExpressApplication>(AppModule, createHttpAdapter(), {
     ...HTTP_APP_OPTIONS,
     logger: nestLogLevels(nodeEnv),

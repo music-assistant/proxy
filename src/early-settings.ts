@@ -79,3 +79,26 @@ export function readSetting(
   const fromFile = fileValues[name]
   return fromFile !== undefined && fromFile !== '' ? fromFile : undefined
 }
+
+/**
+ * Resolves one setting exactly as ConfigModule does: the environment wins
+ * whenever the variable is defined there, blank included, and the env file
+ * only fills in a variable the environment does not define at all.
+ *
+ * For the settings the app also reads through ConfigService, where the two
+ * reads must agree. `readSetting` would not: it lets the file override a
+ * blank environment value, so `TRUST_PROXY=` in the environment (loopback
+ * only) would be replaced by a wider list from the file.
+ * @param name - The environment variable to read.
+ * @param environment - The environment to read first. Defaults to process.env.
+ * @param fileValues - The parsed env file to fall back to. Defaults to the real file.
+ * @returns The value, or undefined when it is defined nowhere.
+ */
+export function readDefinedSetting(
+  name: string,
+  environment: Record<string, string | undefined> = process.env,
+  fileValues: Record<string, string | undefined> = readEnvFile(),
+): string | undefined {
+  const fromEnvironment = environment[name]
+  return fromEnvironment !== undefined ? fromEnvironment : fileValues[name]
+}

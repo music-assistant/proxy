@@ -8,7 +8,7 @@ import { ExpressAdapter } from '@nestjs/platform-express'
 import { LoggerModule } from 'nestjs-pino'
 import type { Options as PinoHttpOptions } from 'pino-http'
 import { validate } from './config/config-validation.js'
-import { readSetting } from './early-settings.js'
+import { readDefinedSetting } from './early-settings.js'
 import { HttpDrainService } from './http-drain.service.js'
 import { CredentialsModule } from './credentials/credentials.module.js'
 import { AppleMusicTokenService } from './credentials/apple-music-token.service.js'
@@ -374,7 +374,7 @@ export function buildVersionInfo(commit?: string): Version {
  * @returns A configured Express adapter.
  */
 export function createHttpAdapter(
-  trustProxy: string | undefined = readSetting('TRUST_PROXY'),
+  trustProxy: string | undefined = readDefinedSetting('TRUST_PROXY'),
 ): ExpressAdapter {
   const instance: Express = loadExpress()()
   instance.set('case sensitive routing', true)
@@ -382,10 +382,12 @@ export function createHttpAdapter(
   // X-Forwarded-For, believed only from the peers TRUST_PROXY names (default
   // loopback): any other peer is the client itself, and a header it sends is
   // just a header. Auth's per-address limits key on this. Read through
-  // readSetting because the adapter is built before ConfigModule loads `.env`:
-  // from process.env alone, a value set only in the file would be missed and
-  // every client would share the load balancer's address. The config schema
-  // validates the same setting with the same rules.
+  // readDefinedSetting because the adapter is built before ConfigModule loads
+  // `.env`: from process.env alone, a value set only in the file would be
+  // missed and every client would share the load balancer's address. It has
+  // ConfigModule's precedence, so a blank value in the environment (loopback
+  // only) is kept, not widened by the file. The config schema validates the
+  // same setting with the same rules.
   instance.set('trust proxy', parseTrustProxy(trustProxy))
   return new ExpressAdapter(instance)
 }

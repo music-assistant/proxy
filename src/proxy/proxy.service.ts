@@ -558,8 +558,13 @@ export class ProxyService {
    * token is missing) is not charged: the budget is one per client across all
    * providers, so charging for those 502s would let one provider's token
    * outage spend a client's allowance for every other provider. The check is
-   * made as the flight starts; a token that arrives between it and the fetch
-   * gives that one leader a free miss.
+   * made as the flight starts, and is not repeated after the charge: a token
+   * that arrives between it and the fetch gives that one leader a free miss,
+   * and a token that expires in that same instant, while refreshes are
+   * failing, costs that one leader a miss it could not fetch. Both windows are
+   * a state-store round trip wide. Closing the second would mean refunding
+   * across two limiter windows and a block; one miss's points, once per token
+   * outage per worker at most, is not worth that.
    * @param flightKey - The coalescing key.
    * @param request - The guarded request; its client pays when it leads.
    * @param onJoin - Counts a join.
