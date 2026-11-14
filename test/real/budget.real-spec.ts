@@ -42,7 +42,9 @@ describe('budget against a real Valkey', (): void => {
   let budget: BudgetService
 
   beforeEach(async (): Promise<void> => {
-    redis = new Redis(REAL_STATE_REDIS_URL, { maxRetriesPerRequest: 0 })
+    // disconnectTimeout: a test disconnects this client and keeps using it;
+    // ioredis would otherwise hold a 2 s timer that outlives the run.
+    redis = new Redis(REAL_STATE_REDIS_URL, { maxRetriesPerRequest: 0, disconnectTimeout: 1 })
     await ready(redis)
     insurance = 0
     budget = new BudgetService(

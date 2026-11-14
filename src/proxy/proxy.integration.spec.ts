@@ -5,7 +5,7 @@ import { ConfigService } from '@nestjs/config'
 import request from 'supertest'
 import RedisMock from 'ioredis-mock'
 import { createTestApp } from '../../test/app-factory.js'
-import { authedRequest, bearer } from '../../test/auth-helper.js'
+import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { CachedEntry } from './proxy.models.js'
@@ -1064,6 +1064,14 @@ describe('Proxy integration', (): void => {
     // Range check and not a missing credential.
     const served = await api().get('/v1/lastfm/2.0/?method=artist.getinfo&artist=range')
     expect(served.status).toBe(200)
+    // Read before the refusal: the counter is shared by every test in the file.
+    const bypassRefused = (): number =>
+      (
+        app.get(MetricsService).snapshot() as {
+          providers: Record<string, { bypassRefused: number } | undefined>
+        }
+      ).providers['lastfm']?.bypassRefused ?? 0
+    const refusedBefore = bypassRefused()
 
     const ranged = (path: string): request.Test => api().get(path).set('Range', 'bytes=0-1')
 
@@ -1081,11 +1089,7 @@ describe('Proxy integration', (): void => {
     expect(unknown.text).toBe(configured.text)
 
     // The counter stays distinct even though the answer does not.
-    const metrics = app.get(MetricsService)
-    const snapshot = metrics.snapshot() as {
-      providers: Record<string, { bypassRefused: number } | undefined>
-    }
-    expect(snapshot.providers['lastfm']?.bypassRefused ?? 0).toBeGreaterThan(0)
+    expect(bypassRefused()).toBe(refusedBefore + 1)
     // Only the positive control reached Last.fm.
     expect(upstream.countForHost('ws.audioscrobbler.com')).toBe(1)
   })
@@ -1457,12 +1461,170 @@ describe('Proxy integration', (): void => {
   })
 
   it.each([
-    ['a second marker in the query', '/V1/archive/x?/v1/archive/download/item/file.iso'],
-    ['a second marker in the path', '/V1/archive/x/v1/archive/download/item/file.iso'],
-    ['an encoded provider and a second marker', '/v1/arch%69ve/x?y=/v1/archive/download/item/f'],
+    ['an anonymous provider', 'lrclib.net', '/v1/lrclib/api/get?artist=tok&track=en'],
+    ['a provider with an injected query key', 'webservice.fanart.tv', '/v1/fanarttv/v3/music/tok'],
+    [
+      'a provider with an injected header key',
+      'www.theaudiodb.com',
+      '/v1/theaudiodb/api/v2/json/artist/1',
+    ],
+    [
+      'a provider with its own bearer token',
+      'api.music.apple.com',
+      '/v1/applemusic/v1/catalog/us/artists/2',
+    ],
+  ])(
+    'x1. never sends the client proxy token upstream: %s',
+    async (_label, host, path): Promise<void> => {
+      upstream.on(
+        (u): boolean => u.hostname === host,
+        (): MockReply => json({ ok: true }),
+      )
+      const token = mintTestToken()
+
+      for (const method of ['get', 'head'] as const) {
+        const res = await request(app.getHttpServer())
+          [method](`${path}&m=${method}`.replace(/^([^?]*)&/, '$1?'))
+          .set('Authorization', bearer(token))
+        expect(res.status).toBe(200)
+      }
+
+      expect(upstream.calls).toHaveLength(2)
+      for (const call of upstream.calls) {
+        // Nowhere in what was sent: not as the bearer, not under another name.
+        expect(JSON.stringify(call)).not.toContain(token)
+        expect(call.headers['authorization'] ?? '').not.toContain(token)
+      }
+      // The anonymous and key-injected providers get no Authorization at all.
+      if (host !== 'api.music.apple.com') {
+        expect(upstream.calls.map((call) => call.headers['authorization'])).toEqual([
+          undefined,
+          undefined,
+        ])
+      }
+    },
+  )
+
+  it.each(['get', 'head'] as const)(
+    'x2. refuses with the same status, body and headers whatever the reason (%s)',
+    async (method): Promise<void> => {
+      upstream.on(
+        (u): boolean => u.hostname === 'api.music.apple.com',
+        (): MockReply => json({ data: [] }),
+      )
+      // The provider whose path is refused below does resolve: its key is set.
+      await api().get('/v1/applemusic/v1/catalog/us/artists/3').expect(200)
+      upstream.calls.length = 0
+
+      const send = (path: string, range = false): request.Test => {
+        const req = api()[method](path)
+        return range ? req.set('Range', 'bytes=0-1') : req
+      }
+      const unknown = await send('/v1/evilhost/whatever')
+      const others = {
+        'an unconfigured provider': await send('/v1/qobuz/api.json/0.2/album/get?album_id=1'),
+        'a disallowed path': await send('/v1/applemusic/v1/me/library/albums'),
+        'a Range request to a credentialed provider': await send(
+          '/v1/lastfm/2.0/?method=artist.getinfo&artist=parity',
+          true,
+        ),
+        'a Range request to an unknown provider': await send('/v1/evilhost/whatever', true),
+      }
+
+      // Everything a client can see. Only the clock differs between two answers.
+      const visible = (res: request.Response): unknown => ({
+        status: res.status,
+        body: res.text,
+        headers: Object.fromEntries(
+          Object.entries(res.headers).filter(([name]) => name !== 'date'),
+        ),
+      })
+      expect(unknown.status).toBe(404)
+      expect(unknown.headers['x-cache']).toBeUndefined()
+      for (const [reason, res] of Object.entries(others)) {
+        expect([reason, visible(res)]).toEqual([reason, visible(unknown)])
+      }
+      expect(upstream.calls).toHaveLength(0)
+    },
+  )
+
+  it('x3. writes no configured key and no client token to any log line on the failure paths', async (): Promise<void> => {
+    const keys = ['testfanartkey', 'theaudiodbsecretvalue', 'lastfmsecretvalue']
+    const token = mintTestToken()
+    const logged: string[] = []
+    const restore: Array<() => void> = []
+    for (const level of ['log', 'error', 'warn', 'debug', 'verbose', 'fatal'] as const) {
+      const original = Logger.prototype[level]
+      Logger.prototype[level] = function capture(this: Logger, ...args: unknown[]): void {
+        logged.push(
+          args
+            .map((arg) =>
+              arg instanceof Error ? `${arg.message} ${arg.stack ?? ''}` : JSON.stringify(arg),
+            )
+            .join(' '),
+        )
+      }
+      restore.push((): void => {
+        Logger.prototype[level] = original
+      })
+    }
+    // Each upstream quotes back everything it was sent, or fails naming its URL.
+    const echo = (u: URL): MockReply => ({
+      status: u.href.includes('refused') ? 401 : 500,
+      body: JSON.stringify({ error: `bad request ${u.href} ${keys.join(' ')}` }),
+      headers: { 'content-type': 'application/json' },
+    })
+    upstream.on(
+      (u): boolean => u.href.includes('unreachable'),
+      (u): MockReply => {
+        throw new TypeError(`fetch failed for ${u.href} with ${keys.join(' ')}`)
+      },
+    )
+    upstream.on((): boolean => true, echo)
+    const send = (path: string): request.Test =>
+      request(app.getHttpServer()).get(path).set('Authorization', bearer(token))
+
+    try {
+      const statuses = [
+        await send('/v1/fanarttv/v3/music/refused'),
+        await send('/v1/fanarttv/v3/music/unreachable'),
+        await send('/v1/fanarttv/v3/music/broken'),
+        await send('/v1/lastfm/2.0/?method=artist.getinfo&artist=refused'),
+        await send('/v1/lastfm/2.0/?method=artist.getinfo&artist=unreachable'),
+        await send('/v1/theaudiodb/api/v2/json/artist/refused'),
+        await send('/v1/theaudiodb/api/v2/json/artist/unreachable'),
+        // Refusals of a caller's own credential, in the query and in a header.
+        await send('/v1/lrclib/api/get?api_key=callers-own-key-123'),
+        await send('/v1/lrclib/api/get?track=x').set('X-Api-Key', 'callers-own-key-456'),
+      ].map((res) => res.status)
+
+      expect(statuses).toEqual([502, 502, 500, 502, 502, 502, 502, 400, 400])
+    } finally {
+      for (const undo of restore) undo()
+    }
+
+    const everything = logged.join('\n')
+    // The paths under test did log: this is not an empty capture.
+    expect(everything).toContain('AUTH')
+    expect(everything).toContain('Upstream fetch failed')
+    for (const secret of [...keys, token, 'callers-own-key-123', 'callers-own-key-456']) {
+      expect([secret, everything.includes(secret)]).toEqual([secret, false])
+    }
+  })
+
+  it.each([
+    // `/V1` does not route at all (404); an encoded provider segment is a
+    // malformed request URL (400). Pinned, so one cannot turn into the other.
+    ['a second marker in the query', '/V1/archive/x?/v1/archive/download/item/file.iso', 404],
+    ['a second marker in the path', '/V1/archive/x/v1/archive/download/item/file.iso', 404],
+    [
+      'an encoded provider and a second marker',
+      '/v1/arch%69ve/x?y=/v1/archive/download/item/f',
+      400,
+    ],
   ])(
     'M1 (unanchored marker): never takes the upstream path from %s',
-    async (_label: string, target: string): Promise<void> => {
+    async (_label: string, target: string, status: number): Promise<void> => {
       // The marker was found anywhere in the URL, so the fetched path came from
       // wherever the client planted a second copy, while the edge and the log
       // saw a different path. Nothing may reach the upstream.
@@ -1473,7 +1635,7 @@ describe('Proxy integration', (): void => {
 
       const res = await rawGet(app, target)
 
-      expect([400, 404]).toContain(res.status)
+      expect(res.status).toBe(status)
       expect(upstream.calls.length).toBe(0)
     },
   )

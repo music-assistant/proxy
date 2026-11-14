@@ -486,7 +486,7 @@ describe('cache policy through the proxy', (): void => {
   })
 
   describe('budget', (): void => {
-    const client = `cache-policy-${Math.random().toString(36).slice(2)}`
+    const client = 'cache-policy-budget-client'
     const asClient = (path: string): request.Test =>
       request(app.getHttpServer() as Parameters<typeof request>[0])
         .get(path)
@@ -562,8 +562,7 @@ describe('cache policy through the proxy', (): void => {
 
   describe('miss cost', (): void => {
     let seq = 0
-    const spender = (): string =>
-      `cache-policy-cost-${(seq += 1)}-${Math.random().toString(36).slice(2)}`
+    const spender = (): string => `cache-policy-cost-${(seq += 1)}`
     const getAs = (client: string, path: string): request.Test =>
       request(app.getHttpServer() as Parameters<typeof request>[0])
         .get(path)

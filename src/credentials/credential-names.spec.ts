@@ -116,6 +116,26 @@ describe('isDeniedClientHeader', (): void => {
     expect(isDeniedClientHeader('accept')).toBe(false)
   })
 
+  it('holds exactly these headers: a change to the deny-list must change this test', (): void => {
+    // Written out on purpose. Every other check here walks the live list, so
+    // an entry deleted from it would be deleted from those checks too.
+    expect([...DENIED_CLIENT_HEADERS].sort()).toEqual([
+      'api-key',
+      'authorization',
+      'client-key',
+      'client_key',
+      'media-user-token',
+      'music-user-token',
+      'proxy-authorization',
+      'x-access-token',
+      'x-api-key',
+      'x-app-id',
+      'x-auth',
+      'x-auth-token',
+      'x-user-auth-token',
+    ])
+  })
+
   it('refuses every header on the deny-list as written', (): void => {
     for (const name of DENIED_CLIENT_HEADERS) {
       expect(isDeniedClientHeader(name)).toBe(true)
