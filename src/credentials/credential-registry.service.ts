@@ -15,6 +15,14 @@ import {
 } from './redaction.js'
 
 /**
+ * A control character. A secret holding one (a key pasted with a line break
+ * in it, say) cannot be sent as a header, and fetch names the whole value in
+ * the error it throws for it.
+ */
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/
+
+/**
  * Custodian for the shared app-level secrets this deployment holds.
  *
  * Two jobs. It is the only place a secret value is read, so plaintext never
@@ -28,6 +36,12 @@ export class CredentialRegistryService implements OnModuleInit {
 
   /** Configured values, resolved once. Config is immutable after boot. */
   private readonly values: Map<SecretName, string> = new Map()
+
+  /**
+   * Secrets that are set but hold a control character. Never handed out, so
+   * the provider is refused like one with no credential; still masked.
+   */
+  private readonly unusable: Set<SecretName> = new Set()
 
   /** Every masked value, literally. */
   private literalPattern: RegExp | undefined
@@ -55,16 +69,19 @@ export class CredentialRegistryService implements OnModuleInit {
   private escapedMatcher: RegExp | undefined
 
   constructor(private readonly configService: ConfigService) {
-    for (const definition of Object.values(SECRETS)) {
-      const value = this.configService.get<string>(definition.envVar)
-      if (value !== undefined && value.trim() !== '') {
-        this.values.set(definition.name, value)
-      }
-    }
-
     const env: Record<string, string | undefined> = {}
     for (const definition of Object.values(SECRETS)) {
-      env[definition.envVar] = this.values.get(definition.name)
+      const value = this.configService.get<string>(definition.envVar)
+      if (value === undefined || value.trim() === '') {
+        continue
+      }
+      // Masked either way: an unusable value is still a secret.
+      env[definition.envVar] = value
+      if (CONTROL_CHARACTER.test(value)) {
+        this.unusable.add(definition.name)
+      } else {
+        this.values.set(definition.name, value)
+      }
     }
     // The proxy's own secrets (signing key, address-hash salt, passwords in
     // connection URLs) are not provider credentials and so not in the catalog,
@@ -110,7 +127,7 @@ export class CredentialRegistryService implements OnModuleInit {
     const held: string[] = []
 
     for (const definition of Object.values(SECRETS)) {
-      const state = this.values.has(definition.name) ? 'configured' : 'not configured'
+      const state = this.stateOf(definition.name)
       const entry = `${definition.name} (${state})`
       if (definition.custody === 'inject') {
         injected.push(entry)
@@ -126,6 +143,26 @@ export class CredentialRegistryService implements OnModuleInit {
       `Credential inventory - exchanged for app tokens, never injected: ${exchanged.join(', ')}`,
     )
     this.logger.log(`Credential inventory - held, never injected: ${held.join(', ')}`)
+
+    for (const name of this.unusable) {
+      this.logger.error(
+        `${SECRETS[name].envVar} contains a control character (a line break?) and is ignored; ` +
+          'its provider is refused until the value is fixed',
+      )
+    }
+  }
+
+  /**
+   * The inventory word for one secret.
+   * @param name - The catalogued secret name.
+   * @returns `configured`, `not configured`, or `unusable` for a value that is
+   * set but holds a control character.
+   */
+  private stateOf(name: SecretName): string {
+    if (this.values.has(name)) {
+      return 'configured'
+    }
+    return this.unusable.has(name) ? 'unusable' : 'not configured'
   }
 
   /**

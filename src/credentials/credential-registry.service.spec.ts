@@ -59,6 +59,45 @@ describe('CredentialRegistryService', (): void => {
       expect(registry.has('lastfm_api_key')).toBe(false)
     })
 
+    it.each([
+      ['a line break', 'lastfm-first-half\nlastfm-second-half'],
+      ['a carriage return', 'lastfm-first-half\rlastfm-second-half'],
+      ['a NUL', 'lastfm-first-half\u0000lastfm-second-half'],
+      ['a tab', 'lastfm-first-half\tlastfm-second-half'],
+      ['a DEL', 'lastfm-first-half\u007flastfm-second-half'],
+    ])('never hands out a value holding %s, but still masks it', (_label, value): void => {
+      // fetch quotes such a value in the error it throws for the header.
+      const registry = registryFor({ [LASTFM]: value })
+
+      expect(registry.has('lastfm_api_key')).toBe(false)
+      expect((): string => registry.require('lastfm_api_key')).toThrow(MissingSecretException)
+      expect(registry.redact(`Headers.append: "${value}" is an invalid header value.`)).toBe(
+        `Headers.append: "${REDACTED}" is an invalid header value.`,
+      )
+    })
+
+    it('reports an unusable value by its setting name only', (): void => {
+      const registry = registryFor({ [LASTFM]: 'lastfm-first-half\nlastfm-second-half' })
+      const errors: string[] = []
+      const original = Logger.prototype.error
+      Logger.prototype.error = function capture(message: unknown): void {
+        errors.push(String(message))
+      }
+      let inventory: string[]
+      try {
+        inventory = captureLogs((): void => registry.onModuleInit())
+      } finally {
+        Logger.prototype.error = original
+      }
+
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toContain(LASTFM)
+      expect(errors[0]).toContain('control character')
+      expect(inventory.join('\n')).toContain('lastfm_api_key (unusable)')
+      expect([...errors, ...inventory].join('\n')).not.toContain('lastfm-first-half')
+      expect([...errors, ...inventory].join('\n')).not.toContain('lastfm-second-half')
+    })
+
     it('throws MissingSecretException for an unconfigured secret', (): void => {
       const registry = registryFor({})
 

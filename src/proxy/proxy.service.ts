@@ -1,10 +1,4 @@
-import {
-  BadGatewayException,
-  Injectable,
-  Logger,
-  NotFoundException,
-  ServiceUnavailableException,
-} from '@nestjs/common'
+import { BadGatewayException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
 import { BudgetService } from '../budget/budget.service.js'
@@ -85,18 +79,29 @@ export const UPSTREAM_EXCERPT_CHARS = 300
 export const UPSTREAM_DECODE_BYTES = 32 * 1024
 const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
+const DEFAULT_MAX_DOWNLOADING_BYTES = 536870912
 const DEFAULT_ERROR_TTL_SEC = 60
 const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 
 /**
- * The body returned in place of any upstream error body from a provider whose
- * requests carry one of our secrets. Upstreams routinely quote the offending
- * key back ("invalid api_key XYZ"), so the real body is never proxied on.
+ * Single wording for every upstream failure, so the body and the thrown
+ * exception cannot drift into two answers a caller could tell apart. It is
+ * also the body returned in place of any upstream error body from a provider
+ * whose requests carry one of our secrets: upstreams routinely quote the
+ * offending key back ("invalid api_key XYZ"), so the real body is never
+ * proxied on.
  */
-/** Single wording for every upstream failure, so the body and the thrown
- * exception cannot drift into two answers a caller could tell apart. */
 const GENERIC_ERROR_MESSAGE = 'Upstream request failed'
 const GENERIC_ERROR_BODY = Buffer.from(JSON.stringify({ error: GENERIC_ERROR_MESSAGE }))
+
+/**
+ * The body of the 503 for a request that never got to lead a fetch. Not the
+ * upstream-failure wording: no upstream was asked.
+ */
+const NOT_SERVED_BODY = Buffer.from(JSON.stringify({ error: 'Not served; retry' }))
+
+/** Seconds a client is asked to wait before retrying that 503. */
+const NOT_SERVED_RETRY_AFTER_SEC = 1
 
 /**
  * Headers returned alongside a synthesized error body. Spelled exactly as
@@ -164,6 +169,11 @@ interface Payment {
   prepaid?: boolean
   /** Told once this request's charge has gone through. */
   onPaid?: () => void
+  /**
+   * True when no upstream call can be made for this request (its provider has
+   * no minted token right now). Nothing will be fetched, so nothing is charged.
+   */
+  unreachable?: () => boolean
 }
 
 interface GuardedRequest {
@@ -525,7 +535,7 @@ export class ProxyService {
       onJoin,
       () => this.loadMiss(resolved, request, key, canon, stale),
       stale,
-      payment,
+      { ...payment, unreachable: (): boolean => this.lacksToken(resolved) },
     )
   }
 
@@ -543,6 +553,13 @@ export class ProxyService {
    * The cost: if another worker stores the entry during the charge, the
    * leader's recheck in loadMiss answers a hit already paid for. That window is
    * one state-store round trip, and the charge is not refunded.
+   *
+   * A miss that cannot reach its upstream at all (a provider whose minted
+   * token is missing) is not charged: the budget is one per client across all
+   * providers, so charging for those 502s would let one provider's token
+   * outage spend a client's allowance for every other provider. The check is
+   * made as the flight starts; a token that arrives between it and the fetch
+   * gives that one leader a free miss.
    * @param flightKey - The coalescing key.
    * @param request - The guarded request; its client pays when it leads.
    * @param onJoin - Counts a join.
@@ -554,8 +571,9 @@ export class ProxyService {
    * @returns The flight's result.
    * @throws BudgetExhaustedException when this caller led, was refused, and has
    * no stale fallback; with one, the fallback is the answer.
-   * @throws ServiceUnavailableException when every flight joined in turn had
-   * its leader refused, so this caller never got to lead.
+   * no stale fallback; with one, the fallback is the answer. A caller that
+   * never got to lead, because every flight it joined had a refused leader, is
+   * answered 503 (or the fallback).
    */
   private async leaderPays(
     flightKey: string,
@@ -571,7 +589,7 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
-          if (payment.prepaid !== true) {
+          if (payment.prepaid !== true && payment.unreachable?.() !== true) {
             await this.budget.charge(request.client, request.policy.missCost, request.provider)
             payment.onPaid?.()
           }
@@ -603,7 +621,14 @@ export class ProxyService {
     if (stale !== undefined) {
       return this.serveStale(stale, request, 'flights refused')
     }
-    throw new ServiceUnavailableException(GENERIC_ERROR_MESSAGE)
+    // Returned, not thrown, so it carries X-Cache like every other answer.
+    return {
+      status: 503,
+      headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(NOT_SERVED_RETRY_AFTER_SEC) },
+      body: Buffer.from(NOT_SERVED_BODY),
+      cache: 'MISS',
+      ageSec: 0,
+    }
   }
 
   /**
@@ -695,7 +720,17 @@ export class ProxyService {
     await this.budget.charge(request.client, request.policy.missCost, request.provider)
     this.metrics.bypass(request.provider)
     this.logger.debug(`BYPASS ${request.provider} ${request.method} ${request.safePath} (range)`)
-    const upstreamResponse = await this.fetchUpstream(resolved, request)
+    let upstreamResponse: UpstreamResponse
+    try {
+      upstreamResponse = await this.fetchUpstream(resolved, request)
+    } catch (error) {
+      if (error instanceof BadGatewayException) {
+        // The same returned 502 as a failed miss; thrown, it would skip the
+        // controller's headers and answer without X-Cache.
+        return this.proxyOwnedFailure()
+      }
+      throw error
+    }
     return {
       status: upstreamResponse.status,
       headers: this.buildReturnedHeaders(upstreamResponse),
@@ -1211,10 +1246,11 @@ export class ProxyService {
   ): Promise<UpstreamResponse> {
     const { url, safeUrl } = precomputedUrl ?? this.buildUpstreamUrl(resolved, request)
 
+    const injectHeaders = this.injections(resolved).headers
     const headers = buildOutboundHeaders({
       clientHeaders: request.headers,
       userAgent: this.userAgent(),
-      injectHeaders: this.injections(resolved).headers,
+      injectHeaders,
     })
 
     try {
@@ -1223,9 +1259,11 @@ export class ProxyService {
         safeUrl,
         method: request.method,
         headers,
+        credentialHeaders: injectHeaders.map((injected) => injected.name),
         timeoutMs: this.timeoutMs(),
         maxBytes: this.maxBytes(),
         maxFetchBytes: this.maxFetchBytes(),
+        maxDownloadingBytes: this.maxDownloadingBytes(),
       })
     } catch (error) {
       // An unreachable, timed-out or oversized upstream is not a fault in this
@@ -1290,6 +1328,17 @@ export class ProxyService {
       cache: 'MISS',
       ageSec: 0,
     }
+  }
+
+  /**
+   * Whether a provider needs a minted token and has none right now, so a miss
+   * for it cannot reach the upstream.
+   * @param resolved - The resolved provider definition.
+   * @returns True when the provider's minter holds no valid token.
+   */
+  private lacksToken(resolved: ResolvedProvider): boolean {
+    const minter = this.mintedBy(resolved)
+    return minter !== undefined && this.minters.current(minter) === undefined
   }
 
   /**
@@ -1520,6 +1569,19 @@ export class ProxyService {
    */
   private maxFetchBytes(): number {
     return Number(this.config.get('MAX_FETCH_BYTES') ?? DEFAULT_MAX_FETCH_BYTES)
+  }
+
+  /**
+   * The cap on body bytes held by all upstream downloads in progress in this
+   * worker. Never below MAX_FETCH_BYTES, so one response of the allowed size
+   * always fits.
+   * @returns The cap in bytes.
+   */
+  private maxDownloadingBytes(): number {
+    const configured = Number(
+      this.config.get('MAX_DOWNLOADING_BYTES') ?? DEFAULT_MAX_DOWNLOADING_BYTES,
+    )
+    return Math.max(configured, this.maxFetchBytes())
   }
 
   /**

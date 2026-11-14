@@ -263,6 +263,13 @@ export class EnvironmentVariables {
   @IsNumberString()
   MAX_FETCH_BYTES?: string
 
+  // Cap on body bytes held by all upstream downloads in progress in one worker
+  // (a download that would exceed it is aborted). Raised to MAX_FETCH_BYTES
+  // when set below it.
+  @IsOptional()
+  @IsNumberString()
+  MAX_DOWNLOADING_BYTES?: string
+
   @IsOptional()
   @Matches(TTL_SECONDS, { message: 'ERROR_TTL_SECONDS must be whole seconds, at most 8 digits' })
   ERROR_TTL_SECONDS?: string
