@@ -6,6 +6,8 @@ import {
   WIDE_LIMIT_FACTOR,
 } from './ip-limiter.service.js'
 import { OAuthError } from './oauth-error.js'
+import { Logger } from '@nestjs/common'
+import { MetricsService } from '../metrics/metrics.service.js'
 
 /**
  * Captures the error a promise rejects with.
@@ -37,7 +39,7 @@ describe('IpLimiterService', (): void => {
   }
 
   it('blocks the sixth registration in an hour with slow_down and the block length', async (): Promise<void> => {
-    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings))
+    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings), new MetricsService())
     for (let i = 0; i < 5; i += 1) {
       await limiter.consumeRegister(v4('hash-a'))
     }
@@ -52,7 +54,7 @@ describe('IpLimiterService', (): void => {
   })
 
   it('keeps addresses apart', async (): Promise<void> => {
-    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings))
+    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings), new MetricsService())
     for (let i = 0; i < 5; i += 1) {
       await limiter.consumeRegister(v4('hash-b'))
     }
@@ -62,7 +64,7 @@ describe('IpLimiterService', (): void => {
 
   it('applies the daily limit for its whole window, and blocks the hourly limiter', async (): Promise<void> => {
     const limiters = buildMemoryIpLimiters({ ...settings, registerPerHour: 100, registerPerDay: 2 })
-    const limiter = new IpLimiterService(limiters)
+    const limiter = new IpLimiterService(limiters, new MetricsService())
     await limiter.consumeRegister(v4('hash-d'))
     await limiter.consumeRegister(v4('hash-d'))
 
@@ -80,7 +82,7 @@ describe('IpLimiterService', (): void => {
   })
 
   it('limits token requests separately from registrations', async (): Promise<void> => {
-    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings))
+    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings), new MetricsService())
     for (let i = 0; i < 3; i += 1) {
       await limiter.consumeToken(v4('hash-e'))
     }
@@ -92,7 +94,7 @@ describe('IpLimiterService', (): void => {
   })
 
   it('bounds a whole IPv6 /48, however many /64s it rotates through', async (): Promise<void> => {
-    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings))
+    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings), new MetricsService())
     const wideLimit = settings.registerPerHour * WIDE_LIMIT_FACTOR
     for (let i = 0; i < wideLimit; i += 1) {
       // A fresh /64 each time: the per-/64 limit never trips.
@@ -109,7 +111,7 @@ describe('IpLimiterService', (): void => {
   })
 
   it('bounds token requests from a whole IPv6 /48', async (): Promise<void> => {
-    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings))
+    const limiter = new IpLimiterService(buildMemoryIpLimiters(settings), new MetricsService())
     for (let i = 0; i < settings.tokenPerHour * WIDE_LIMIT_FACTOR; i += 1) {
       await limiter.consumeToken({ address: `t64-${i}`, wide: 't48' })
     }
@@ -123,11 +125,68 @@ describe('IpLimiterService', (): void => {
     // rate-limiter-flexible reads `status`; anything but 'ready' sends the
     // request to the in-memory insurance limiter without touching the client.
     const notReady = { status: 'reconnecting' } as unknown as Redis
-    const limiter = new IpLimiterService(buildRedisIpLimiters(notReady, settings))
+    const limiter = new IpLimiterService(
+      buildRedisIpLimiters(notReady, settings),
+      new MetricsService(),
+    )
     for (let i = 0; i < 5; i += 1) {
       await limiter.consumeRegister(v4('hash-f'))
     }
 
     expect((await rejection(limiter.consumeRegister(v4('hash-f')))).getStatus()).toBe(429)
+  })
+
+  describe('when a limiter answers with an error, not a verdict', (): void => {
+    /**
+     * A service whose every limiter rejects with the given error.
+     * @param error - What `consume` rejects with.
+     * @returns The service and its metrics.
+     */
+    const failingWith = (
+      error: unknown,
+    ): { limiter: IpLimiterService; metrics: MetricsService } => {
+      const limiters = buildMemoryIpLimiters(settings)
+      for (const each of Object.values(limiters)) {
+        each.consume = (): Promise<never> => Promise.reject(error)
+      }
+      const metrics = new MetricsService()
+      return { limiter: new IpLimiterService(limiters, metrics), metrics }
+    }
+    const unavailable = (metrics: MetricsService): number =>
+      (metrics.snapshot() as { auth: { addressLimitUnavailable: number } }).auth
+        .addressLimitUnavailable
+
+    it('lets the request through, counts it, and logs the error class only', async (): Promise<void> => {
+      class StoreGoneError extends Error {
+        override name = 'StoreGoneError'
+      }
+      const { limiter, metrics } = failingWith(
+        new StoreGoneError('connect ECONNREFUSED redis://:hunter2@state:6379'),
+      )
+      const warned: string[] = []
+      const original = Logger.prototype.warn
+      Logger.prototype.warn = function capture(message: unknown): void {
+        warned.push(String(message))
+      }
+      try {
+        await expect(limiter.consumeToken(v4('hash-g'))).resolves.toBeUndefined()
+      } finally {
+        Logger.prototype.warn = original
+      }
+
+      expect(unavailable(metrics)).toBe(1)
+      expect(warned).toEqual(['Address limiter unavailable (StoreGoneError); request not limited'])
+    })
+
+    it.each([
+      ['TypeError', new TypeError('points is not a number')],
+      ['RangeError', new RangeError('bad duration')],
+      ['ReferenceError', new ReferenceError('x is not defined')],
+    ])('rethrows a %s instead of turning the limit off', async (_name, bug): Promise<void> => {
+      const { limiter, metrics } = failingWith(bug)
+
+      await expect(limiter.consumeToken(v4('hash-h'))).rejects.toBe(bug)
+      expect(unavailable(metrics)).toBe(0)
+    })
   })
 })

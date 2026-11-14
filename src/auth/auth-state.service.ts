@@ -8,7 +8,7 @@ import {
 import * as Sentry from '@sentry/nestjs'
 import type { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
-import { classifyDatabaseError, isDatabaseUnavailable } from '../db/database-errors.js'
+import { classifyDatabaseError, isDatabaseUnavailable, sqlStateOf } from '../db/database-errors.js'
 import type { PublicJwk } from '../db/database.types.js'
 import {
   type LastSeen,
@@ -200,6 +200,8 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   private readonly logger = new Logger(AuthStateService.name)
   private revoked = new Set<string>()
   private revokedLoaded = false
+  /** The registrations table could not be read, and not for want of a database. */
+  private registrationsUnreadable = false
   private outageStartedAt: number | undefined
   private outageReported = false
   private ticking = false
@@ -262,6 +264,44 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
    */
   revokedSetLoaded(): boolean {
     return this.revokedLoaded
+  }
+
+  /**
+   * Whether the registrations table can be read. False when a read failed for
+   * a reason other than an unreachable or overloaded database: a missing
+   * table or column, or missing privileges. `/register` and `/token` then
+   * answer 500 and nothing fails open, while the outage clock still says the
+   * database is fine, so the heartbeat reports this separately.
+   * @returns True unless the last read failed that way.
+   */
+  registrationsReadable(): boolean {
+    return !this.registrationsUnreadable
+  }
+
+  /**
+   * Records the outcome of a read of the registrations table.
+   * @param error - The error, or undefined when the read succeeded.
+   */
+  private noteRegistrationsRead(error?: unknown): void {
+    if (error === undefined) {
+      if (this.registrationsUnreadable) {
+        this.logger.log('The registrations table can be read again')
+      }
+      this.registrationsUnreadable = false
+      return
+    }
+    // An outage or an overload says nothing about the schema either way.
+    if (classifyDatabaseError(error) !== undefined) {
+      return
+    }
+    if (!this.registrationsUnreadable) {
+      // The SQLSTATE only: the message can quote the statement.
+      this.logger.error(
+        `The registrations table cannot be read (SQLSTATE ${sqlStateOf(error)}); ` +
+          '/register and /token fail until this is fixed. Have the migrations been run?',
+      )
+    }
+    this.registrationsUnreadable = true
   }
 
   /**
@@ -438,7 +478,9 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     const takenAt = this.now()
     try {
       ids = await this.repository.listRevokedIds()
-    } catch {
+      this.noteRegistrationsRead()
+    } catch (error) {
+      this.noteRegistrationsRead(error)
       this.logger.debug('Revoked set not refreshed from Postgres; using the mirror')
       await this.loadMirror()
       return

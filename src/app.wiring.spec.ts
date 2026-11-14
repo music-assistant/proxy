@@ -67,8 +67,11 @@ describe('AppModule wiring', (): void => {
       'minter.tidal',
       'postgres',
       'redis',
+      'registrations',
+      'revokedSet',
       'stateRedis',
     ])
+    expect(response.body).toMatchObject({ registrations: 'ok', revokedSet: 'loaded' })
     for (const key of ['minter.spotify', 'minter.tidal']) {
       // spotify and tidal each use their minter, which has minted from the
       // fake token endpoint by now.
@@ -105,6 +108,30 @@ describe('AppModule wiring', (): void => {
       authState.now = Date.now
       await authState.probePrimary()
     }
+  })
+
+  it('reports a registrations table it cannot read, while Postgres itself is up', async (): Promise<void> => {
+    const authState = testApp.moduleRef.get(AuthStateService)
+    const repository = testApp.registrations as unknown as {
+      listRevokedIds: () => Promise<string[]>
+    }
+    const original = repository.listRevokedIds
+    // What pg throws when the migrations have not been run.
+    repository.listRevokedIds = async (): Promise<string[]> => {
+      throw Object.assign(new Error('relation "registrations" does not exist'), { code: '42P01' })
+    }
+    try {
+      await authState.syncRevoked()
+      const broken = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
+
+      expect(broken.body).toMatchObject({ postgres: 'ok', registrations: 'unreadable' })
+    } finally {
+      repository.listRevokedIds = original
+    }
+    await authState.syncRevoked()
+    const fixed = await request(testApp.app.getHttpServer()).get('/__heartbeat__').expect(200)
+
+    expect(fixed.body).toMatchObject({ postgres: 'ok', registrations: 'ok' })
   })
 
   it('reports a hung state store as down instead of hanging the heartbeat', async (): Promise<void> => {

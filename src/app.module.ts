@@ -8,6 +8,7 @@ import { ExpressAdapter } from '@nestjs/platform-express'
 import { LoggerModule } from 'nestjs-pino'
 import type { Options as PinoHttpOptions } from 'pino-http'
 import { validate } from './config/config-validation.js'
+import { readSetting } from './early-settings.js'
 import { HttpDrainService } from './http-drain.service.js'
 import { CredentialsModule } from './credentials/credentials.module.js'
 import { AppleMusicTokenService } from './credentials/apple-music-token.service.js'
@@ -354,16 +355,18 @@ export function buildVersionInfo(commit?: string): Version {
  * @returns A configured Express adapter.
  */
 export function createHttpAdapter(
-  trustProxy: string | undefined = process.env.TRUST_PROXY,
+  trustProxy: string | undefined = readSetting('TRUST_PROXY'),
 ): ExpressAdapter {
   const instance: Express = loadExpress()()
   instance.set('case sensitive routing', true)
   // The client address (`req.ip`) is the one nginx forwards in
   // X-Forwarded-For, believed only from the peers TRUST_PROXY names (default
   // loopback): any other peer is the client itself, and a header it sends is
-  // just a header. Auth's per-address limits key on this. Read from
-  // process.env because the adapter is built before ConfigModule loads; the
-  // config schema validates the same setting with the same rules.
+  // just a header. Auth's per-address limits key on this. Read through
+  // readSetting because the adapter is built before ConfigModule loads `.env`:
+  // from process.env alone, a value set only in the file would be missed and
+  // every client would share the load balancer's address. The config schema
+  // validates the same setting with the same rules.
   instance.set('trust proxy', parseTrustProxy(trustProxy))
   return new ExpressAdapter(instance)
 }
@@ -532,6 +535,12 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
             // From auth's outage clock, refreshed by its once-a-minute sync:
             // no query of its own, so the heartbeat cannot be slowed by it.
             postgres: authState.postgresDownSeconds() === 0 ? 'ok' : 'down',
+            // The database answers but the registrations table does not (no
+            // migrations, missing privileges): /register and /token are
+            // failing, which `postgres: ok` alone would hide.
+            registrations: authState.registrationsReadable() ? 'ok' : 'unreadable',
+            // Until the revoked set has loaded once, /token does not fail open.
+            revokedSet: authState.revokedSetLoaded() ? 'loaded' : 'not-loaded',
             // Each app-token minter: unconfigured, ok, refreshing or no-token. Like
             // /metrics, this reveals credential state, which is why the nginx
             // reference keeps both off the public surface.
