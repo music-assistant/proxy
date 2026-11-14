@@ -413,8 +413,6 @@ export function withTidalPlaylists(tidal: ProviderDefinition): ProviderDefinitio
   }
 }
 
-export const PROVIDER_KEYS: ProviderKey[] = Object.keys(PROVIDERS) as ProviderKey[]
-
 /**
  * Type guard for known provider keys.
  * @param value - The candidate key to check.

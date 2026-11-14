@@ -174,15 +174,6 @@ export class ProviderConfigService {
   ) {}
 
   /**
-   * Checks whether a value is an allow-listed provider key.
-   * @param value - The candidate provider key.
-   * @returns True if the provider is known and allowed.
-   */
-  isAllowed(value: string): boolean {
-    return isProviderKey(value)
-  }
-
-  /**
    * Resolves a provider definition against runtime config, applying the TTL
    * floor override.
    *

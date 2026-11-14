@@ -180,25 +180,6 @@ describe('credentialsConfigured', (): void => {
 })
 
 describe('ProviderConfigService', (): void => {
-  describe('isAllowed', (): void => {
-    it('allows a registered provider', (): void => {
-      expect(makeService().isAllowed('lrclib')).toBe(true)
-    })
-
-    it('allows a registered provider even when its secret is missing', (): void => {
-      // Allow-listing is about the key; configuration is get()'s problem.
-      expect(makeService().isAllowed('fanarttv')).toBe(true)
-    })
-
-    it('rejects an unregistered well-known provider', (): void => {
-      expect(makeService().isAllowed('musicbrainz')).toBe(false)
-    })
-
-    it('rejects an arbitrary host', (): void => {
-      expect(makeService().isAllowed('evil')).toBe(false)
-    })
-  })
-
   describe('get', (): void => {
     it('resolves an anonymous provider with its default policy', (): void => {
       const resolved = makeService().get('lrclib')

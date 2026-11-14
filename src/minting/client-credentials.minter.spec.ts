@@ -8,6 +8,7 @@ import {
   FORCED_REFRESH_MIN_INTERVAL_MS,
   MAX_TOKEN_LIFETIME_MS,
   MIN_REFRESH_DELAY_MS,
+  REFRESH_JITTER,
   refreshDelayMs,
   type MinterClock,
   type MinterDeps,
@@ -115,7 +116,8 @@ function harness(
     readCredentials: () =>
       options.configured === false ? undefined : { clientId: 'id', clientSecret: 'secret' },
     clock,
-    random: () => options.random ?? 0.999,
+    // 1 is no jitter at all, so the delays below are exact.
+    random: () => options.random ?? 1,
     onRefresh: (ok: boolean, reason?: string): void => {
       outcomes.push(ok)
       if (reason !== undefined) reasons.push(reason)
@@ -231,6 +233,42 @@ describe('ClientCredentialsMinter', (): void => {
     expect(h.exchanges()).toBe(2)
     expect(h.minter.current()).toBeDefined()
     expect(h.minter.current()).not.toBe(first)
+  })
+
+  it('refreshes up to a tenth early, at random, so workers do not refresh together', async (): Promise<void> => {
+    const delayFor = async (random: number): Promise<number | undefined> => {
+      const h = harness({ random })
+      h.minter.start()
+      await settle()
+      return h.clock.pendingDelay()
+    }
+    const full = 3600 * 1000 * 0.8
+
+    expect(await delayFor(1)).toBe(full)
+    expect(await delayFor(0.5)).toBeCloseTo(full * (1 - REFRESH_JITTER / 2), 5)
+    expect(await delayFor(0)).toBeCloseTo(full * (1 - REFRESH_JITTER), 5)
+  })
+
+  it('turns a refresh that rejects into a failed exchange, not an unhandled rejection', async (): Promise<void> => {
+    const h = harness()
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => void unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    // refreshNow is written never to reject; this is what a later mistake would look like.
+    h.minter.refreshNow = (): Promise<void> => Promise.reject(new Error('a bug'))
+    try {
+      h.minter.start()
+      await settle()
+      await new Promise((resolve): void => void setImmediate(resolve))
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    expect(unhandled).toEqual([])
+    expect(h.outcomes).toEqual([false])
+    expect(h.reasons).toEqual(['refresh raised an error'])
+    // A retry is scheduled, as after any failed exchange.
+    expect(h.clock.pendingDelay()).toBeGreaterThan(0)
   })
 
   it('refreshes at least a minute before a short-lived token expires', async (): Promise<void> => {

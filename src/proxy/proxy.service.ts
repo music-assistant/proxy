@@ -148,11 +148,6 @@ export interface ProxyRequest {
   client: ProxyClient
 }
 
-/**
- * An inbound request that has cleared the credential and path guards.
- * Everything downstream works from this shape, so no un-stripped query and no
- * un-redacted path can reach the cache key, an upstream URL or a log line.
- */
 /** The negotiation that shapes a cache key, bounded once in handle(). */
 interface Negotiation {
   accept?: string
@@ -176,6 +171,11 @@ interface Payment {
   unreachable?: () => boolean
 }
 
+/**
+ * An inbound request that has cleared the credential and path guards.
+ * Everything downstream works from this shape, so no un-stripped query and no
+ * un-redacted path can reach the cache key, an upstream URL or a log line.
+ */
 interface GuardedRequest {
   provider: string
   client: ProxyClient

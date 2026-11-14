@@ -55,12 +55,3 @@ export class MissingSecretException extends AppException {
     super(`Secret ${secretName} is not configured (set ${envVar})`, { secretName, envVar })
   }
 }
-
-/**
- * Exception thrown when a cache operation fails
- */
-export class CacheException extends AppException {
-  constructor(operation: string, message?: string) {
-    super(message || `Cache operation failed: ${operation}`, { operation })
-  }
-}
