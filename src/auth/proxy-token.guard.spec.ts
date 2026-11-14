@@ -5,6 +5,7 @@ import request from 'supertest'
 import { createTestApp, type TestApp } from '../../test/app-factory.js'
 import { bearer, type MintOptions, mintTestToken } from '../../test/auth-helper.js'
 import { TEST_AUTH_SIGNING_JWK } from '../../test/setup-env.js'
+import { MetricsService } from '../metrics/metrics.service.js'
 import { ProxyService } from '../proxy/proxy.service.js'
 import type { FetchFn } from '../proxy/upstream-client.js'
 
@@ -123,6 +124,23 @@ describe('ProxyTokenGuard', (): void => {
     const res = await get(bearer(mintTestToken(options()))).expect(401)
 
     expect(res.headers['www-authenticate']).toBe('Bearer error="invalid_token"')
+  })
+
+  it('counts a token of ours that fails verification, and nothing else', async (): Promise<void> => {
+    const rejected = (): number =>
+      (testApp.app.get(MetricsService).snapshot() as { auth: { proxyTokensRejected: number } }).auth
+        .proxyTokensRejected
+    const before = rejected()
+
+    await get(bearer(mintTestToken({ expiresInSec: -45 }))).expect(401)
+    expect(rejected()).toBe(before + 1)
+
+    // No header, a valid token, and another issuer's token are not failed
+    // verifications of a proxy token.
+    await get().expect(401)
+    await get(bearer(mintTestToken())).expect(200)
+    await get(bearer(mintTestToken({ claims: { iss: 'https://accounts.example' } }))).expect(400)
+    expect(rejected()).toBe(before + 1)
   })
 
   it('tolerates 30 seconds of clock skew on expiry and on iat', async (): Promise<void> => {

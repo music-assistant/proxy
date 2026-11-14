@@ -10,6 +10,7 @@ import { Reflector } from '@nestjs/core'
 import type { Request, Response } from 'express'
 import { decodeJwt, type JWTHeaderParameters, jwtVerify, type KeyObject } from 'jose'
 import { AuthKeyService, PROXY_TOKEN_ALG, PROXY_TOKEN_TYP } from './auth-key.service.js'
+import { MetricsService } from '../metrics/metrics.service.js'
 import type { ProxyClient } from './auth.types.js'
 import { IS_PUBLIC_KEY } from './public.decorator.js'
 
@@ -72,6 +73,7 @@ export class ProxyTokenGuard implements CanActivate {
     private readonly reflector: Reflector,
     private readonly keys: AuthKeyService,
     configService: ConfigService,
+    private readonly metrics: MetricsService,
   ) {
     this.issuer = configService.getOrThrow<string>('AUTH_ISSUER')
     // A token is never older than its lifetime, so an `iat` further back, or
@@ -114,6 +116,8 @@ export class ProxyTokenGuard implements CanActivate {
 
     const client = await this.verify(token)
     if (client === undefined) {
+      // Counted, not logged: anyone can send a bad token as often as they like.
+      this.metrics.proxyTokenRejected()
       res.setHeader('WWW-Authenticate', 'Bearer error="invalid_token"')
       throw new UnauthorizedException('The access token is invalid or expired')
     }

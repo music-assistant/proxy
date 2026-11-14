@@ -27,7 +27,11 @@ type CounterName = keyof ProviderCounters
 @Injectable()
 export class MetricsService {
   private readonly counters = new Map<string, ProviderCounters>()
-  private readonly authCounters = { failOpenTokens: 0, addressLimitUnavailable: 0 }
+  private readonly authCounters = {
+    failOpenTokens: 0,
+    addressLimitUnavailable: 0,
+    proxyTokensRejected: 0,
+  }
   private readonly authGauges = new Map<string, () => number>()
   private readonly credentialGauges = new Map<string, () => number | null>()
   private readonly budgetCounters = { insurance: 0, unavailable: 0 }
@@ -217,6 +221,14 @@ export class MetricsService {
    */
   addressLimitUnavailable(): void {
     this.authCounters.addressLimitUnavailable += 1
+  }
+
+  /**
+   * Records a proxy token that claimed this issuer and failed verification:
+   * expired, badly signed, or signed with a key no longer accepted.
+   */
+  proxyTokenRejected(): void {
+    this.authCounters.proxyTokensRejected += 1
   }
 
   /**

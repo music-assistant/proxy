@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -27,7 +26,7 @@ export class HealthController {
   @Get('__lbheartbeat__')
   @ApiOperation({ summary: 'Load balancer heartbeat check' })
   @ApiResponse({ status: 200, description: 'Service is alive' })
-  lbheartbeat(): Record<string, any> {
+  lbheartbeat(): Record<string, never> {
     return {}
   }
 
@@ -38,7 +37,7 @@ export class HealthController {
   @Get('__heartbeat__')
   @ApiOperation({ summary: 'Application heartbeat check' })
   @ApiResponse({ status: 200, description: 'Application health data' })
-  async heartbeat(): Promise<Record<string, any>> {
+  async heartbeat(): Promise<Record<string, unknown>> {
     if (this.config.extraHealthData) {
       return this.config.extraHealthData()
     }

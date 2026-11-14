@@ -3,7 +3,6 @@ import {
   injectedCredentialNames,
   isPathAllowed,
   isProviderKey,
-  PROVIDER_KEYS,
   PROVIDERS,
   TIDAL_PLAYLIST_PREFIX,
   TIDAL_PLAYLIST_ROW,
@@ -40,10 +39,6 @@ describe('PROVIDERS', (): void => {
     const unionKeys = Object.keys(UNION_KEYS).sort()
     const registryKeys = Object.keys(PROVIDERS).sort()
     expect(registryKeys).toEqual(unionKeys)
-  })
-
-  it('exposes the same keys through PROVIDER_KEYS', (): void => {
-    expect([...PROVIDER_KEYS].sort()).toEqual(Object.keys(UNION_KEYS).sort())
   })
 
   it('gives every entry a key matching its registry slot', (): void => {

@@ -19,6 +19,7 @@ import {
 import { MetricsService } from '../metrics/metrics.service.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
 import { describeRedisError } from '../redis/redis-errors.js'
+import { errorClass } from '../shared/limiter-errors.js'
 import { isEd25519PublicJwk } from './auth-key.service.js'
 
 /** State-store keys owned by auth. */
@@ -225,11 +226,30 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
 
   /** Starts the timers and runs the first sync without delaying boot. */
   onApplicationBootstrap(): void {
-    void this.syncTick()
+    this.inBackground('sync', (): Promise<void> => this.syncTick())
     this.timers.push(
-      setInterval((): void => void this.syncTick(), SYNC_INTERVAL_MS).unref(),
-      setInterval((): void => void this.flushLastSeen(), FLUSH_INTERVAL_MS).unref(),
+      setInterval(
+        (): void => this.inBackground('sync', (): Promise<void> => this.syncTick()),
+        SYNC_INTERVAL_MS,
+      ).unref(),
+      setInterval(
+        (): void => this.inBackground('last_seen flush', (): Promise<void> => this.flushLastSeen()),
+        FLUSH_INTERVAL_MS,
+      ).unref(),
     )
+  }
+
+  /**
+   * Runs a task nobody awaits. Each task catches its own failures; if a later
+   * change lets one through, it is logged here instead of becoming an
+   * unhandled rejection that could end the process.
+   * @param what - The task, for the log.
+   * @param task - The task.
+   */
+  private inBackground(what: string, task: () => Promise<void>): void {
+    task().catch((error: unknown): void => {
+      this.logger.error(`The ${what} task failed unexpectedly (${errorClass(error)})`)
+    })
   }
 
   /** Stops the timers. */

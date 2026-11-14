@@ -42,6 +42,9 @@ export const SYSTEM_CLOCK: MinterClock = {
 
 /** Refresh at this share of the lifetime... */
 const REFRESH_AT_FRACTION = 0.8
+
+/** How much of the wait before a refresh may be shaved off at random. */
+export const REFRESH_JITTER = 0.1
 /** ...and at least this long before expiry. */
 const REFRESH_LEAD_MS = 60_000
 /** Never schedule a refresh sooner than this after a success, whatever the lifetime. */
@@ -131,7 +134,23 @@ export class ClientCredentialsMinter implements TokenMinter {
       return
     }
     this.running = true
-    void this.refreshNow()
+    this.refreshInBackground()
+  }
+
+  /**
+   * Starts a refresh nobody awaits. refreshNow is written never to reject; if
+   * a later change breaks that, the rejection is turned into a failed
+   * exchange here instead of an unhandled rejection that could end the process.
+   * @returns Nothing.
+   */
+  private refreshInBackground(): void {
+    this.refreshNow().catch((): void => {
+      try {
+        this.fail('refresh raised an error')
+      } catch {
+        // Nothing left to do: the next request for a token forces a refresh.
+      }
+    })
   }
 
   /**
@@ -258,7 +277,10 @@ export class ClientCredentialsMinter implements TokenMinter {
     this.lastSuccessAt = now
     this.failures = 0
     this.report(true)
-    this.schedule(Math.max(MIN_REFRESH_DELAY_MS, refreshDelayMs(lifetimeMs) - elapsedMs))
+    // Up to 10% early, at random: each worker holds its own token, and
+    // workers started together would otherwise all refresh in the same instant.
+    const jitter = 1 - REFRESH_JITTER * (1 - this.deps.random())
+    this.schedule(Math.max(MIN_REFRESH_DELAY_MS, (refreshDelayMs(lifetimeMs) - elapsedMs) * jitter))
     return true
   }
 
@@ -309,7 +331,7 @@ export class ClientCredentialsMinter implements TokenMinter {
     }
     this.timer = this.deps.clock.setTimer((): void => {
       this.timer = undefined
-      void this.refreshNow()
+      this.refreshInBackground()
     }, ms)
   }
 
