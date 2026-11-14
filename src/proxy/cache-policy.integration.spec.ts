@@ -1,4 +1,4 @@
-import { type INestApplication, ServiceUnavailableException } from '@nestjs/common'
+import { type INestApplication } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
 import { createTestApp } from '../../test/app-factory.js'
@@ -25,8 +25,6 @@ interface Reply {
   headers?: Record<string, string>
   /** The fetch rejects, as on a connection failure. */
   fails?: boolean
-  /** The final URL after redirects, as `Response.url` reports it. */
-  url?: string
 }
 
 /** An upstream answering from a script, one reply per call, the last repeating. */
@@ -49,14 +47,12 @@ class ScriptedUpstream {
     if (reply.fails === true) {
       throw new TypeError('fetch failed')
     }
-    const response = new Response(reply.body ?? '{}', {
+    // A redirect has no body; anything else answers JSON.
+    const redirects = reply.headers?.location !== undefined
+    return new Response(redirects ? null : (reply.body ?? '{}'), {
       status: reply.status,
       headers: { 'content-type': 'application/json', ...reply.headers },
     })
-    if (reply.url !== undefined) {
-      Object.defineProperty(response, 'url', { value: reply.url })
-    }
-    return response
   }
 }
 
@@ -419,12 +415,10 @@ describe('cache policy through the proxy', (): void => {
       const path = lrclib()
       await api().get(path).expect(200)
       advance(LRCLIB_TTL + HOUR)
-      upstream.answer({
-        status: 429,
-        body: '{}',
-        headers: { 'retry-after': '300' },
-        url: 'https://elsewhere.example/limited',
-      })
+      upstream.answer(
+        { status: 302, headers: { location: 'https://elsewhere.example/limited' } },
+        { status: 429, body: '{}', headers: { 'retry-after': '300' } },
+      )
       const first = await api().get(path)
       upstream.answer({ status: 200, body: '{"v":2}' })
 
@@ -546,10 +540,13 @@ describe('cache policy through the proxy', (): void => {
       }
       try {
         const served = await internals.leaderPays('k', request, () => {}, noLoad, entry)
-        const refused = internals.leaderPays('k', request, () => {}, noLoad)
+        const refused = await internals.leaderPays('k', request, () => {}, noLoad)
 
         expect(served.cache).toBe('STALE')
-        await expect(refused).rejects.toThrow(ServiceUnavailableException)
+        expect(refused.status).toBe(503)
+        expect(refused.cache).toBe('MISS')
+        expect(refused.headers['retry-after']).toBe('1')
+        expect(JSON.parse(refused.body.toString())).toEqual({ error: 'Not served; retry' })
       } finally {
         internals.singleFlight.run = original
       }

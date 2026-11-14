@@ -321,6 +321,42 @@ describe('minted app tokens through the proxy', (): void => {
     expect(visible(missing)).toEqual(visible(refused))
   })
 
+  it('charges nothing for a miss it cannot fetch for want of a token', async (): Promise<void> => {
+    // The budget is one per client across all providers: charging for these
+    // 502s would let a Spotify token outage spend the allowance for the rest.
+    const charged = (): number =>
+      (
+        app.get(MetricsService).snapshot() as {
+          providers: Record<string, { budgetPointsCharged?: number } | undefined>
+        }
+      ).providers.spotify?.budgetPointsCharged ?? 0
+    tokens.failing = true
+    clock.time += 3601 * 1000
+    await minters.minter('spotify')?.refreshNow()
+    expect(minters.states().spotify).toBe('no-token')
+    const before = charged()
+    const sent = upstream.authorizations.length
+
+    const first = await api().get(freshPath())
+    const second = await api().get(freshPath())
+
+    expect(first.status).toBe(502)
+    expect(second.status).toBe(502)
+    expect(upstream.authorizations).toHaveLength(sent)
+    expect(charged()).toBe(before)
+
+    // With a token again, a miss is fetched and charged as usual.
+    tokens.failing = false
+    upstream.respond = (): Response =>
+      new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+    await minters.minter('spotify')?.refreshNow()
+    expect(minters.states().spotify).not.toBe('no-token')
+
+    await api().get(freshPath()).expect(200)
+
+    expect(charged()).toBe(before + 2)
+  })
+
   it('masks a token echoed with JSON-escaped slashes', async (): Promise<void> => {
     tokens.fixed = `slashed/token-${Math.random().toString(36).slice(2)}/abcdef`
     await minters.minter('spotify')?.refreshNow()

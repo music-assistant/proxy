@@ -1435,6 +1435,27 @@ describe('Proxy integration', (): void => {
     expect(shared(downHead.headers)).toEqual(shared(refusedHead.headers))
   })
 
+  it('w3. answers a failed Range fetch with the same 502 as a failed miss', async (): Promise<void> => {
+    upstream.on(
+      (u): boolean => u.hostname === 'itunes.apple.com' && u.pathname.includes('/unreachable'),
+      (): MockReply => {
+        throw new TypeError('fetch failed')
+      },
+    )
+
+    const miss = await api().get('/v1/itunes/preview/unreachable-a.mp3')
+    const ranged = await api().get('/v1/itunes/preview/unreachable-b.mp3').set('Range', 'bytes=0-6')
+
+    expect(miss.status).toBe(502)
+    expect(ranged.status).toBe(502)
+    expect(ranged.text).toBe(miss.text)
+    expect(ranged.body).toEqual({ error: 'Upstream request failed' })
+    for (const name of ['content-type', 'cache-control', 'x-cache', 'age', 'vary', 'retry-after']) {
+      expect([name, ranged.headers[name]]).toEqual([name, miss.headers[name]])
+    }
+    expect(ranged.headers['x-cache']).toBe('MISS')
+  })
+
   it.each([
     ['a second marker in the query', '/V1/archive/x?/v1/archive/download/item/file.iso'],
     ['a second marker in the path', '/V1/archive/x/v1/archive/download/item/file.iso'],

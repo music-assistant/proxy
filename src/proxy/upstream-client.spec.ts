@@ -1,4 +1,5 @@
-import { endedElsewhere, UpstreamClient } from './upstream-client.js'
+import { Logger } from '@nestjs/common'
+import { UpstreamClient } from './upstream-client.js'
 import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
 
 const SECRET_URL = 'https://example.test/path?api_key=realsecret'
@@ -94,15 +95,265 @@ describe('UpstreamClient', (): void => {
   })
 })
 
-describe('endedElsewhere', (): void => {
+interface Seen {
+  url: string
+  headers: Record<string, string>
+  redirect: string | undefined
+}
+
+/**
+ * A client whose fetch answers from a table keyed by URL and records each call.
+ * @param routes - The response for each URL; an unknown URL answers 200 'final'.
+ * @returns The client and the calls it made, in order.
+ */
+function clientRouting(routes: Record<string, () => Response>): {
+  client: UpstreamClient
+  seen: Seen[]
+} {
+  const seen: Seen[] = []
+  const fetchFn = async (url: string, init?: RequestInit): Promise<Response> => {
+    seen.push({
+      url,
+      headers: { ...(init?.headers as Record<string, string>) },
+      redirect: init?.redirect,
+    })
+    return routes[url]?.() ?? new Response('final', { status: 200 })
+  }
+  return { client: new UpstreamClient(fetchFn as typeof fetch), seen }
+}
+
+function redirectTo(location: string, status = 302): () => Response {
+  return (): Response => new Response(null, { status, headers: { location } })
+}
+
+describe('UpstreamClient redirects', (): void => {
+  const START = 'https://api.example.test/v2/thing'
+  const input = (overrides: Partial<FetchInput> = {}): FetchInput =>
+    baseInput({
+      url: START,
+      safeUrl: START,
+      headers: { 'X-API-KEY': 'injected-key', Authorization: 'Bearer minted', accept: 'a/b' },
+      credentialHeaders: ['X-API-KEY'],
+      ...overrides,
+    })
+
+  it('never lets fetch follow a redirect itself', async (): Promise<void> => {
+    const { client, seen } = clientRouting({})
+
+    await client.fetch(input())
+
+    expect(seen.map((call) => call.redirect)).toEqual(['manual'])
+  })
+
+  it('keeps the credentials on a same-origin redirect', async (): Promise<void> => {
+    const { client, seen } = clientRouting({ [START]: redirectTo('/v2/thing/') })
+
+    const res = await client.fetch(input())
+
+    expect(seen.map((call) => call.url)).toEqual([START, 'https://api.example.test/v2/thing/'])
+    expect(seen[1].headers).toEqual(seen[0].headers)
+    expect(res.crossOrigin).toBe(false)
+    expect(res.body.toString()).toBe('final')
+  })
+
   it.each([
-    ['no redirect (empty final URL)', 'https://a.test/x', '', false],
-    ['same origin, other path', 'https://a.test/x', 'https://a.test/y?z=1', false],
-    ['another host', 'https://a.test/x', 'https://b.test/x', true],
-    ['another scheme', 'https://a.test/x', 'http://a.test/x', true],
-    ['another port', 'https://a.test/x', 'https://a.test:8443/x', true],
-    ['an unparsable final URL', 'https://a.test/x', 'not a url', true],
-  ])('%s', (_label, requested, final, expected): void => {
-    expect(endedElsewhere(requested, final)).toBe(expected)
+    ['another host', 'https://cdn.example.test/thing'],
+    ['another port', 'https://api.example.test:8443/thing'],
+  ])(
+    'leaves every credential behind when redirected to %s',
+    async (_label, target): Promise<void> => {
+      const { client, seen } = clientRouting({ [START]: redirectTo(target) })
+
+      const res = await client.fetch(input())
+
+      expect(seen[1].url).toBe(target)
+      expect(seen[1].headers).toEqual({ accept: 'a/b' })
+      expect(res.crossOrigin).toBe(true)
+    },
+  )
+
+  it('does not give the credentials back when a chain returns to the origin', async (): Promise<void> => {
+    const away = 'https://cdn.example.test/hop'
+    const back = 'https://api.example.test/v2/other'
+    const { client, seen } = clientRouting({ [START]: redirectTo(away), [away]: redirectTo(back) })
+
+    const res = await client.fetch(input())
+
+    expect(seen.map((call) => call.url)).toEqual([START, away, back])
+    expect(seen[2].headers).toEqual({ accept: 'a/b' })
+    expect(res.crossOrigin).toBe(true)
+  })
+
+  it.each([
+    ['an internal address', 'https://169.254.169.254/latest/meta-data/', 'internal address'],
+    ['loopback', 'https://127.0.0.1:3002/metrics', 'internal address'],
+    ['localhost', 'https://localhost/metrics', 'internal address'],
+    ['plain http', 'http://api.example.test/v2/thing', 'https to http'],
+    ['another scheme', 'ftp://api.example.test/x', 'not http'],
+  ])(
+    'refuses a redirect to %s without requesting it',
+    async (_label, target, reason): Promise<void> => {
+      const { client, seen } = clientRouting({ [START]: redirectTo(target) })
+
+      await expect(client.fetch(input())).rejects.toThrow(
+        new RegExp(`Upstream redirect refused: .*${reason}`),
+      )
+      expect(seen).toHaveLength(1)
+    },
+  )
+
+  it('names neither the target nor a credential when it refuses', async (): Promise<void> => {
+    const target = 'http://169.254.169.254/?token=target-secret'
+    const { client } = clientRouting({ [START]: redirectTo(target) })
+
+    const error = await client.fetch(input()).catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(UpstreamException)
+    const text = JSON.stringify(error) + (error as Error).message
+    expect(text).not.toContain('169.254')
+    expect(text).not.toContain('target-secret')
+    expect(text).not.toContain('injected-key')
+  })
+
+  it('follows a redirect between internal hosts when it started on one', async (): Promise<void> => {
+    const start = 'http://127.0.0.1:4000/a'
+    const { client, seen } = clientRouting({ [start]: redirectTo('http://127.0.0.1:4001/b') })
+
+    const res = await client.fetch(input({ url: start, safeUrl: start }))
+
+    expect(seen).toHaveLength(2)
+    expect(res.status).toBe(200)
+  })
+
+  it('gives up on a redirect loop', async (): Promise<void> => {
+    const { client, seen } = clientRouting({ [START]: redirectTo(START) })
+
+    await expect(client.fetch(input())).rejects.toThrow(/too many redirects/)
+    expect(seen).toHaveLength(21)
+  })
+
+  it.each([
+    ['a 302 without a Location', 302, undefined],
+    ['a 300', 300, 'https://api.example.test/choice'],
+    ['a 304', 304, 'https://api.example.test/same'],
+  ])('returns %s as it is', async (_label, status, location): Promise<void> => {
+    const headers: Record<string, string> = location === undefined ? {} : { location }
+    const { client, seen } = clientRouting({
+      [START]: (): Response => new Response(null, { status, headers }),
+    })
+
+    const res = await client.fetch(input())
+
+    expect(res.status).toBe(status)
+    expect(seen).toHaveLength(1)
+  })
+})
+
+describe('UpstreamClient log lines', (): void => {
+  it('masks a configured secret that fetch quotes in its error', async (): Promise<void> => {
+    // What fetch throws for a header value holding a line break.
+    const secret = 'configured-secret-with\nline-break'
+    const previous = process.env.THEAUDIODB_API_KEY
+    process.env.THEAUDIODB_API_KEY = secret
+    const lines: string[] = []
+    const original = Logger.prototype.warn
+    Logger.prototype.warn = function (message: unknown): void {
+      lines.push(String(message))
+    }
+    const fetchFn = async (): Promise<Response> => {
+      throw new TypeError(`Headers.append: "${secret}" is an invalid header value.`)
+    }
+    try {
+      const client = new UpstreamClient(fetchFn as unknown as typeof fetch)
+
+      const error = await client.fetch(baseInput()).catch((caught: unknown) => caught)
+
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('Upstream fetch failed')
+      expect(lines[0]).not.toContain('configured-secret')
+      expect(lines[0]).not.toContain('line-break')
+      expect((error as Error).message).not.toContain('configured-secret')
+    } finally {
+      Logger.prototype.warn = original
+      if (previous === undefined) {
+        delete process.env.THEAUDIODB_API_KEY
+      } else {
+        process.env.THEAUDIODB_API_KEY = previous
+      }
+    }
+  })
+})
+
+describe('UpstreamClient download cap', (): void => {
+  /**
+   * A response whose body is released chunk by chunk by the test.
+   * @returns The response and a function sending one chunk of the given size.
+   */
+  function drip(): { response: Response; send: (bytes: number) => void; end: () => void } {
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const stream = new ReadableStream<Uint8Array>({
+      start(c): void {
+        controller = c
+      },
+    })
+    return {
+      response: new Response(stream, { status: 200 }),
+      send: (bytes: number): void => controller.enqueue(new Uint8Array(bytes)),
+      end: (): void => controller.close(),
+    }
+  }
+
+  const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
+  it('aborts the download that takes all downloads in progress over the cap', async (): Promise<void> => {
+    const first = drip()
+    const second = drip()
+    const queue = [first.response, second.response]
+    const client = new UpstreamClient(
+      (async (): Promise<Response> => queue.shift() as Response) as typeof fetch,
+    )
+    const limits = { maxBytes: 10_000, maxFetchBytes: 10_000, maxDownloadingBytes: 1_000 }
+
+    const a = client.fetch(baseInput(limits))
+    const b = client.fetch(baseInput(limits)).catch((caught: unknown) => caught)
+    await settle()
+    first.send(600)
+    await settle()
+    expect(client.downloadingBytes()).toBe(600)
+    second.send(600)
+    await settle()
+
+    const refused = await b
+    expect(refused).toBeInstanceOf(UpstreamException)
+    expect((refused as Error).message).toContain('memory limit')
+    // The refused download gave its bytes back; the first is unaffected.
+    expect(client.downloadingBytes()).toBe(600)
+    first.end()
+    expect((await a).body.length).toBe(600)
+    expect(client.downloadingBytes()).toBe(0)
+  })
+
+  it('gives the bytes back when a download fails', async (): Promise<void> => {
+    const one = drip()
+    const client = new UpstreamClient((async (): Promise<Response> => one.response) as typeof fetch)
+
+    const pending = client.fetch(baseInput({ maxFetchBytes: 100, maxDownloadingBytes: 10_000 }))
+    const failed = pending.catch((caught: unknown) => caught)
+    await settle()
+    one.send(80)
+    await settle()
+    expect(client.downloadingBytes()).toBe(80)
+    one.send(80)
+
+    expect(await failed).toBeInstanceOf(UpstreamException)
+    expect(client.downloadingBytes()).toBe(0)
+  })
+
+  it('has no cap when none is given', async (): Promise<void> => {
+    const client = clientReturning(Buffer.alloc(3000, 0x61))
+
+    const res = await client.fetch(baseInput({ maxFetchBytes: 4096 }))
+
+    expect(res.body.length).toBe(3000)
   })
 })
