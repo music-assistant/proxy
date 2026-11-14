@@ -82,7 +82,7 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 - `acoustid`: `/v2/lookup` only
 - `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
 - `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
-- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; `/v2/playlists/` joins only with `TIDAL_PLAYLISTS_ENABLED=true`, which is off by default. A live check on 2026-11-14 showed that an app token reads public playlists and their items; repeat it with the deployed app before switching it on
+- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; plus `/v2/playlists/` unless `TIDAL_PLAYLISTS_ENABLED=false` (a live check on 2026-11-14 showed that an app token reads public playlists and their items)
 
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
@@ -149,7 +149,7 @@ All configuration is provided via environment variables. [`.env.example`](.env.e
 - **Authentication:** `AUTH_ISSUER`, `AUTH_SIGNING_JWK` (required), `AUTH_VERIFICATION_JWKS` (rotation), `AUTH_TOKEN_TTL_SECONDS`, `IP_HASH_SALT` (required), `TRUST_PROXY`, and the per-address limits `REGISTER_LIMIT_PER_HOUR`, `REGISTER_LIMIT_PER_DAY`, `REGISTER_BLOCK_SECONDS`, `TOKEN_LIMIT_PER_HOUR`.
 - **Budget:** `BUDGET_POINTS_PER_MINUTE`, `BUDGET_BURST_POINTS`, `BUDGET_BURST_WINDOW_SECONDS`, `BUDGET_BLOCK_SECONDS`.
 - **Outbound:** User-Agent, timeout, download and storage caps.
-- **Provider credentials,** in three groups: six injected into upstream requests, four used only to mint the proxy's own Spotify and Tidal app tokens, and seven held but never sent anywhere. All are optional; leaving an injected or minting one unset takes that provider out of service (`404`). `TIDAL_PLAYLISTS_ENABLED` adds Tidal playlists.
+- **Provider credentials,** in three groups: six injected into upstream requests, four used only to mint the proxy's own Spotify and Tidal app tokens, and seven held but never sent anywhere. All are optional; leaving an injected or minting one unset takes that provider out of service (`404`). `TIDAL_PLAYLISTS_ENABLED=false` removes Tidal playlists. The Tidal minting pair may be the same client as MA's device-login pair.
 - **TTL overrides:** `TTL_FLOOR_<KEY>` sets a provider's default policy row.
 - **Build metadata:** `GIT_COMMIT`.
 

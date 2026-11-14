@@ -170,7 +170,7 @@ services:
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
       TIDAL_APP_CLIENT_ID: ${TIDAL_APP_CLIENT_ID:-}
       TIDAL_APP_CLIENT_SECRET: ${TIDAL_APP_CLIENT_SECRET:-}
-      TIDAL_PLAYLISTS_ENABLED: ${TIDAL_PLAYLISTS_ENABLED:-false}
+      TIDAL_PLAYLISTS_ENABLED: ${TIDAL_PLAYLISTS_ENABLED:-true}
       # Held, never injected, exchanged or vended. These are validated at startup
       # and registered for redaction so the values are recognized if they ever
       # surface in a log line, an exception or an upstream response body.

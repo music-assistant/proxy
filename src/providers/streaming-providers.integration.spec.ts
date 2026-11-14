@@ -149,7 +149,6 @@ describe('spotify and tidal through the proxy', (): void => {
     '/v1/spotify/v1/albums%5c..%5cme',
     '/v1/spotify/v1/albumsX/1',
     '/v1/spotify/v1/playlists/x/followers/contains',
-    '/v1/tidal/v2/playlists/x',
     '/v1/tidal/v2/userCollections/1',
     '/v1/tidal/v2/trackStatistics/1',
   ])(
@@ -616,26 +615,12 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
   })
 })
 
-describe('Tidal playlists with TIDAL_PLAYLISTS_ENABLED=true', (): void => {
+describe('Tidal playlists, on by default', (): void => {
   let app: INestApplication
   const upstream = new Upstream()
 
   beforeAll(async (): Promise<void> => {
-    ;({ app } = await createTestApp({
-      upstreamFetch: upstream.fetch,
-      overrides: (builder) =>
-        builder.overrideProvider(ProviderConfigService).useFactory({
-          factory: (config: ConfigService, secrets: CredentialRegistryService) =>
-            new ProviderConfigService(
-              {
-                get: <T>(name: string): T | undefined =>
-                  name === 'TIDAL_PLAYLISTS_ENABLED' ? ('true' as T) : config.get<T>(name),
-              } as ConfigService,
-              secrets,
-            ),
-          inject: [ConfigService, CredentialRegistryService],
-        }),
-    }))
+    ;({ app } = await createTestApp({ upstreamFetch: upstream.fetch }))
   })
 
   afterAll(async (): Promise<void> => {
@@ -653,5 +638,50 @@ describe('Tidal playlists with TIDAL_PLAYLISTS_ENABLED=true', (): void => {
         authorization: `Bearer ${app.get(MinterRegistry).current('tidal')}`,
       },
     ])
+  })
+})
+
+describe('Tidal playlists with TIDAL_PLAYLISTS_ENABLED=false', (): void => {
+  let app: INestApplication
+  const upstream = new Upstream()
+
+  beforeAll(async (): Promise<void> => {
+    ;({ app } = await createTestApp({
+      upstreamFetch: upstream.fetch,
+      overrides: (builder) =>
+        builder.overrideProvider(ProviderConfigService).useFactory({
+          factory: (config: ConfigService, secrets: CredentialRegistryService) =>
+            new ProviderConfigService(
+              {
+                get: <T>(name: string): T | undefined =>
+                  name === 'TIDAL_PLAYLISTS_ENABLED' ? ('false' as T) : config.get<T>(name),
+              } as ConfigService,
+              secrets,
+            ),
+          inject: [ConfigService, CredentialRegistryService],
+        }),
+    }))
+  })
+
+  afterAll(async (): Promise<void> => {
+    if (app) await app.close()
+  })
+
+  it('refuses a playlist exactly like an unknown provider, before any fetch', async (): Promise<void> => {
+    const refused = await authedRequest(app).get('/v1/tidal/v2/playlists/0b6c2a3f?countryCode=US')
+    const unknown = await authedRequest(app).get('/v1/evilhost/whatever')
+
+    expect(refused.status).toBe(404)
+    expect(refused.text).toBe(unknown.text)
+    for (const header of ['content-type', 'cache-control', 'content-length']) {
+      expect(refused.headers[header]).toBe(unknown.headers[header])
+    }
+    expect(upstream.calls).toEqual([])
+  })
+
+  it('still serves the tidal catalog', async (): Promise<void> => {
+    const res = await authedRequest(app).get('/v1/tidal/v2/albums/251380836?countryCode=US')
+
+    expect(res.status).toBe(200)
   })
 })

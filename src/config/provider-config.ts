@@ -194,8 +194,9 @@ export class ProviderConfigService {
       return undefined
     }
 
-    // Tidal playlists join the allowlist only once a live call has shown that
-    // an app token reads them; off, the path is refused like any other.
+    // Tidal playlists are on the allowlist unless the deployment switches them
+    // off (the schema defaults the switch to on); off, the path is refused like
+    // any other.
     const definition =
       key === 'tidal' && this.configService.get<string>('TIDAL_PLAYLISTS_ENABLED') === 'true'
         ? (this.tidalWithPlaylists ??= withTidalPlaylists(PROVIDERS.tidal))

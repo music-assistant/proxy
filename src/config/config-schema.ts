@@ -193,10 +193,11 @@ export class EnvironmentVariables {
   @Matches(POSITIVE_INTEGER, { message: 'BUDGET_BLOCK_SECONDS must be a positive integer' })
   BUDGET_BLOCK_SECONDS: string = '600'
 
-  // Tidal public playlists are proxied only once a live call has shown that an
-  // app token can read them; a user token is never proxied as a fallback.
+  // Tidal public playlists are proxied because a live call (2026-11-14) showed
+  // that an app token reads them. `false` takes them out again; a user token is
+  // never proxied as a fallback.
   @IsIn(['true', 'false'], { message: 'TIDAL_PLAYLISTS_ENABLED must be one of: true, false' })
-  TIDAL_PLAYLISTS_ENABLED: string = 'false'
+  TIDAL_PLAYLISTS_ENABLED: string = 'true'
 
   // User agent sent to upstream providers
   @IsString()
