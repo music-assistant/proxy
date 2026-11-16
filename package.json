@@ -45,7 +45,7 @@
     "nestjs-pino": "^5.0.0",
     "pg": "8.23.1",
     "pino-http": "^11.0.0",
-    "rate-limiter-flexible": "11.3.0",
+    "rate-limiter-flexible": "11.4.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"
   },
