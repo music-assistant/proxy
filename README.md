@@ -84,6 +84,8 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 - `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
 - `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; plus `/v2/playlists/` unless `TIDAL_PLAYLISTS_ENABLED=false` (a live check on 2026-11-14 showed that an app token reads public playlists and their items)
 
+Two anonymous providers are limited too, because their hosts also serve audio files and the proxy never fetches or stores audio: `archive` serves `/advancedsearch.php` and `/metadata/` only, and `phishin` serves `/api/v2/` only.
+
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
 ### Operational caveats
