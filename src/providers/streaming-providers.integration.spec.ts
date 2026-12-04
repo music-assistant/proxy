@@ -639,6 +639,19 @@ describe('Tidal playlists, on by default', (): void => {
       },
     ])
   })
+
+  it('serves the collection form on the playlist row, but not a neighbouring path', async (): Promise<void> => {
+    upstream.calls.length = 0
+    const res = await authedRequest(app).get(
+      '/v1/tidal/v2/playlists?countryCode=US&filter[id]=0b6c2a3f',
+    )
+    const neighbour = await authedRequest(app).get('/v1/tidal/v2/playlistsX?countryCode=US')
+
+    expect(res.status).toBe(200)
+    expect(res.headers['cache-control']).toBe('private, max-age=3600')
+    expect(neighbour.status).toBe(404)
+    expect(upstream.calls.map((call) => new URL(call.url).pathname)).toEqual(['/v2/playlists'])
+  })
 })
 
 describe('Tidal playlists with TIDAL_PLAYLISTS_ENABLED=false', (): void => {

@@ -300,6 +300,7 @@ describe('spotify and tidal', (): void => {
 
   it.each([
     '/v2/playlists/0b6c2a3f',
+    '/v2/playlists',
     '/v2/userCollections/1',
     '/v2/searchResultsX',
     '/v2/searchHistory',
@@ -316,6 +317,14 @@ describe('spotify and tidal', (): void => {
     expect(resolvePolicy(withPlaylists.policies, '/v2/playlists/0b6c2a3f', '').id).toBe(
       'tidal.playlist',
     )
+    // The collection form, as for albums and tracks, at a segment boundary.
+    expect(served(withPlaylists, '/v2/playlists')).toBe(true)
+    expect(served(withPlaylists, '/v2/playlists/')).toBe(true)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlists', 'filter[id]=0b6c2a3f').id).toBe(
+      'tidal.playlist',
+    )
+    expect(served(withPlaylists, '/v2/playlistsX')).toBe(false)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlistsX', '').id).toBe('tidal.catalog')
     // Still the last row, and the shared registry is untouched.
     expect(withPlaylists.policies.slice(-1)[0]).toBe(PROVIDERS.tidal.policies.slice(-1)[0])
     expect(withPlaylists.policies.slice(-1)[0]?.match).toBeUndefined()
