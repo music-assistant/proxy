@@ -1639,11 +1639,11 @@ describe('Proxy integration', (): void => {
   it.each([
     // `/V1` does not route at all (404); an encoded provider segment is a
     // malformed request URL (400). Pinned, so one cannot turn into the other.
-    ['a second marker in the query', '/V1/archive/x?/v1/archive/download/item/file.iso', 404],
-    ['a second marker in the path', '/V1/archive/x/v1/archive/download/item/file.iso', 404],
+    ['a second marker in the query', '/V1/archive/x?/v1/archive/metadata/item', 404],
+    ['a second marker in the path', '/V1/archive/x/v1/archive/metadata/item', 404],
     [
       'an encoded provider and a second marker',
-      '/v1/arch%69ve/x?y=/v1/archive/download/item/f',
+      '/v1/arch%69ve/x?y=/v1/archive/metadata/item',
       400,
     ],
   ])(
