@@ -219,7 +219,7 @@ A request served from the cache never fails because the provider is down: see `S
 
 | Header | Value |
 | --- | --- |
-| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now. `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |
+| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now, or a `429` answered without a fetch while the provider cools down (also for a `Range` request). `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |
 | `Cache-Control` | Stored answers: `private, max-age=<seconds the entry is fresh in total>`. Everything else: `no-store`. Never the provider's own header. |
 | `Age` | On `HIT` and `STALE`: seconds since the entry was stored. On a `STALE` answer it is larger than `max-age`. Also on a Spotify playlist page `MISS` whose freshness is vouched for by an older cached snapshot. |
 | `Vary` | `Accept, Accept-Language` on stored answers |
