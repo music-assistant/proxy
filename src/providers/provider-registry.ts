@@ -147,6 +147,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     // the files themselves (`/download/`, `/serve/`): audio is never fetched or
     // stored through this proxy.
     allowedPathPrefixes: ['/advancedsearch.php', '/metadata/'],
+    // The search is one script: nothing below it is served.
+    deniedPathPrefixes: ['/advancedsearch.php/'],
   },
   phishin: {
     key: 'phishin',

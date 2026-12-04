@@ -222,6 +222,7 @@ describe('isPathAllowed', (): void => {
     expect(isPathAllowed(PROVIDERS.archive, '/serve/gd1977/gd77-05-08d1t01.flac')).toBe(false)
     expect(isPathAllowed(PROVIDERS.archive, '/details/gd1977-05-08.sbd.miller')).toBe(false)
     expect(isPathAllowed(PROVIDERS.archive, '/advancedsearch.phpX')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.archive, '/advancedsearch.php/anything')).toBe(false)
     expect(isPathAllowed(PROVIDERS.phishin, '/api/v2/shows/1997-11-22')).toBe(true)
     expect(isPathAllowed(PROVIDERS.phishin, '/api/v2/search/tweezer')).toBe(true)
     expect(isPathAllowed(PROVIDERS.phishin, '/blob/v4wjm3bxxd7mntc7ccs4f9gh8ymg.mp3')).toBe(false)
