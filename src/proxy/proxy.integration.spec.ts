@@ -9,6 +9,7 @@ import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { CachedEntry } from './proxy.models.js'
+import { ProxyService } from './proxy.service.js'
 import { FetchFn } from './upstream-client.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 
@@ -177,6 +178,8 @@ describe('Proxy integration', (): void => {
   beforeEach(async (): Promise<void> => {
     await redis.flushall()
     upstream.reset()
+    // Cool-downs are per provider and outlive a test; start each one without.
+    ;(app.get(ProxyService) as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
   })
 
   const json = (value: unknown): MockReply => ({
@@ -423,7 +426,7 @@ describe('Proxy integration', (): void => {
     expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
 
-  it('g2. passes through 429 with Retry-After and does NOT cache it (upstream hit twice)', async (): Promise<void> => {
+  it('g2. passes through 429 with Retry-After and does NOT cache it, then rests the upstream', async (): Promise<void> => {
     upstream.on(
       (u): boolean => u.hostname === 'lrclib.net',
       (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '30' } }),
@@ -437,9 +440,12 @@ describe('Proxy integration', (): void => {
     const second = await api().get('/v1/lrclib/api/get?artist=ratelimited')
     expect(second.status).toBe(429)
     expect(second.headers['x-cache']).toBe('MISS')
+    expect(second.headers['retry-after']).toBeDefined()
 
-    // 429 is never cached: upstream was hit on both requests.
-    expect(upstream.countForHost('lrclib.net')).toBe(2)
+    // 429 is never cached, and during the cool-down it started the upstream is
+    // not asked again.
+    expect(await redis.keys('mapx:*')).toHaveLength(0)
+    expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
 
   it('h1. HEAD shares the GET cache (GET populates, HEAD hits, empty body, content-length set)', async (): Promise<void> => {

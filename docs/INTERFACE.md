@@ -209,7 +209,7 @@ On `/v1/**`:
 | `401` + `WWW-Authenticate: Bearer error="invalid_token"` | The proxy token is expired, badly signed or unknown | | `POST /token` once and retry. If `/token` answers `invalid_client` "not registered", `POST /register` first. |
 | `404` `{"statusCode":404,"message":"Unknown provider",...}` | Unknown provider, provider not configured on this deployment, path not on the provider's allowlist, or `Range` to a credentialed provider | Always the same bytes | Treat as "not available through the proxy". Call the provider directly if MA can. |
 | `429` + `Retry-After` | This client's [budget](#budget) is exhausted | `{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}` | Wait `Retry-After` seconds. Hits are still served while waiting, and a cached stale copy is returned instead of a `429` when there is one. |
-| `429` from upstream | The provider rate-limited the proxy and no stale copy was held | As other upstream errors; for a credentialed provider `Retry-After` is dropped too | Back off |
+| `429` from upstream | The provider rate-limited the proxy and no stale copy was held, or the provider is still cooling down after such a `429` (then the proxy answers without asking it, and does not charge) | As other upstream errors; `{"error":"Upstream request failed"}` during a cool-down. For a credentialed provider `Retry-After` is dropped too; for an anonymous one a cool-down answer carries the time left | Back off |
 | `502` | Timeout, network error, oversized answer, or the proxy's own credential for that provider failed (upstream `401`/`403`, no valid minted token) | Always the same bytes: `{"error":"Upstream request failed"}` | Retry later. Not the client's fault. |
 | `503` + `Retry-After: 1` | Rare: every fetch this request waited on was started by a client whose budget was refused | `{"error":"Not served; retry"}` | Retry after `Retry-After` |
 
@@ -238,6 +238,7 @@ Each client has a budget of points. What is charged is **leading a provider fetc
 | Joined another request's in-flight fetch | 0 |
 | `STALE` served without a fetch: this client's budget is exhausted, or the provider is cooling down after a `429` | 0 |
 | No fetch could be made: the proxy holds no token for the provider right now (answered `502`, or `STALE`) | 0 |
+| No fetch was made: the provider is cooling down after a `429` and no stale copy is held (answered `429`) | 0 |
 | Led a fetch: `MISS`, `BYPASS`, and also a `STALE` served because that fetch failed | The provider's miss cost (see [Providers and paths](#providers-and-paths)) × the ramp multiplier |
 
 Two less obvious cases are charged too: a Spotify playlist page whose snapshot lookup this request led (the lookup is the fetch; the page itself may then be a `HIT`), and, rarely, a request whose entry another worker stored while it was being charged (answered `HIT`, not refunded).

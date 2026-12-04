@@ -211,8 +211,8 @@ export class ProxyService {
   now: () => number = (): number => Date.now()
 
   /**
-   * Per provider, until when (epoch ms) a stale fallback is served without
-   * asking the upstream, after it answered 429 with Retry-After. Process memory.
+   * Per provider, until when (epoch ms) the upstream is not asked, after it
+   * answered 429 with Retry-After. Process memory.
    */
   private readonly coolUntil = new Map<string, number>()
 
@@ -518,9 +518,12 @@ export class ProxyService {
     // request goes on as a miss and keeps it, to answer with if the upstream
     // fails or the caller cannot pay.
     const stale = cached ?? undefined
-    if (stale !== undefined && this.coolingDown(request.provider)) {
-      // The upstream asked us to back off; a stale answer costs it nothing.
-      return this.serveStale(stale, request, 'cool-down')
+    if (this.coolingDown(request.provider)) {
+      // The upstream asked us to back off; a stale answer costs it nothing, and
+      // without one the request is not sent at all.
+      return stale !== undefined
+        ? this.serveStale(stale, request, 'cool-down')
+        : this.coolDownRefusal(resolved, request)
     }
 
     // HEAD gets its own coalescing slot even though it shares the cache key: a
@@ -721,6 +724,9 @@ export class ProxyService {
       throw new NotFoundException(REFUSED_MESSAGE)
     }
 
+    if (this.coolingDown(request.provider)) {
+      return this.coolDownRefusal(resolved, request)
+    }
     // Every bypass reaches the upstream, so every one is charged, before the fetch.
     await this.budget.charge(request.client, request.policy.missCost, request.provider)
     this.metrics.bypass(request.provider)
@@ -1487,6 +1493,34 @@ export class ProxyService {
   private coolingDown(provider: string): boolean {
     const until = this.coolUntil.get(provider)
     return until !== undefined && until > this.now()
+  }
+
+  /**
+   * The answer to a request that would need an upstream fetch while its
+   * provider cools down: a 429 shaped like the one the upstream gave, with the
+   * generic body. Nothing is fetched and nothing is charged.
+   *
+   * An anonymous provider's own Retry-After is relayed on a 429, so it gets the
+   * remaining cool-down as Retry-After. A credentialed provider gets none, as
+   * on the upstream 429 path: it would report the state of OUR key.
+   * @param resolved - The resolved provider.
+   * @param request - The guarded request.
+   * @returns The 429 MISS; never cached.
+   */
+  private coolDownRefusal(resolved: ResolvedProvider, request: GuardedRequest): ProxyResult {
+    this.logger.debug(`COOL   ${request.provider} ${request.method} ${request.safePath}`)
+    const headers: Record<string, string> = { ...GENERIC_ERROR_HEADERS }
+    if (!this.hasCredentials(resolved)) {
+      const untilMs = this.coolUntil.get(request.provider) ?? this.now()
+      headers['retry-after'] = String(Math.max(1, Math.ceil((untilMs - this.now()) / 1000)))
+    }
+    return {
+      status: 429,
+      headers,
+      body: Buffer.from(GENERIC_ERROR_BODY),
+      cache: 'MISS',
+      ageSec: 0,
+    }
   }
 
   /**
