@@ -682,12 +682,17 @@ describe('Tidal playlists with TIDAL_PLAYLISTS_ENABLED=false', (): void => {
 
   it('refuses a playlist exactly like an unknown provider, before any fetch', async (): Promise<void> => {
     const refused = await authedRequest(app).get('/v1/tidal/v2/playlists/0b6c2a3f?countryCode=US')
+    const collection = await authedRequest(app).get(
+      '/v1/tidal/v2/playlists?countryCode=US&filter[id]=0b6c2a3f',
+    )
     const unknown = await authedRequest(app).get('/v1/evilhost/whatever')
 
-    expect(refused.status).toBe(404)
-    expect(refused.text).toBe(unknown.text)
-    for (const header of ['content-type', 'cache-control', 'content-length']) {
-      expect(refused.headers[header]).toBe(unknown.headers[header])
+    for (const res of [refused, collection]) {
+      expect(res.status).toBe(404)
+      expect(res.text).toBe(unknown.text)
+      for (const header of ['content-type', 'cache-control', 'content-length']) {
+        expect(res.headers[header]).toBe(unknown.headers[header])
+      }
     }
     expect(upstream.calls).toEqual([])
   })
