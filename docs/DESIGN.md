@@ -74,7 +74,7 @@ Two routes sit beside it and are not proxied: `POST /register` and `POST /token`
 | `fanarttv`      | https://webservice.fanart.tv       | 30d         | `api_key` query         | `/v3/`                      | HTTPS; Music Assistant itself calls this host over HTTP |
 | `lrclib`        | https://lrclib.net                 | 14d         | none                    | none                        |                                                        |
 | `tunein`        | https://opml.radiotime.com         | 1h          | none                    | none                        | OPML directory                                         |
-| `radioparadise` | https://api.radioparadise.com      | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
+| `radioparadise` | https://api.radioparadise.com      | 7d          | none                    | none                        | Upstream marks responses uncacheable; the rows override it (`fixed`). Now-playing (`/api/play`, `/api/now_playing`) is kept 30 s |
 | `itunes`        | https://itunes.apple.com           | 30d         | none                    | none                        | Anonymous search/lookup; unrelated to `applemusic`     |
 | `archive`       | https://archive.org                | 7d          | none                    | none                        | Large binaries; the row overrides the upstream's `no-store` (`fixed`) |
 | `phishin`       | https://phish.in                   | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
@@ -274,7 +274,7 @@ For `floor` rows, the original rule still applies:
 
 ### Starting policy rows (M1)
 
-Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for everything else.
+Stale windows follow one rule: 1 hour for search and playlist rows, none for live data (Radio Paradise now-playing, which is wrong once it is past), 7 days for everything else.
 
 | Provider · resource | TTL | Mode | Cost | Negative | Stale |
 | --- | --- | --- | --- | --- | --- |
@@ -287,6 +287,7 @@ Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for e
 | applemusic · catalog by id | 24 h | **fixed** | 2 | 1 h | 7 d |
 | applemusic · search | 6 h | **fixed** | 2 | 10 min | 1 h |
 | applemusic · `filter[isrc]` / `filter[upc]` on `songs`, `albums`, `music-videos` | 7 d | **fixed** | 2 | 10 min | 7 d |
+| radioparadise · now-playing `/api/play`, `/api/now_playing` | 30 s | **fixed** | 1 | provider error TTL | none |
 | phishin, archive, radioparadise · default | provider default | **fixed** | 1 | provider error TTL | 7 d |
 | lrclib, tunein, itunes, radiobrowser, qobuz · default | provider default | floor | 1 | provider error TTL | 7 d |
 | spotify · search with `isrc:`/`upc:` | 7 d | fixed | 2 | 10 min | 1 h |

@@ -135,6 +135,12 @@ describe('the shipped policy tables', (): void => {
     ['lastfm', '/2.0/', 'method=chart.getTopArtists&method=artist.getInfo', 'lastfm.default'],
     ['lastfm', '/2.0/', 'method=artist.getInfo&method=chart.getTopArtists', 'lastfm.lists'],
     ['acoustid', '/v2/lookup', 'meta=recordings', 'acoustid.default'],
+    ['radioparadise', '/api/play', 'bitrate=4&chan=0&info=true', 'radioparadise.live'],
+    ['radioparadise', '/api/now_playing', 'chan=0', 'radioparadise.live'],
+    ['radioparadise', '/api/now_playing/', 'chan=0', 'radioparadise.live'],
+    // Only those two paths are live; a neighbour keeps the default row.
+    ['radioparadise', '/api/playlist', '', 'radioparadise.default'],
+    ['radioparadise', '/api/play/x', '', 'radioparadise.default'],
   ] as const)('resolves %s %s?%s to %s', (provider, path, query, expected): void => {
     expect(rowFor(provider, path, query)).toBe(expected)
   })
@@ -143,6 +149,11 @@ describe('the shipped policy tables', (): void => {
     for (const key of ['applemusic', 'phishin', 'archive', 'radioparadise'] as const) {
       expect(PROVIDERS[key].policies.every((row) => row.mode === 'fixed')).toBe(true)
     }
+  })
+
+  it('keeps Radio Paradise live data for half a minute and never serves it stale', (): void => {
+    const live = PROVIDERS.radioparadise.policies.find((row) => row.id === 'radioparadise.live')
+    expect([live?.ttlSec, live?.mode, staleWindowOf(live as PolicyRow)]).toEqual([30, 'fixed', 0])
   })
 
   it('keeps AcoustID for 90 days, beyond the usual cap', (): void => {

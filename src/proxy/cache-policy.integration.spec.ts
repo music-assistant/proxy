@@ -472,6 +472,19 @@ describe('cache policy through the proxy', (): void => {
       expect(ttl).toBeLessThanOrEqual(DAY + HOUR)
     })
 
+    it('keeps Radio Paradise now-playing half a minute, with no stale window', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"v":1}', headers: { 'cache-control': 'no-cache' } })
+
+      const miss = await api().get('/v1/radioparadise/api/now_playing?chan=0')
+
+      expect(miss.headers['cache-control']).toBe('private, max-age=30')
+      const [key] = await redis.keys('mapx:v3:*')
+      // The hard expiry is the freshness itself: nothing is kept to serve stale.
+      const ttl = await redis.ttl(key)
+      expect(ttl).toBeGreaterThan(25)
+      expect(ttl).toBeLessThanOrEqual(30)
+    })
+
     it('answers a HEAD from a stale entry like a hit, with its length', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)
