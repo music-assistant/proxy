@@ -1641,11 +1641,7 @@ describe('Proxy integration', (): void => {
     // malformed request URL (400). Pinned, so one cannot turn into the other.
     ['a second marker in the query', '/V1/archive/x?/v1/archive/metadata/item', 404],
     ['a second marker in the path', '/V1/archive/x/v1/archive/metadata/item', 404],
-    [
-      'an encoded provider and a second marker',
-      '/v1/arch%69ve/x?y=/v1/archive/metadata/item',
-      400,
-    ],
+    ['an encoded provider and a second marker', '/v1/arch%69ve/x?y=/v1/archive/metadata/item', 400],
   ])(
     'M1 (unanchored marker): never takes the upstream path from %s',
     async (_label: string, target: string, status: number): Promise<void> => {
