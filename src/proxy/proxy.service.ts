@@ -1508,6 +1508,7 @@ export class ProxyService {
    * @returns The 429 MISS; never cached.
    */
   private coolDownRefusal(resolved: ResolvedProvider, request: GuardedRequest): ProxyResult {
+    this.metrics.coolDownRefused(request.provider)
     this.logger.debug(`COOL   ${request.provider} ${request.method} ${request.safePath}`)
     const headers: Record<string, string> = { ...GENERIC_ERROR_HEADERS }
     if (!this.hasCredentials(resolved)) {

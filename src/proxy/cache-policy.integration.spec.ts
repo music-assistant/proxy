@@ -95,6 +95,12 @@ describe('cache policy through the proxy', (): void => {
         providers: Record<string, { budgetPointsCharged?: number } | undefined>
       }
     ).providers[provider]?.budgetPointsCharged ?? 0
+  const coolDownRefused = (provider: string): number =>
+    (
+      app.get(MetricsService).snapshot() as {
+        providers: Record<string, { coolDownRefused?: number } | undefined>
+      }
+    ).providers[provider]?.coolDownRefused ?? 0
   const stale = (): number =>
     (app.get(MetricsService).snapshot() as { totals: { cacheStale: number } }).totals.cacheStale
 
@@ -329,6 +335,7 @@ describe('cache policy through the proxy', (): void => {
       const first = await api().get(lrclib())
       upstream.answer({ status: 200, body: '{"v":2}' })
       const before = charged('lrclib')
+      const refusedBefore = coolDownRefused('lrclib')
 
       advance(30)
       const cooling = await api().get(lrclib())
@@ -345,6 +352,7 @@ describe('cache policy through the proxy', (): void => {
       // An anonymous provider's Retry-After is relayed, so the time left is too.
       expect(cooling.headers['retry-after']).toBe('90')
       expect(askedWhileCooling).toBe(0)
+      expect(coolDownRefused('lrclib')).toBe(refusedBefore + 1)
       expect(after.status).toBe(200)
       expect(after.headers['x-cache']).toBe('MISS')
       expect(charged('lrclib')).toBe(before + 1)
