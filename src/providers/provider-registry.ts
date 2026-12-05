@@ -30,6 +30,12 @@ export const SPOTIFY_PLAYLIST_PAGE_PATH = /^\/v1\/playlists\/([^/]+)\/(?:tracks|
  */
 const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|images))?\/?$/i
 
+/**
+ * Apple's `views` parameter adds lists to an album or artist (similar artists,
+ * other versions), which change; such a request keeps the default row.
+ */
+const APPLE_WITHOUT_VIEWS = (q: URLSearchParams): boolean => !q.has('views')
+
 /** The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on. */
 export const TIDAL_PLAYLIST_PREFIX = '/v2/playlists/'
 
@@ -185,6 +191,47 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         missCost: 2,
         staleWindowSec: HOUR,
       },
+      // An album's details and track listing, a song and an artist barely change
+      // once published; an artist's release list and top songs stay on the default.
+      {
+        id: 'applemusic.album',
+        match: {
+          pathPattern: /^\/v1\/catalog\/[^/]+\/albums(?:\/[^/]+(?:\/tracks)?)?\/?$/i,
+          query: APPLE_WITHOUT_VIEWS,
+        },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.song',
+        match: { pathPattern: /^\/v1\/catalog\/[^/]+\/songs(?:\/[^/]+)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.artist',
+        match: {
+          pathPattern: /^\/v1\/catalog\/[^/]+\/artists(?:\/[^/]+)?\/?$/i,
+          query: APPLE_WITHOUT_VIEWS,
+        },
+        ttlSec: 14 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.playlist',
+        match: { pathPattern: /^\/v1\/catalog\/[^/]+\/playlists(?:\/|$)/i },
+        ttlSec: HOUR,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
       {
         id: 'applemusic.default',
         ttlSec: 24 * HOUR,
@@ -311,7 +358,7 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         // the user's own token.
         id: 'spotify.playlist.head',
         match: { pathPattern: /^\/v1\/playlists\/[^/]+\/?$/i },
-        ttlSec: 10 * MINUTE,
+        ttlSec: 30 * MINUTE,
         mode: 'fixed',
         negativeTtlSec: HOUR,
         missCost: 2,
@@ -322,12 +369,38 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         // page can be kept a day and still change the moment the playlist does.
         id: 'spotify.playlist.page',
         match: { pathPattern: SPOTIFY_PLAYLIST_PAGE_PATH },
-        ttlSec: 10 * MINUTE,
+        ttlSec: 30 * MINUTE,
         snapshotKeyedTtlSec: DAY,
         mode: 'fixed',
         negativeTtlSec: HOUR,
         missCost: 2,
         staleWindowSec: HOUR,
+      },
+      // An album's details and track listing, a track and an artist barely change
+      // once published; an artist's release list and top tracks stay on the default.
+      {
+        id: 'spotify.album',
+        match: { pathPattern: /^\/v1\/albums(?:\/[^/]+(?:\/tracks)?)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'spotify.track',
+        match: { pathPattern: /^\/v1\/tracks(?:\/[^/]+)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'spotify.artist',
+        match: { pathPattern: /^\/v1\/artists(?:\/[^/]+)?\/?$/i },
+        ttlSec: 14 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
       },
       {
         id: 'spotify.catalog',
@@ -375,6 +448,33 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         ttlSec: 7 * DAY,
         mode: 'fixed',
         negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+      },
+      // An album and its items, a track and an artist barely change once
+      // published. Only single resources: an artist's albums and tracks, and the
+      // filtered collections, stay on the default.
+      {
+        id: 'tidal.album',
+        match: { pathPattern: /^\/v2\/albums\/[^/]+(?:\/relationships\/items)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'tidal.track',
+        match: { pathPattern: /^\/v2\/tracks\/[^/]+\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'tidal.artist',
+        match: { pathPattern: /^\/v2\/artists\/[^/]+\/?$/i },
+        ttlSec: 14 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
         missCost: 2,
       },
       {

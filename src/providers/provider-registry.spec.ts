@@ -330,7 +330,7 @@ describe('spotify and tidal', (): void => {
     // The last q wins, as it does for Spotify.
     ['spotify', '/v1/search', 'q=isrc:USUM71703861&q=radiohead', 'spotify.search'],
     // The code filter buys the week only on search.
-    ['spotify', '/v1/albums/x', 'q=isrc:USUM71703861', 'spotify.catalog'],
+    ['spotify', '/v1/albums/x', 'q=isrc:USUM71703861', 'spotify.album'],
     ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M', '', 'spotify.playlist.head'],
     [
       'spotify',
@@ -346,8 +346,15 @@ describe('spotify and tidal', (): void => {
     ],
     ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items', '', 'spotify.playlist.page'],
     ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/images', '', 'spotify.catalog'],
-    ['spotify', '/v1/albums/4aawyAB9vmqN3uQ7FjRGTy', '', 'spotify.catalog'],
+    ['spotify', '/v1/albums/4aawyAB9vmqN3uQ7FjRGTy', '', 'spotify.album'],
+    ['spotify', '/v1/albums/4aawyAB9vmqN3uQ7FjRGTy/tracks', 'limit=50&offset=50', 'spotify.album'],
+    ['spotify', '/v1/albums', 'ids=4aawyAB9vmqN3uQ7FjRGTy,1A2GTWGtFfWp7KSQTwWOyo', 'spotify.album'],
+    ['spotify', '/v1/tracks/11dFghVXANMlKmJXsNCbNl', '', 'spotify.track'],
+    ['spotify', '/v1/artists/0OdUWJ0sBjDrqHygGUXeCF', '', 'spotify.artist'],
+    // What changes with a new release keeps the default.
     ['spotify', '/v1/artists/x/albums', 'limit=50', 'spotify.catalog'],
+    ['spotify', '/v1/artists/x/top-tracks', '', 'spotify.catalog'],
+    ['spotify', '/v1/artists/x/related-artists', '', 'spotify.catalog'],
     ['tidal', '/v2/searchResults', 'countryCode=US&filter[query]=radiohead', 'tidal.search'],
     ['tidal', '/v2/searchResults/', 'countryCode=US&filter[query]=radiohead', 'tidal.search'],
     [
@@ -363,7 +370,15 @@ describe('spotify and tidal', (): void => {
     ['tidal', '/v2/albums', 'countryCode=US&filter[barcodeId]=00602547924223', 'tidal.lookup.code'],
     // A code filter on any other path does not buy the week.
     ['tidal', '/v2/artists', 'filter[isrc]=USUM71703861', 'tidal.catalog'],
-    ['tidal', '/v2/albums/251380836', 'countryCode=US&include=items', 'tidal.catalog'],
+    ['tidal', '/v2/albums/251380836', 'countryCode=US&include=items', 'tidal.album'],
+    ['tidal', '/v2/albums/251380836/relationships/items', 'countryCode=US', 'tidal.album'],
+    ['tidal', '/v2/tracks/77646168', 'countryCode=US&include=artists', 'tidal.track'],
+    ['tidal', '/v2/artists/1566', 'countryCode=US&include=profileArt', 'tidal.artist'],
+    // An artist's releases and tracks, similar items and filtered collections keep the default.
+    ['tidal', '/v2/artists/1566/relationships/albums', 'countryCode=US', 'tidal.catalog'],
+    ['tidal', '/v2/artists/1566/relationships/tracks', 'countryCode=US', 'tidal.catalog'],
+    ['tidal', '/v2/tracks/77646168/relationships/similarTracks', '', 'tidal.catalog'],
+    ['tidal', '/v2/albums', 'countryCode=US&filter[id]=251380836', 'tidal.catalog'],
   ])('resolves %s %s?%s to %s', (provider, path, query, expected): void => {
     const definition = PROVIDERS[provider as ProviderKey]
     expect(resolvePolicy(definition.policies, path, query).id).toBe(expected)
@@ -382,11 +397,17 @@ describe('spotify and tidal', (): void => {
     expect(rows).toEqual([
       ['spotify.search.code', 7 * 24 * h, 'fixed', 2, 600, h],
       ['spotify.search', 6 * h, 'fixed', 2, 600, h],
-      ['spotify.playlist.head', 600, 'fixed', 2, h, h],
-      ['spotify.playlist.page', 600, 'fixed', 2, h, h],
+      ['spotify.playlist.head', h / 2, 'fixed', 2, h, h],
+      ['spotify.playlist.page', h / 2, 'fixed', 2, h, h],
+      ['spotify.album', 30 * 24 * h, 'fixed', 2, h, 7 * 24 * h],
+      ['spotify.track', 30 * 24 * h, 'fixed', 2, h, 7 * 24 * h],
+      ['spotify.artist', 14 * 24 * h, 'fixed', 2, h, 7 * 24 * h],
       ['spotify.catalog', 6 * h, 'fixed', 2, h, 7 * 24 * h],
       ['tidal.search', 6 * h, 'fixed', 2, 600, h],
       ['tidal.lookup.code', 7 * 24 * h, 'fixed', 2, 600, 7 * 24 * h],
+      ['tidal.album', 30 * 24 * h, 'fixed', 2, h, 7 * 24 * h],
+      ['tidal.track', 30 * 24 * h, 'fixed', 2, h, 7 * 24 * h],
+      ['tidal.artist', 14 * 24 * h, 'fixed', 2, h, 7 * 24 * h],
       ['tidal.catalog', 24 * h, 'fixed', 2, h, 7 * 24 * h],
     ])
     expect([
@@ -413,6 +434,7 @@ describe('spotify and tidal', (): void => {
 
     const oneHour = [...windows].filter(([, window]) => window === hour).map(([id]) => id)
     expect(oneHour.sort()).toEqual([
+      'applemusic.playlist',
       'applemusic.search',
       'spotify.playlist.head',
       'spotify.playlist.page',
@@ -423,7 +445,7 @@ describe('spotify and tidal', (): void => {
       'tidal.search',
     ])
     const others = [...windows].filter(([, window]) => window !== hour)
-    expect(others.length).toBe(18)
+    expect(others.length).toBe(27)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }

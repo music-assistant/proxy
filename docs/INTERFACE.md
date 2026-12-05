@@ -226,7 +226,7 @@ A request served from the cache never fails because the provider is down: see `S
 
 A client cache may reuse a stored answer while `Age` is below `max-age`. Freshness per provider is listed in the [README](../README.md#provider-allowlist-v1) and in "TTL Policy" in [DESIGN.md](DESIGN.md). Not-found answers (`404`/`410`) are cached too, for between a minute and a week depending on the endpoint (an hour for most catalog lookups, 10 minutes for searches). Other errors are not stored.
 
-Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 10 minutes, so a changed playlist shows up within 10 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=600`.
+Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 30 minutes, so a changed playlist shows up within 30 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=1800`.
 
 ## Budget
 

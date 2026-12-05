@@ -275,6 +275,9 @@ describe('ProviderConfigService', (): void => {
         expect(resolved?.policies.map((row) => row.id)).toEqual([
           'tidal.search',
           'tidal.lookup.code',
+          'tidal.album',
+          'tidal.track',
+          'tidal.artist',
           'tidal.playlist',
           'tidal.catalog',
         ])
@@ -285,7 +288,9 @@ describe('ProviderConfigService', (): void => {
           { TIDAL_PLAYLISTS_ENABLED: 'true', TTL_FLOOR_TIDAL: '42' },
           tidalSecrets,
         ).get('tidal')
-        expect(resolved?.policies.map((row) => row.ttlSec)).toEqual([21600, 604800, 3600, 42])
+        expect(resolved?.policies.map((row) => row.ttlSec)).toEqual([
+          21600, 604800, 2592000, 2592000, 1209600, 3600, 42,
+        ])
       })
 
       it('does not resolve tidal without its secrets, flag or not', (): void => {

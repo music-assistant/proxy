@@ -69,7 +69,7 @@ Every route is behind the token guard unless it is marked public; there is no sw
 | `spotify`      | https://api.spotify.com             | 6h          | 2         | minted app token        |
 | `tidal`        | https://openapi.tidal.com           | 24h         | 2         | minted app token        |
 
-"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, playlists) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
+"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, item details, playlists) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
 
 Injected keys are shared **app-level** keys, never per-user credentials. Eight of the fifteen providers are credentialed; the other seven are anonymous. `spotify` and `tidal` carry a bearer token the proxy mints for itself with the OAuth client-credentials grant (`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`, `TIDAL_APP_CLIENT_ID`/`TIDAL_APP_CLIENT_SECRET`), never a user's token. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
 

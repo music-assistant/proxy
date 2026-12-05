@@ -371,13 +371,13 @@ export class ProxyService {
    * playlist does.
    *
    * The snapshot comes from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`,
-   * served through the same cache as any request: its own entry, its own row
-   * (10 minutes), single-flighted. Then:
+   * served through the same cache as any request: its own entry under the
+   * playlist-head row, single-flighted. Then:
    * - a 2xx with a snapshot id appends it to the page's key (never its URL),
    *   and the page is stored for the keyed TTL;
    * - a 2xx without one (a body that is not a small JSON object with a
-   *   token-shaped `snapshot_id`) falls back to the unkeyed page and its own
-   *   10-minute row;
+   *   token-shaped `snapshot_id`) falls back to the unkeyed page and its
+   *   row TTL;
    * - any other answer is the page's answer too: a 404 or 410 (a private or
    *   deleted playlist), and a failure (429, 5xx, the proxy-owned 502, a
    *   refusal), which the page would only repeat with a second upstream call,
