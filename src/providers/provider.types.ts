@@ -48,6 +48,13 @@ export interface ProviderDefinition {
   policies: PolicyTable
   /** TTL of a stored 404/410 for rows that state no negative TTL. */
   errorTtlSec: number
+  /**
+   * Bodies with which the upstream answers `200` for something it has nothing
+   * on, such as fanart.tv's `{}` for an unknown id. Such an answer is stored like
+   * a 404: for the row's negative TTL, with no stale window. Compared with the
+   * whole body, surrounding whitespace aside.
+   */
+  noDataBodies?: string[]
   /** Secrets injected server-side. Absent for anonymous providers. */
   credentials?: CredentialInjection[]
   /**

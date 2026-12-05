@@ -67,6 +67,11 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.fanarttv.allowedPathPrefixes).toEqual(['/v3/'])
   })
 
+  it('declares the 200 bodies fanart.tv and TheAudioDB answer when they have nothing', (): void => {
+    expect(PROVIDERS.fanarttv.noDataBodies).toEqual(['{}'])
+    expect(PROVIDERS.theaudiodb.noDataBodies).toEqual(['{"Message":"No data found"}'])
+  })
+
   it('C4 (allowlist oracle): leaves the anonymous providers unconstrained', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
     // requests for nothing in return.

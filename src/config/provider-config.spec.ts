@@ -233,6 +233,7 @@ describe('ProviderConfigService', (): void => {
         'credentials',
         'errorTtlSec',
         'key',
+        'noDataBodies',
         'policies',
       ])
     })
