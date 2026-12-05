@@ -445,7 +445,7 @@ describe('spotify and tidal', (): void => {
       'tidal.search',
     ])
     const others = [...windows].filter(([, window]) => window !== hour)
-    expect(others.length).toBe(18)
+    expect(others.length).toBe(20)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }

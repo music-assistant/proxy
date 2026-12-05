@@ -135,14 +135,37 @@ describe('the shipped policy tables', (): void => {
     ['lastfm', '/2.0/', 'method=chart.getTopArtists&method=artist.getInfo', 'lastfm.default'],
     ['lastfm', '/2.0/', 'method=artist.getInfo&method=chart.getTopArtists', 'lastfm.lists'],
     ['acoustid', '/v2/lookup', 'meta=recordings', 'acoustid.default'],
+    // The lists Music Assistant reads: recent shows, a year's shows, the years.
+    [
+      'phishin',
+      '/api/v2/shows',
+      'audio_status=complete_or_partial&per_page=20&sort=date:desc',
+      'phishin.lists',
+    ],
+    ['phishin', '/api/v2/shows', 'audio_status=complete_or_partial&year=2026', 'phishin.lists'],
+    ['phishin', '/api/v2/years', '', 'phishin.lists'],
+    ['phishin', '/api/v2/shows/random', '', 'phishin.random'],
+    // A single show, and a calendar day's shows, keep the default row.
+    ['phishin', '/api/v2/shows/1997-11-22', '', 'phishin.default'],
+    ['phishin', '/api/v2/shows/day_of_year/2026-12-05', '', 'phishin.default'],
+    ['phishin', '/api/v2/tracks', 'per_page=46&sort=likes_count:desc', 'phishin.default'],
   ] as const)('resolves %s %s?%s to %s', (provider, path, query, expected): void => {
     expect(rowFor(provider, path, query)).toBe(expected)
   })
 
   it('stores the four providers that send no-store under fixed rows', (): void => {
     for (const key of ['applemusic', 'phishin', 'archive', 'radioparadise'] as const) {
-      expect(PROVIDERS[key].policies.every((row) => row.mode === 'fixed')).toBe(true)
+      // phish.in's random show is the one answer meant to stay unstored.
+      const rows = PROVIDERS[key].policies.filter((row) => row.id !== 'phishin.random')
+      expect(rows.every((row) => row.mode === 'fixed')).toBe(true)
     }
+  })
+
+  it('keeps the phish.in lists an hour and leaves its random show to the upstream no-store', (): void => {
+    const row = (id: string): PolicyRow | undefined =>
+      PROVIDERS.phishin.policies.find((policy) => policy.id === id)
+    expect([row('phishin.lists')?.ttlSec, row('phishin.lists')?.mode]).toEqual([HOUR, 'fixed'])
+    expect(row('phishin.random')?.mode).toBe('floor')
   })
 
   it('keeps AcoustID for 90 days, beyond the usual cap', (): void => {

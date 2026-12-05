@@ -153,7 +153,28 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   phishin: {
     key: 'phishin',
     baseUrl: 'https://phish.in',
-    policies: [{ id: 'phishin.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
+    policies: [
+      // The show lists (recent shows, a year's shows) and the per-year counts
+      // grow with every show uploaded, often the day after it was played.
+      // Music Assistant keeps them a day itself, so an hour adds little to that.
+      {
+        id: 'phishin.lists',
+        match: { pathPattern: /^\/api\/v2\/(?:shows|years)\/?$/i },
+        ttlSec: HOUR,
+        mode: 'fixed',
+        missCost: 1,
+      },
+      // A different show on every call. A floor row honours phish.in's own
+      // `private`, so it is never stored; the floor only counts if that goes.
+      {
+        id: 'phishin.random',
+        match: { pathPattern: /^\/api\/v2\/shows\/random\/?$/i },
+        ttlSec: 1,
+        mode: 'floor',
+        missCost: 1,
+      },
+      { id: 'phishin.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 },
+    ],
     errorTtlSec: 60,
     // The v2 API only. The host also serves the show recordings themselves,
     // and audio is never fetched or stored through this proxy.

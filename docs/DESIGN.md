@@ -77,7 +77,7 @@ Two routes sit beside it and are not proxied: `POST /register` and `POST /token`
 | `radioparadise` | https://api.radioparadise.com      | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
 | `itunes`        | https://itunes.apple.com           | 30d         | none                    | none                        | Anonymous search/lookup; unrelated to `applemusic`     |
 | `archive`       | https://archive.org                | 7d          | none                    | `/advancedsearch.php`, `/metadata/` | Metadata only, never the files; the row overrides the upstream's `no-store` (`fixed`) |
-| `phishin`       | https://phish.in                   | 7d          | none                    | `/api/v2/`                  | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
+| `phishin`       | https://phish.in                   | 7d          | none                    | `/api/v2/`                  | Upstream marks responses uncacheable; the rows override it (`fixed`), but for the random show. Show lists and year counts are kept 1 h |
 | `radiobrowser`  | https://all.api.radio-browser.info | 1d          | none                    | none                        | `all.` is the round-robin entry host                   |
 | `applemusic`    | https://api.music.apple.com        | 24h         | `Authorization: Bearer` (static token) | `/v1/catalog/` | Per-path rows override the upstream's `private`; see TTL Policy |
 | `lastfm`        | https://ws.audioscrobbler.com      | 7d          | `api_key` query         | `/2.0/`                     |                                                        |
@@ -290,6 +290,8 @@ Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for e
 | applemusic · search | 6 h | **fixed** | 2 | 10 min | 1 h |
 | applemusic · `filter[isrc]` / `filter[upc]` on `songs`, `albums`, `music-videos` | 7 d | **fixed** | 2 | 10 min | 7 d |
 | phishin, archive, radioparadise · default | provider default | **fixed** | 1 | provider error TTL | 7 d |
+| phishin · show lists and year counts (`/api/v2/shows`, `/api/v2/years`) | 1 h | **fixed** | 1 | provider error TTL | 7 d |
+| phishin · random show `/api/v2/shows/random` | never stored: the upstream's `private` holds | floor | 1 | provider error TTL | 7 d |
 | lrclib, tunein, itunes, radiobrowser, qobuz · default | provider default | floor | 1 | provider error TTL | 7 d |
 | spotify · search with `isrc:`/`upc:` | 7 d | fixed | 2 | 10 min | 1 h |
 | spotify · search | 6 h | fixed | 2 | 10 min | 1 h |
@@ -331,7 +333,7 @@ That split is visible to the client, and it is meant to be. **A `HEAD` carries t
 
 ### Providers that used to never cache
 
-Four upstreams answer with `private`, `no-store` or `no-cache` on every response: `applemusic`, `phishin`, `archive` and `radioparadise`. Under the original rule the proxy was a pass-through for them: every request was a MISS and nothing was ever stored. Their rows are now `fixed`, so their responses are stored for the row's TTL. For `applemusic` this deliberately overrides an explicit `no-store`. The override is scoped to the rows listed above, and every other provider keeps `floor`.
+Four upstreams answer with `private`, `no-store` or `no-cache` on every response: `applemusic`, `phishin`, `archive` and `radioparadise`. Under the original rule the proxy was a pass-through for them: every request was a MISS and nothing was ever stored. Their rows are now `fixed`, so their responses are stored for the row's TTL. The one exception is phish.in's random show, a different show on every call, which keeps a `floor` row and so is never stored. For `applemusic` this deliberately overrides an explicit `no-store`. The override is scoped to the rows listed above, and every other provider keeps `floor`.
 
 Reversed on 2026-11-10 because the four providers had a permanent 0% hit rate, while their catalog responses do not depend on who asked: they are fetched with one app-level credential, or none, and are the same for every caller. The original rule read: "Honor the upstream `Cache-Control`/`Expires`; apply a per-provider floor when absent or too short; cap at a sane maximum", and on these four providers: "Overriding this would mean ignoring an upstream's explicit instruction not to share its response, which is exactly the decision a transparent proxy does not get to make on the fleet's behalf."
 
