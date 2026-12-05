@@ -471,7 +471,8 @@ describe('cache policy through the proxy', (): void => {
         expect(cooling.status).toBe(429)
         expect(cooling.headers['retry-after']).toBe('1')
         expect(askedWhileCooling).toBe(0)
-        expect(after.headers['x-cache']).toBe('MISS')
+        expect(after.status).toBe(200)
+        expect(upstream.calls).toBe(1)
       }
     })
 
