@@ -35,6 +35,9 @@ export interface AggregateAnswer {
 /** How long a client's forced refresh of one item holds: once an hour. */
 const REFRESH_INTERVAL_SEC = 3600
 
+/** How often the same mirror failure status is logged as a warning: once a minute. */
+const MIRROR_WARNING_INTERVAL_MS = 60_000
+
 /** What one mirror miss costs before the ramp: the provider's one policy row. */
 const MIRROR_MISS_COST = PROVIDERS.musicbrainz.policies[0].missCost
 
@@ -47,6 +50,8 @@ const MIRROR_MISS_COST = PROVIDERS.musicbrainz.policies[0].missCost
 @Injectable()
 export class AggregateService {
   private readonly logger = new Logger(AggregateService.name)
+  /** When each mirror failure status was last logged, in epoch ms. */
+  private readonly mirrorWarnedAt = new Map<number, number>()
 
   /** The clock the deadline reads; replaceable in specs. */
   now: () => number = (): number => Date.now()
@@ -84,12 +89,14 @@ export class AggregateService {
       query.refresh &&
       !this.budget.refuses(client) &&
       (await this.claimRefresh(client, query, deadlineAt))
-    const pieces = new PieceFetcher(this.proxy, this.metrics, client, this.now, {
-      deadlineAt,
-      maxPoints: this.maxPoints,
-      background: query.background,
-      refresh,
-    })
+    const pieces = new PieceFetcher(
+      this.proxy,
+      this.metrics,
+      client,
+      this.now,
+      { deadlineAt, maxPoints: this.maxPoints, background: query.background, refresh },
+      (status: number, path: string): void => this.warnOnMirrorFailure(status, path),
+    )
     const { entity, listing } = await runPlan(query, pieces)
     const complete = !pieces.deferred
 
@@ -147,6 +154,29 @@ export class AggregateService {
       )
     return (await untilDeadline(claiming, deadlineAt - this.now())) === true
   }
+
+  /**
+   * Logs a warning when the mirror answered a piece with a status that means it
+   * refused the proxy or is failing, at most once a minute per status.
+   * @param status - The mirror's status.
+   * @param path - The piece's path; logged without the id it may carry.
+   */
+  private warnOnMirrorFailure(status: number, path: string): void {
+    if (!isMirrorFailure(status)) {
+      return
+    }
+    const now = this.now()
+    const warnedAt = this.mirrorWarnedAt.get(status)
+    if (warnedAt !== undefined && now - warnedAt < MIRROR_WARNING_INTERVAL_MS) {
+      return
+    }
+    this.mirrorWarnedAt.set(status, now)
+    // Never an evidence value: the path is cut before the id it may carry.
+    this.logger.warn(
+      `MIRROR musicbrainz GET ${endpointOf(path)} <- ${status}: the mirror refused or failed ` +
+        `an aggregate's request (logged at most once a minute per status)`,
+    )
+  }
 }
 
 /** The limits one aggregate's fetches work within. */
@@ -185,6 +215,7 @@ class PieceFetcher implements PieceSource {
     private readonly client: ProxyClient,
     private readonly now: () => number,
     private readonly limits: FetchLimits,
+    private readonly onMirrorStatus: (status: number, path: string) => void,
   ) {}
 
   /** @inheritdoc */
@@ -213,6 +244,7 @@ class PieceFetcher implements PieceSource {
           this.cost += missCost
         },
         onRefused: (refusal: MissRefusal): void => this.noteRefusal(refusal),
+        onFetched: (status: number): void => this.onMirrorStatus(status, request.path),
       }),
       remainingMs,
     )
@@ -343,4 +375,23 @@ function toMirrorAnswer(result: ProxyResult): MirrorAnswer | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Whether a mirror status means the mirror refused the proxy or is failing.
+ * @param status - The mirror's status.
+ * @returns False for the answers a piece takes (200, 400, 404) and for the 429
+ *   the proxy's cool-down handles; true for a 401, a 403, a 5xx and any other.
+ */
+function isMirrorFailure(status: number): boolean {
+  return status !== 200 && status !== 400 && status !== 404 && status !== 429
+}
+
+/**
+ * A mirror path without the id or ISRC it may carry, for a log line.
+ * @param path - The path, `ws/2/<entity>` with an optional `/<id>`.
+ * @returns `ws/2/<entity>`.
+ */
+function endpointOf(path: string): string {
+  return path.split('/', 3).join('/')
 }

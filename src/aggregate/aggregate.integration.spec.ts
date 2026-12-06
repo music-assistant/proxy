@@ -1,4 +1,4 @@
-import { type INestApplication } from '@nestjs/common'
+import { type INestApplication, Logger } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
 import { createTestApp } from '../../test/app-factory.js'
@@ -118,6 +118,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     await stateRedis.flushall()
     clock = Date.now()
     ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    ;(aggregates as unknown as { mirrorWarnedAt: Map<number, number> }).mirrorWarnedAt.clear()
     setFleetCap(100, 70)
     aggregates.maxPoints = 12
     aggregates.deadlineMs = 5000
@@ -567,6 +568,93 @@ describe('GET /v1/aggregate/{kind}', (): void => {
 
       expect(res.body).toMatchObject({ complete: true, musicbrainz: { id: b, via: 'mbid' } })
       expect(mirror.calls(recordingRequest(b).key)).toBe(1)
+    })
+  })
+
+  describe('a mirror that refuses the proxy or fails', (): void => {
+    /**
+     * Collects the warnings logged for the rest of the test.
+     * @returns The messages.
+     */
+    const captureWarnings = (): string[] => {
+      const warnings: string[] = []
+      replace(Logger.prototype, 'warn', function capture(message: unknown): void {
+        warnings.push(String(message))
+      })
+      return warnings
+    }
+
+    /**
+     * The warning for one mirror status.
+     * @param endpoint - The endpoint, as logged: without an id.
+     * @param status - The status.
+     * @returns The message.
+     */
+    const warning = (endpoint: string, status: number): string =>
+      `MIRROR musicbrainz GET ${endpoint} <- ${status}: the mirror refused or failed an ` +
+      `aggregate's request (logged at most once a minute per status)`
+
+    it('warns once a minute per status, naming neither the client nor the evidence', async (): Promise<void> => {
+      const warnings = captureWarnings()
+      replace(aggregates, 'now', (): number => clock)
+      const [blocked, failing] = [mbid(160), mbid(161)]
+      const url = 'https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE'
+      mirror.answer({
+        [releaseRequest(blocked).key]: {
+          status: 403,
+          body: { error: 'Sorry, you have been blocked' },
+        },
+        [releaseRequest(failing).key]: { status: 502 },
+      })
+      const path = `/v1/aggregate/album?mbid=${blocked}&url=${url}`
+
+      const first = await get(path)
+      await get(path)
+      await get(`/v1/aggregate/album?mbid=${failing}`)
+
+      expect(first.body.complete).toBe(false)
+      // One release each time; the URL lookup after the deferral is not fetched,
+      // and the proxy's own "not served" for it logs nothing.
+      expect(mirror.seen).toHaveLength(3)
+      expect(warnings).toEqual([warning('ws/2/release', 403), warning('ws/2/release', 502)])
+
+      clock += 60_000
+      await get(path)
+
+      expect(warnings).toEqual([
+        warning('ws/2/release', 403),
+        warning('ws/2/release', 502),
+        warning('ws/2/release', 403),
+      ])
+    })
+
+    it('does not warn for an answer the plan takes, nor for the 429 the cool-down handles', async (): Promise<void> => {
+      const warnings = captureWarnings()
+      const [a, b] = [mbid(162), mbid(163)]
+      mirror.answer({
+        [artistRequest(a).key]: notFound,
+        [artistRequest(b).key]: { status: 429, headers: { 'retry-after': '30' } },
+      })
+
+      await get(`/v1/aggregate/artist?mbid=${a}`).expect(200)
+      await get(`/v1/aggregate/artist?mbid=${b}`).expect(200)
+
+      expect(mirror.seen).toHaveLength(2)
+      expect(warnings).toEqual([])
+    })
+
+    it('warns about a failing mirror while a stale copy still answers', async (): Promise<void> => {
+      const warnings = captureWarnings()
+      const id = mbid(164)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+      clock += 8 * DAY_MS
+      mirror.answer({ [recordingRequest(id).key]: { status: 503 } })
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(warnings).toEqual([warning('ws/2/recording', 503)])
     })
   })
 

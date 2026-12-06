@@ -446,7 +446,7 @@ A piece is **deferred** when one of these, a mirror failure (`5xx`, timeout, the
 
 **`services`** sums up, per named service, what MusicBrainz links: `evidence` (MA sent its URL), `linked`, `ambiguous`, `not_linked` or `deferred`. URLs are classified by host and path as MA's `helpers/uri.py` reads them. In v1 MA only logs it: its mappings still come from the MusicBrainz links through its own helpers, so no second URL parser decides a mapping.
 
-**Logs and metrics.** One debug line per aggregate: kind, `via`, `complete`, the counts of hit, miss, stale and deferred pieces, points charged and milliseconds. It never holds evidence values or a client id. `/metrics` reports `aggregate.total.<kind>.complete|incomplete`, `aggregate.pieces.hit|miss|stale|deferred`, and `fleet.refused.<provider>.background|interactive` (cool-down refusals included), `fleet.insurance` and `fleet.unavailable`.
+**Logs and metrics.** One debug line per aggregate: kind, `via`, `complete`, the counts of hit, miss, stale and deferred pieces, points charged and milliseconds. A mirror status that means the mirror refused the proxy or is failing (any but `200`, `400`, `404` and the `429` the cool-down handles) adds a warning with the status and the endpoint without its id, at most once a minute per status and worker. Neither holds evidence values or a client id. `/metrics` reports `aggregate.total.<kind>.complete|incomplete`, `aggregate.pieces.hit|miss|stale|deferred`, and `fleet.refused.<provider>.background|interactive` (cool-down refusals included), `fleet.insurance` and `fleet.unavailable`.
 
 ## Music Assistant Integration
 

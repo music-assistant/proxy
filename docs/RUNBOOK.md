@@ -466,6 +466,14 @@ workers one at a time to apply it.
   its `Retry-After` asks) and sends it nothing meanwhile; those refusals are
   counted under `fleet.refused` too. Repeated `429`s mean the cap is above what
   the mirror allows: lower it.
+- Any other status from the mirror than `200`, `400`, `404` or that `429` (a
+  `401` or `403`, a `5xx`) is logged by each worker, at most once a minute per
+  status:
+  `MIRROR musicbrainz GET ws/2/<entity> <- <status>: the mirror refused or failed an aggregate's request (logged at most once a minute per status)`
+  (warning). A `401` or `403` means the mirror, or the firewall in front of
+  it, blocks the proxy: allow the proxy's address or User-Agent
+  (`PROXY_USER_AGENT`) there. Meanwhile aggregates answer from the cache or
+  come back `complete: false`.
 - `fleet.insurance` climbing: the state Valkey is unreachable, and each worker
   enforces its share of the cap on its own (see "State Valkey outage").
 

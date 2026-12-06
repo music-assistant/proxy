@@ -199,6 +199,8 @@ export interface InternalRequest {
   onPaid?: (points: number, missCost: number) => void
   /** Told when the caller's budget or the fleet cap refused a miss this request led. */
   onRefused?: (refusal: MissRefusal) => void
+  /** Told the upstream's status when a miss this request led was fetched. */
+  onFetched?: (status: number) => void
 }
 
 /** How a miss this request leads is paid for. */
@@ -215,6 +217,8 @@ interface Payment {
   background?: boolean
   /** Told when this caller's budget or the fleet cap refused the miss it led. */
   onRefused?: (refusal: MissRefusal) => void
+  /** Told the upstream's status once the miss this request leads was fetched. */
+  onFetched?: (status: number) => void
   /**
    * True when no upstream call can be made for this request (its provider has
    * no minted token right now). Nothing will be fetched, so nothing is charged.
@@ -468,6 +472,7 @@ export class ProxyService {
           background: input.background,
           onPaid: (points: number): void => input.onPaid?.(points, request.policy.missCost),
           onRefused: input.onRefused,
+          onFetched: input.onFetched,
         },
       )
     } catch (error) {
@@ -653,7 +658,16 @@ export class ProxyService {
       flightKey,
       request,
       onJoin,
-      () => this.loadMiss(resolved, request, key, canon, stale, payment.refresh === true),
+      () =>
+        this.loadMiss(
+          resolved,
+          request,
+          key,
+          canon,
+          stale,
+          payment.refresh === true,
+          payment.onFetched,
+        ),
       stale,
       { ...payment, unreachable: (): boolean => this.lacksToken(resolved) },
     )
@@ -949,6 +963,7 @@ export class ProxyService {
    * @param canon - The canonical request string this key was hashed from.
    * @param stale - A stale fallback for this key, served if the upstream fails.
    * @param refresh - Fetch even when the entry is fresh by now.
+   * @param onFetched - Told the upstream's status once it answered.
    * @returns The freshly loaded MISS response.
    */
   private async loadMiss(
@@ -958,13 +973,23 @@ export class ProxyService {
     canon: string,
     stale: CachedEntry | undefined,
     refresh: boolean,
+    onFetched?: (status: number) => void,
   ): Promise<ProxyResult> {
     // Every minted token this miss sends stays matched in its escaped spellings
     // until the response has been sanitized and stored (SecretValueSet.hold),
     // however many rotations happen meanwhile.
     const holds: Array<() => void> = []
     try {
-      return await this.loadMissHolding(resolved, request, key, canon, holds, stale, refresh)
+      return await this.loadMissHolding(
+        resolved,
+        request,
+        key,
+        canon,
+        holds,
+        stale,
+        refresh,
+        onFetched,
+      )
     } finally {
       for (const release of holds) {
         release()
@@ -982,6 +1007,7 @@ export class ProxyService {
    * @param holds - Receives a release for each minted token sent.
    * @param stale - A stale fallback for this key, served if the upstream fails.
    * @param refresh - Fetch even when the entry is fresh by now.
+   * @param onFetched - Told the upstream's status once it answered.
    * @returns The freshly loaded MISS response.
    */
   private async loadMissHolding(
@@ -992,6 +1018,7 @@ export class ProxyService {
     holds: Array<() => void>,
     stale: CachedEntry | undefined,
     refresh: boolean,
+    onFetched?: (status: number) => void,
   ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
     // A refresh fetches regardless: the entry it would find is the one it replaces.
@@ -1033,6 +1060,7 @@ export class ProxyService {
       throw error
     }
     const { raw, upstreamUrl } = fetched
+    onFetched?.(raw.status)
 
     if (this.isCredentialStateOracle(resolved, raw.status)) {
       // An upstream 401/403 tells the client whether our key is missing, valid,
