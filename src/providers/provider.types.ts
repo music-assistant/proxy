@@ -48,6 +48,13 @@ export interface ProviderDefinition {
   policies: PolicyTable
   /** TTL of a stored 404/410 for rows that state no negative TTL. */
   errorTtlSec: number
+  /**
+   * Bodies with which the upstream answers `200` for something it has nothing
+   * on, such as fanart.tv's `{}` for an unknown id. Such an answer is stored like
+   * a 404: for the row's negative TTL, with no stale window. Compared with the
+   * whole body, surrounding whitespace aside.
+   */
+  noDataBodies?: string[]
   /** Secrets injected server-side. Absent for anonymous providers. */
   credentials?: CredentialInjection[]
   /**
@@ -108,9 +115,9 @@ export type CredentialedProvider = ProviderDefinition & {
 }
 
 /**
- * A provider that carries nothing of ours. It needs no allowlist: there is no
- * credential to protect and no credential state to leak, so constraining one
- * would only refuse requests for no gain.
+ * A provider that carries nothing of ours. It needs no allowlist for a
+ * credential's sake: there is none to protect and no credential state to leak.
+ * It declares one only where its host also serves what the proxy must not relay.
  */
 export type AnonymousProvider = ProviderDefinition & { credentials?: undefined }
 
