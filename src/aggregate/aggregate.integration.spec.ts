@@ -29,7 +29,7 @@ import {
 
 setupTestEnv()
 
-const DAY = 86_400
+const DAY_MS = 86_400_000
 
 /**
  * A synthetic MusicBrainz id.
@@ -557,7 +557,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       const [a, b] = [mbid(82), mbid(83)]
       mirror.answer({ [recordingRequest(b).key]: ok({ id: b, title: 'old' }) })
       await get(`/v1/aggregate/track?mbid=${b}`).expect(200)
-      clock += 8 * DAY
+      clock += 8 * DAY_MS
       mirror.answer({
         [recordingRequest(a).key]: { status: 429, headers: { 'retry-after': '30' } },
       })
