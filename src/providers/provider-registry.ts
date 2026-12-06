@@ -19,6 +19,20 @@ const LASTFM_LIST_METHOD = /^(?:chart\.|geo\.|tag\.gettop|user\.)/i
 /** Last.fm's error code for "rate limit exceeded". */
 const LASTFM_RATE_LIMITED = 29
 
+/**
+ * Last.fm error codes that say the data is missing: invalid parameters (its
+ * answer for an unknown artist, album, track or MBID), invalid resource, and
+ * not enough content, members, fans or neighbours, or radio not found.
+ */
+const LASTFM_NO_DATA = new Set([6, 7, 20, 21, 22, 23, 25])
+
+/**
+ * Last.fm error codes about the credentials: authentication failed, invalid
+ * session key, invalid API key, invalid method signature, unauthorized token,
+ * login required and API key suspended.
+ */
+const LASTFM_CREDENTIAL = new Set([4, 9, 10, 13, 14, 17, 26])
+
 /** The largest body read for a Last.fm error; its error answers are a short object. */
 const LASTFM_ERROR_MAX_BYTES = 1024
 
@@ -26,8 +40,10 @@ const LASTFM_ERROR_MAX_BYTES = 1024
  * Reads a Last.fm JSON error body (`{"error":6,"message":"…"}`), which Last.fm
  * may send with a `200`.
  * @param body - The response body.
- * @returns `rate-limited` for error 29, `no-data` for any other error code,
- * undefined for an answer without one.
+ * @returns `no-data` for an error that says the data is missing,
+ * `rate-limited` for error 29, `credential` for a credential error, `failed`
+ * for any other error code (a backend failure, the service offline), undefined
+ * for an answer without one.
  */
 function lastfmErrorInBody(body: Buffer): BodyError | undefined {
   if (body.length > LASTFM_ERROR_MAX_BYTES) {
@@ -43,7 +59,13 @@ function lastfmErrorInBody(body: Buffer): BodyError | undefined {
   if (typeof code !== 'number') {
     return undefined
   }
-  return code === LASTFM_RATE_LIMITED ? 'rate-limited' : 'no-data'
+  if (LASTFM_NO_DATA.has(code)) {
+    return 'no-data'
+  }
+  if (code === LASTFM_RATE_LIMITED) {
+    return 'rate-limited'
+  }
+  return LASTFM_CREDENTIAL.has(code) ? 'credential' : 'failed'
 }
 
 /** A Spotify search for a recording or release code, which names one item for good. */

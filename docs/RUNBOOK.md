@@ -393,13 +393,19 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   unreachable), the request is let through: `Budget limiter unavailable; miss
   not charged` or `Address limiter unavailable; request not limited`. These
   limits are abuse control, not access control.
+- **Last.fm misses** are refused, because its per-address rate (`pace:lastfm`)
+  is counted only in the state Valkey and going over it could get the shared
+  key suspended. A stale copy is served when held, otherwise an uncharged `429`
+  with `Retry-After: 1`. Logged as `Upstream pacing unavailable (...); request
+  refused`, counted as `paceRefused` for `lastfm` in `/metrics`. Hits are
+  unaffected.
 - **Assertion replay check** is skipped while the store is unreachable
   (`Assertion replay check skipped: state store unavailable (...)`, once per
   worker). An assertion lives at most five minutes, so the exposure is small.
 - `last_seen_at` counts are dropped (debug log only).
 - `/register` still works while Postgres is up. If Postgres is down too,
   `/register` answers `503`.
-- Proxy requests and the cache are unaffected. Tokens are still issued.
+- Other proxy requests and the cache are unaffected. Tokens are still issued.
 
 A store that answers but refuses writes (out of memory under `noeviction`) is
 not "down": the replay check then fails **closed** and `/token` answers `503`

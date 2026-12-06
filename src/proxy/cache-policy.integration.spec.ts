@@ -15,6 +15,7 @@ import {
   MAX_PACE_WAIT_MS,
   PACE_LIMITERS,
   type PaceLimiters,
+  type PaceOutcome,
   UpstreamPacer,
 } from './upstream-pacer.js'
 
@@ -649,6 +650,133 @@ describe('cache policy through the proxy', (): void => {
       expect(res.text).toBe('{"error":"Upstream request failed"}')
       expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
     })
+
+    it.each([8, 11, 16])(
+      'answers error %i in a 200 as an upstream failure and stores nothing',
+      async (code): Promise<void> => {
+        upstream.answer({ status: 200, body: `{"message":"Operation failed","error":${code}}` })
+
+        const res = await api().get(lastfm())
+
+        expect(res.status).toBe(503)
+        expect(res.text).toBe('{"error":"Upstream request failed"}')
+        expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      },
+    )
+
+    it('serves a stale copy for a backend failure in a 200', async (): Promise<void> => {
+      const path = lastfm()
+      await api().get(path).expect(200)
+      advance(7 * DAY + HOUR)
+      upstream.answer({ status: 200, body: '{"message":"Operation failed","error":8}' })
+
+      const res = await api().get(path)
+
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(res.body).toEqual({ v: 1 })
+    })
+
+    it.each([10, 26])(
+      'answers credential error %i in a 200 with the credential-failure 502 and stores nothing',
+      async (code): Promise<void> => {
+        const authFailures = (): number =>
+          (
+            app.get(MetricsService).snapshot() as {
+              providers: Record<string, { upstreamAuthFailure?: number } | undefined>
+            }
+          ).providers['lastfm']?.upstreamAuthFailure ?? 0
+        const before = authFailures()
+        upstream.answer({ status: 200, body: `{"message":"Suspended API key","error":${code}}` })
+
+        const res = await api().get(lastfm())
+
+        expect(res.status).toBe(502)
+        expect(res.text).toBe('{"error":"Upstream request failed"}')
+        expect(authFailures()).toBe(before + 1)
+        expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      },
+    )
+
+    it('does not follow a redirect, which would be a request without a slot', async (): Promise<void> => {
+      upstream.answer({
+        status: 301,
+        headers: { location: 'https://ws.audioscrobbler.com/2.0/?method=artist.getSimilar' },
+      })
+
+      const res = await api().get(lastfm())
+
+      expect(res.status).toBe(502)
+      expect(res.text).toBe('{"error":"Upstream request failed"}')
+      expect(upstream.calls).toBe(1)
+    })
+
+    it('gives the slot back to a client over its budget, and takes none once it is known', async (): Promise<void> => {
+      const client = 'cache-policy-lastfm-blocked'
+      const limiters = app.get<BudgetLimiters>(BUDGET_LIMITERS)
+      await limiters.burst.block(client, 600)
+      await limiters.sustained.block(client, 600)
+      const asBlocked = (): request.Test =>
+        request(app.getHttpServer() as Parameters<typeof request>[0])
+          .get(lastfm())
+          .set('Authorization', bearer(mintTestToken({ clientId: client })))
+      const original = pacer.take
+      let takes = 0
+      pacer.take = (provider: string): Promise<PaceOutcome> => {
+        takes += 1
+        return original.call(pacer, provider)
+      }
+      try {
+        await asBlocked().expect(429)
+        await asBlocked().expect(429)
+
+        expect(takes).toBe(1)
+        for (let n = 0; n < 4; n += 1) {
+          await api().get(lastfm()).expect(200)
+        }
+        expect(upstream.calls).toBe(4)
+      } finally {
+        pacer.take = original
+      }
+    })
+
+    it.each([
+      ['given', {}],
+      ['refused', { refusedForMs: 500 }],
+    ])(
+      'answers from the cache an entry stored while the miss waited for a slot it was then %s',
+      async (_label, verdict): Promise<void> => {
+        const path = lastfm()
+        await api().get(path).expect(200)
+        const [key] = await redis.keys('mapx:v3:*')
+        // Another worker stores the entry while this request waits.
+        await redis.rename(key, `${key}:held`)
+        let released = 0
+        const original = pacer.take
+        pacer.take = async (): Promise<PaceOutcome> => {
+          await redis.rename(`${key}:held`, key)
+          return {
+            ...verdict,
+            waited: true,
+            release: (): Promise<void> => {
+              released += 1
+              return Promise.resolve()
+            },
+          }
+        }
+        const before = charged('lastfm')
+        try {
+          const res = await api().get(path)
+
+          expect(res.status).toBe(200)
+          expect(res.headers['x-cache']).toBe('HIT')
+          expect(upstream.calls).toBe(1)
+          expect(released).toBe(1)
+          expect(charged('lastfm')).toBe(before)
+        } finally {
+          pacer.take = original
+        }
+      },
+    )
 
     it('refuses a miss over the upstream rate before it is fetched or charged', async (): Promise<void> => {
       for (let n = 0; n < 4; n += 1) {

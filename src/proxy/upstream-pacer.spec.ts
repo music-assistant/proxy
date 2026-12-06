@@ -1,8 +1,15 @@
 import { ConfigService } from '@nestjs/config'
+import { Redis } from 'ioredis'
 import { RateLimiterMemory } from 'rate-limiter-flexible'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { PROVIDERS } from '../providers/provider-registry.js'
-import { buildMemoryPaceLimiters, type PaceLimiters, UpstreamPacer } from './upstream-pacer.js'
+import {
+  buildMemoryPaceLimiters,
+  buildRedisPaceLimiters,
+  PACE_UNAVAILABLE_WAIT_MS,
+  type PaceLimiters,
+  UpstreamPacer,
+} from './upstream-pacer.js'
 
 describe('UpstreamPacer', (): void => {
   let limiters: PaceLimiters
@@ -10,6 +17,9 @@ describe('UpstreamPacer', (): void => {
 
   const pacer = (config: Record<string, string> = {}): UpstreamPacer =>
     new UpstreamPacer(limiters, metrics, new ConfigService(config))
+  /** The refusal wait of a take, undefined when it got a slot. */
+  const refusal = async (subject: UpstreamPacer, provider: string): Promise<number | undefined> =>
+    (await subject.take(provider)).refusedForMs
   const refused = (provider: string): number =>
     (metrics.snapshot() as { providers: Record<string, { paceRefused: number } | undefined> })
       .providers[provider]?.paceRefused ?? 0
@@ -27,19 +37,22 @@ describe('UpstreamPacer', (): void => {
   it('lets a provider without a rate through at once', async (): Promise<void> => {
     const subject = pacer()
     for (let n = 0; n < 20; n += 1) {
-      await expect(subject.take('lrclib')).resolves.toBeUndefined()
+      await expect(subject.take('lrclib')).resolves.toMatchObject({ waited: false })
+      await expect(refusal(subject, 'lrclib')).resolves.toBeUndefined()
     }
   })
 
   it('lets the first four requests in a second through, and holds the fifth for the next', async (): Promise<void> => {
     const subject = pacer()
     for (let n = 0; n < 4; n += 1) {
-      await expect(subject.take('lastfm')).resolves.toBeUndefined()
+      await expect(subject.take('lastfm')).resolves.toMatchObject({ waited: false })
     }
     const started = Date.now()
 
-    await expect(subject.take('lastfm')).resolves.toBeUndefined()
+    const fifth = await subject.take('lastfm')
 
+    expect(fifth.refusedForMs).toBeUndefined()
+    expect(fifth.waited).toBe(true)
     expect(Date.now() - started).toBeGreaterThan(500)
     expect(Date.now() - started).toBeLessThanOrEqual(1100)
     expect(refused('lastfm')).toBe(0)
@@ -52,7 +65,7 @@ describe('UpstreamPacer', (): void => {
       await subject.take('lastfm')
     }
 
-    const waitMs = await subject.take('lastfm')
+    const waitMs = await refusal(subject, 'lastfm')
 
     expect(waitMs).toBeGreaterThan(0)
     expect(waitMs).toBeLessThanOrEqual(1000)
@@ -70,16 +83,41 @@ describe('UpstreamPacer', (): void => {
       await nodeA.take('lastfm')
     }
 
-    await expect(nodeB.take('lastfm')).resolves.toBeUndefined()
-    await expect(nodeAWorker2.take('lastfm')).resolves.toBeGreaterThan(0)
+    await expect(refusal(nodeB, 'lastfm')).resolves.toBeUndefined()
+    await expect(refusal(nodeAWorker2, 'lastfm')).resolves.toBeGreaterThan(0)
   })
 
-  it('lets a request through when the limiter fails', async (): Promise<void> => {
+  it('frees a slot that is given back', async (): Promise<void> => {
+    const subject = pacer()
+    subject.maxWaitMs = 0
+    const slots = []
+    for (let n = 0; n < 4; n += 1) {
+      slots.push(await subject.take('lastfm'))
+    }
+
+    await slots[0].release()
+
+    await expect(refusal(subject, 'lastfm')).resolves.toBeUndefined()
+    await expect(refusal(subject, 'lastfm')).resolves.toBeGreaterThan(0)
+  })
+
+  it('refuses a request when the limiter fails', async (): Promise<void> => {
     const failing = new RateLimiterMemory({ points: 1, duration: 1 })
     failing.consume = (): Promise<never> => Promise.reject(new Error('connection lost'))
     limiters = { lastfm: failing }
 
-    await expect(pacer().take('lastfm')).resolves.toBeUndefined()
+    await expect(refusal(pacer(), 'lastfm')).resolves.toBe(PACE_UNAVAILABLE_WAIT_MS)
+    expect(refused('lastfm')).toBe(1)
+  })
+
+  it('refuses a request while the state store is not connected, with no per-worker fallback', async (): Promise<void> => {
+    const redis = new Redis({ lazyConnect: true })
+    limiters = buildRedisPaceLimiters(redis)
+    try {
+      await expect(refusal(pacer(), 'lastfm')).resolves.toBe(PACE_UNAVAILABLE_WAIT_MS)
+    } finally {
+      redis.disconnect()
+    }
   })
 
   it('rethrows a programming error instead of letting the request through', async (): Promise<void> => {

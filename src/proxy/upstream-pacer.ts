@@ -20,11 +20,24 @@ export const PACE_LIMITERS = Symbol('PACE_LIMITERS')
 /** How long a request waits for a free upstream slot before it is refused. */
 export const MAX_PACE_WAIT_MS = 2000
 
-/**
- * The per-worker limit while the state store is unreachable: one request per
- * two seconds, so a node of six workers stays at three a second.
- */
-const INSURANCE_SHAPE = { points: 1, duration: 2 }
+/** The wait a request refused while the state store is unreachable is told. */
+export const PACE_UNAVAILABLE_WAIT_MS = 1000
+
+/** The outcome of UpstreamPacer.take. */
+export interface PaceOutcome {
+  /**
+   * Milliseconds until a slot frees up, when the request was refused;
+   * undefined when it may go upstream.
+   */
+  refusedForMs?: number
+  /** Whether the request waited for a slot before this outcome. */
+  waited: boolean
+  /** Gives back the slot taken, for a request that does not go upstream after all. */
+  release: () => Promise<void>
+}
+
+/** The outcome for a request that takes no slot. */
+const NO_SLOT: Omit<PaceOutcome, 'waited'> = { release: (): Promise<void> => Promise.resolve() }
 
 /**
  * The providers the registry gives an upstream rate, with that rate.
@@ -38,7 +51,8 @@ function pacedProviders(): Array<[string, number]> {
 
 /**
  * Builds the pace limiters on the state store, shared by every worker that
- * reaches it, each with an in-memory insurance limiter for an outage.
+ * reaches it. They have no in-memory insurance limiter: workers counting on
+ * their own could go over the rate together.
  * @param redis - The state store client.
  * @returns The limiters.
  */
@@ -52,7 +66,6 @@ export function buildRedisPaceLimiters(redis: Redis): PaceLimiters {
         duration: 1,
         storeClient: redis,
         rejectIfRedisNotReady: true,
-        insuranceLimiter: new RateLimiterMemory({ keyPrefix: `pace:${key}`, ...INSURANCE_SHAPE }),
       }),
     ]),
   )
@@ -84,7 +97,8 @@ export const paceLimitersProvider: FactoryProvider<PaceLimiters> = {
  * worker that shares the address.
  *
  * A request over the rate waits for the next free slot, up to
- * MAX_PACE_WAIT_MS, and is refused after that.
+ * MAX_PACE_WAIT_MS, and is refused after that. While the state store cannot
+ * answer, every request for a paced provider is refused.
  */
 @Injectable()
 export class UpstreamPacer {
@@ -105,27 +119,28 @@ export class UpstreamPacer {
   /**
    * Takes one upstream slot for a provider, waiting for one when needed.
    * @param provider - The provider key.
-   * @returns Undefined when the request may go upstream; otherwise how many
-   * milliseconds until a slot frees up.
+   * @returns Whether the request may go upstream, and how to give the slot back.
+   * @throws A programming error the limiter rejected with.
    */
-  async take(provider: string): Promise<number | undefined> {
+  async take(provider: string): Promise<PaceOutcome> {
     const limiter = this.limiters[provider]
     if (limiter === undefined) {
-      return undefined
+      return { ...NO_SLOT, waited: false }
     }
     const deadline = Date.now() + this.maxWaitMs
-    for (;;) {
+    for (let waited = false; ; waited = true) {
       try {
-        await limiter.consume(this.egressId)
-        return undefined
+        const taken = await limiter.consume(this.egressId)
+        const windowEndsAt = Date.now() + taken.msBeforeNext
+        return { waited, release: (): Promise<void> => this.release(limiter, windowEndsAt) }
       } catch (refusal) {
         if (!isLimiterRes(refusal)) {
-          return this.unpaced(refusal)
+          return { ...NO_SLOT, waited, refusedForMs: this.unavailable(provider, refusal) }
         }
         const waitMs = Math.max(1, refusal.msBeforeNext)
         if (Date.now() + waitMs > deadline) {
           this.metrics.paceRefused(provider)
-          return waitMs
+          return { ...NO_SLOT, waited, refusedForMs: waitMs }
         }
         await new Promise((resolve): void => void setTimeout(resolve, waitMs))
       }
@@ -133,17 +148,38 @@ export class UpstreamPacer {
   }
 
   /**
-   * Lets a request through when the limiter answered with an error rather than
-   * a verdict, as the budget does; a bug is rethrown instead.
+   * Gives a slot back while its window lasts; in a later window it is no
+   * longer counted.
+   * @param limiter - The provider's limiter.
+   * @param windowEndsAt - When the slot's window ends, in epoch ms.
+   * @returns Nothing; a slot that cannot be given back only lowers the rate.
+   */
+  private async release(limiter: RateLimiterAbstract, windowEndsAt: number): Promise<void> {
+    if (Date.now() >= windowEndsAt) {
+      return
+    }
+    try {
+      await limiter.reward(this.egressId, 1)
+    } catch {
+      this.logger.debug('Could not give back an upstream slot')
+    }
+  }
+
+  /**
+   * Refuses a request when the limiter answered with an error rather than a
+   * verdict: without the shared count no worker knows the rate, and going
+   * over it puts the provider's key at risk. A bug is rethrown instead.
+   * @param provider - The provider key.
    * @param error - What the limiter rejected with.
-   * @returns Undefined: the request goes upstream.
+   * @returns The wait to tell the refused request.
    * @throws The error itself when it is a programming error.
    */
-  private unpaced(error: unknown): undefined {
+  private unavailable(provider: string, error: unknown): number {
     if (isProgrammingError(error)) {
       throw error
     }
-    this.logger.warn(`Upstream pacing unavailable (${errorClass(error)}); request let through`)
-    return undefined
+    this.metrics.paceRefused(provider)
+    this.logger.warn(`Upstream pacing unavailable (${errorClass(error)}); request refused`)
+    return PACE_UNAVAILABLE_WAIT_MS
   }
 }

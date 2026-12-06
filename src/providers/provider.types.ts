@@ -39,7 +39,7 @@ export type CredentialInjection =
   | { kind: 'minted-bearer'; minter: MinterKey }
 
 /** An error an upstream reports in a 2xx body (ProviderDefinition.errorInBody). */
-export type BodyError = 'no-data' | 'rate-limited'
+export type BodyError = 'no-data' | 'rate-limited' | 'credential' | 'failed'
 
 export interface ProviderDefinition {
   key: ProviderKey
@@ -60,8 +60,9 @@ export interface ProviderDefinition {
   noDataBodies?: string[]
   /**
    * Reads an error the upstream reports inside a `200` body, as Last.fm does.
-   * `rate-limited` is handled as the upstream's 429, never stored; `no-data` is
-   * stored like a `noDataBodies` answer.
+   * `no-data` is stored like a `noDataBodies` answer; `rate-limited` is handled
+   * as the upstream's 429, `credential` as its 401 and `failed` as its 503, none
+   * of them stored.
    */
   errorInBody?: (body: Buffer) => BodyError | undefined
   /**

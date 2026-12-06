@@ -31,7 +31,7 @@ import {
   normalizeAcceptLanguage,
 } from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
-import { UpstreamPacer } from './upstream-pacer.js'
+import { type PaceOutcome, UpstreamPacer } from './upstream-pacer.js'
 import { UpstreamClient } from './upstream-client.js'
 import {
   buildOutboundHeaders,
@@ -177,11 +177,14 @@ interface Payment {
    * no minted token right now). Nothing will be fetched, so nothing is charged.
    */
   unreachable?: () => boolean
-  /**
-   * Takes an upstream slot for this request (UpstreamPacer.take): undefined
-   * when it may go upstream, otherwise the milliseconds until a slot frees up.
-   */
-  pace?: () => Promise<number | undefined>
+  /** Takes an upstream slot for this request (paceMiss). */
+  pace?: () => Promise<PacedMiss>
+}
+
+/** The outcome of paceMiss: UpstreamPacer's, or the hit found after the wait. */
+interface PacedMiss extends PaceOutcome {
+  /** The entry another worker stored while this request waited for a slot. */
+  hit?: ProxyResult
 }
 
 /**
@@ -552,7 +555,7 @@ export class ProxyService {
       {
         ...payment,
         unreachable: (): boolean => this.lacksToken(resolved),
-        pace: () => this.pacer.take(request.provider),
+        pace: () => this.paceMiss(request, key),
       },
     )
   }
@@ -612,15 +615,31 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
-          // Before the charge: a request refused here reaches no upstream.
-          const pacedForMs = await payment.pace?.()
-          if (pacedForMs !== undefined) {
-            return stale !== undefined
-              ? this.serveStale(stale, request, 'paced')
-              : this.pacedRefusal(request, pacedForMs)
+          const chargeable = payment.prepaid !== true && payment.unreachable?.() !== true
+          // Paced before the charge, so a request refused here is not charged;
+          // a client known to be over its budget takes no slot.
+          let paced: PacedMiss | undefined
+          if (payment.pace !== undefined) {
+            if (chargeable) {
+              this.budget.assertNotRefused(request.client, request.provider)
+            }
+            paced = await payment.pace()
+            if (paced.hit !== undefined) {
+              return paced.hit
+            }
+            if (paced.refusedForMs !== undefined) {
+              return stale !== undefined
+                ? this.serveStale(stale, request, 'paced')
+                : this.pacedRefusal(request, paced.refusedForMs)
+            }
           }
-          if (payment.prepaid !== true && payment.unreachable?.() !== true) {
-            await this.budget.charge(request.client, request.policy.missCost, request.provider)
+          if (chargeable) {
+            try {
+              await this.budget.charge(request.client, request.policy.missCost, request.provider)
+            } catch (error) {
+              await paced?.release()
+              throw error
+            }
             payment.onPaid?.()
           }
           return load()
@@ -821,18 +840,9 @@ export class ProxyService {
     stale: CachedEntry | undefined,
   ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
-    const recheckHit = await this.redis.get(key)
-    if (recheckHit !== null && recheckHit.freshUntil > this.nowSec()) {
-      // Counted as the hit it is. This request ran the loader rather than
-      // joining one - `coalesced` belongs to the callers that awaited someone
-      // else's flight, which SingleFlightService counts as they join - and it
-      // is answered from Redis with `X-Cache: HIT`, so counting it as a join
-      // both overstated coalescing and lost a hit.
-      this.metrics.cacheHit(request.provider)
-      this.logger.debug(
-        `HIT*   ${request.provider} ${request.method} ${request.safePath} (post-queue)`,
-      )
-      return this.toHit(recheckHit)
+    const recheckHit = await this.recheckHit(request, key)
+    if (recheckHit !== undefined) {
+      return recheckHit
     }
 
     let fetched: { raw: UpstreamResponse; upstreamUrl: UpstreamUrl }
@@ -859,11 +869,13 @@ export class ProxyService {
       throw error
     }
     const { raw, upstreamUrl } = fetched
+    const bodyError = this.errorInBody(resolved, raw)
 
-    if (this.isCredentialStateOracle(resolved, raw.status)) {
-      // An upstream 401/403 tells the client whether our key is missing, valid,
-      // revoked or throttled. Answer with a proxy-owned failure instead, and
-      // never cache it: the credential state can change at any time.
+    if (this.isCredentialStateOracle(resolved, raw.status) || bodyError === 'credential') {
+      // An upstream 401/403, or a credential error in a 200 body, tells the
+      // client whether our key is missing, valid, revoked or throttled. Answer
+      // with a proxy-owned failure instead, and never cache it: the credential
+      // state can change at any time.
       this.metrics.upstreamAuthFailure(request.provider)
       this.logger.error(
         `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
@@ -876,13 +888,14 @@ export class ProxyService {
         : this.proxyOwnedFailure()
     }
 
-    // Last.fm reports a rate limit inside a 200: it is handled as the 429 it is,
-    // so it is never stored as data.
-    const bodyError = this.errorInBody(resolved, raw)
+    // Last.fm may report a rate limit or a backend failure inside a 200: each
+    // is handled as the status it stands for, so it is never stored as data.
+    const bodyErrorStatus =
+      bodyError === 'rate-limited' ? 429 : bodyError === 'failed' ? 503 : undefined
     const upstreamResponse = this.sanitizeUpstreamResponse(
       resolved,
       request.provider,
-      bodyError === 'rate-limited' ? { ...raw, status: 429 } : raw,
+      bodyErrorStatus === undefined ? raw : { ...raw, status: bodyErrorStatus },
     )
     const nowSec = this.nowSec()
     const policy = request.policy
@@ -1306,6 +1319,9 @@ export class ProxyService {
         maxBytes: this.maxBytes(),
         maxFetchBytes: this.maxFetchBytes(),
         maxDownloadingBytes: this.maxDownloadingBytes(),
+        // Each redirect is another upstream request, which the one slot a paced
+        // provider's miss holds does not cover.
+        ...(resolved.upstreamPerSecond === undefined ? {} : { maxRedirects: 0 }),
       })
     } catch (error) {
       // An unreachable, timed-out or oversized upstream is not a fault in this
@@ -1370,6 +1386,51 @@ export class ProxyService {
       cache: 'MISS',
       ageSec: 0,
     }
+  }
+
+  /**
+   * Takes an upstream slot for a miss. After waiting for one, the cache is read
+   * again: another worker may have stored the entry meanwhile (many installs
+   * refreshing the same chart at once), and then the slot is given back.
+   * @param request - The guarded request.
+   * @param key - The Redis cache key for this request.
+   * @returns The pacer's outcome, or the hit found after the wait.
+   */
+  private async paceMiss(request: GuardedRequest, key: string): Promise<PacedMiss> {
+    const outcome = await this.pacer.take(request.provider)
+    if (!outcome.waited) {
+      return outcome
+    }
+    const hit = await this.recheckHit(request, key)
+    if (hit === undefined) {
+      return outcome
+    }
+    await outcome.release()
+    return { ...outcome, hit }
+  }
+
+  /**
+   * Reads the cache again for a miss, which another request may have filled
+   * since it was first read.
+   * @param request - The guarded request.
+   * @param key - The Redis cache key for this request.
+   * @returns The HIT, or undefined when the entry is still missing or stale.
+   */
+  private async recheckHit(request: GuardedRequest, key: string): Promise<ProxyResult | undefined> {
+    const cached = await this.redis.get(key)
+    if (cached === null || cached.freshUntil <= this.nowSec()) {
+      return undefined
+    }
+    // Counted as the hit it is. This request ran the loader rather than
+    // joining one - `coalesced` belongs to the callers that awaited someone
+    // else's flight, which SingleFlightService counts as they join - and it
+    // is answered from Redis with `X-Cache: HIT`, so counting it as a join
+    // both overstated coalescing and lost a hit.
+    this.metrics.cacheHit(request.provider)
+    this.logger.debug(
+      `HIT*   ${request.provider} ${request.method} ${request.safePath} (post-queue)`,
+    )
+    return this.toHit(cached)
   }
 
   /**

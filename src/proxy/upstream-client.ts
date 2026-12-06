@@ -57,6 +57,8 @@ export class UpstreamClient {
     maxFetchBytes: number
     /** Cap on body bytes held by all fetches in progress. Unlimited when absent. */
     maxDownloadingBytes?: number
+    /** How many redirects to follow; MAX_REDIRECTS when absent. */
+    maxRedirects?: number
   }): Promise<UpstreamResponse> {
     const safeUrl = input.safeUrl
     const controller = new AbortController()
@@ -106,6 +108,7 @@ export class UpstreamClient {
    * @param input.method - The request method.
    * @param input.headers - The outbound headers.
    * @param input.credentialHeaders - Header names carrying an injected credential.
+   * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
    * @param signal - Aborts the whole chain at the request's deadline.
    * @returns The final response, and whether it came from another origin.
    * @throws UpstreamException for a refused redirect or too many of them.
@@ -117,6 +120,7 @@ export class UpstreamClient {
       method: 'GET' | 'HEAD'
       headers: Record<string, string>
       credentialHeaders?: readonly string[]
+      maxRedirects?: number
     },
     signal: AbortSignal,
   ): Promise<{ res: Response; crossOrigin: boolean }> {
@@ -141,7 +145,9 @@ export class UpstreamClient {
 
       // Reasons are fixed text: the target itself may carry anything.
       const refusal =
-        hops >= MAX_REDIRECTS ? 'too many redirects' : redirectRefusal(original, target)
+        hops >= (input.maxRedirects ?? MAX_REDIRECTS)
+          ? 'too many redirects'
+          : redirectRefusal(original, target)
       if (refusal !== undefined) {
         this.logger.warn(`Upstream redirect refused for ${input.safeUrl}: ${refusal}`)
         throw new UpstreamException(
