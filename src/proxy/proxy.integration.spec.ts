@@ -836,6 +836,25 @@ describe('Proxy integration', (): void => {
     expect(upstream.countForHost('api.music.apple.com')).toBe(1)
   })
 
+  it('o3. serves the RadioBrowser directory but refuses its click counter, without fetching it', async (): Promise<void> => {
+    // RadioBrowser counts a click once a day per caller address: relayed,
+    // every listener would count as the proxy's address.
+    upstream.on(
+      (u): boolean => u.hostname === 'all.api.radio-browser.info',
+      (): MockReply => json([]),
+    )
+
+    const directory = await api().get('/v1/radiobrowser/json/stations/search?name=jazz')
+    const click = await api().get('/v1/radiobrowser/json/url/96062a7b-0601-11e8-ae97-52543be04c81')
+
+    expect(directory.status).toBe(200)
+    expect(click.status).toBe(404)
+    expect(click.body.message).toBe('Unknown provider')
+    expect(upstream.calls.map((call): string => new URL(call.url).pathname)).toEqual([
+      '/json/stations/search',
+    ])
+  })
+
   it('p. H8/D4: refuses an unconfigured provider and a disallowed path exactly like an unknown one', async (): Promise<void> => {
     const unconfigured = await api().get('/v1/qobuz/api.json/0.2/album/get?album_id=1')
     const refusedPath = await api().get('/v1/applemusic/v1/me/library/albums')

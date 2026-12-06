@@ -266,13 +266,13 @@ The provider key is the first path segment after `/v1/`. Only the listed paths a
 | `itunes` | https://itunes.apple.com | all | 1 |
 | `archive` | https://archive.org | all | 1 |
 | `phishin` | https://phish.in | all | 1 |
-| `radiobrowser` | https://all.api.radio-browser.info | all | 1 |
+| `radiobrowser` | https://all.api.radio-browser.info | `/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats`, `/json/tags` (not the click counter `/json/url/`) | 1 |
 | `applemusic` | https://api.music.apple.com | `/v1/catalog/` | 2 |
 | `lastfm` | https://ws.audioscrobbler.com | `/2.0/` | 5 |
 | `acoustid` | https://api.acoustid.org | `/v2/lookup` | 5 |
 | `qobuz` | https://www.qobuz.com | `/api.json/0.2/` minus login, logout, `track/getFileUrl` and the favorite/playlist mutations. **Not usable today:** Qobuz requires a user token. | 1 |
 | `spotify` | https://api.spotify.com | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/{id}` and its `/tracks`, `/items`, `/images` | 2 |
-| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists/` unless the deployment switches it off | 2 |
+| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists` unless the deployment switches it off | 2 |
 
 A prefix without a trailing slash matches at a path-segment boundary: `/v1/albums` serves `/v1/albums` and `/v1/albums/...`, not `/v1/albumsX`.
 

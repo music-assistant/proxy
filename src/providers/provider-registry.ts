@@ -30,13 +30,19 @@ export const SPOTIFY_PLAYLIST_PAGE_PATH = /^\/v1\/playlists\/([^/]+)\/(?:tracks|
  */
 const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|images))?\/?$/i
 
-/** The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on. */
-export const TIDAL_PLAYLIST_PREFIX = '/v2/playlists/'
+/**
+ * The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on:
+ * the collection (`/v2/playlists?filter[id]=`) and everything below it, matched
+ * at a segment boundary like the other Tidal prefixes.
+ */
+export const TIDAL_PLAYLIST_PREFIX = '/v2/playlists'
 
 /** The policy row for Tidal playlists, added with the prefix above. */
 export const TIDAL_PLAYLIST_ROW: PolicyRow = {
   id: 'tidal.playlist',
-  match: { pathPrefix: TIDAL_PLAYLIST_PREFIX },
+  // A pattern rather than the prefix: a row's prefix is a plain prefix and
+  // would also match `/v2/playlistsX`.
+  match: { pathPattern: /^\/v2\/playlists(?:\/|$)/i },
   ttlSec: HOUR,
   mode: 'fixed',
   negativeTtlSec: 10 * MINUTE,
@@ -156,6 +162,16 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://all.api.radio-browser.info',
     policies: [{ id: 'radiobrowser.default', ttlSec: DAY, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
+    // The directory only. The click counter (`/json/url/{uuid}`) counts each
+    // caller's address once a day, so through the proxy every listener would
+    // count as the proxy's one address.
+    allowedPathPrefixes: [
+      '/json/countrycodes',
+      '/json/languages',
+      '/json/stations',
+      '/json/stats',
+      '/json/tags',
+    ],
   },
   applemusic: {
     key: 'applemusic',
