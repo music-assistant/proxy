@@ -72,14 +72,30 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.theaudiodb.noDataBodies).toEqual(['{"Message":"No data found"}'])
   })
 
-  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained', (): void => {
+  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except the three with a reason', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
-    // requests for nothing in return.
+    // requests for nothing in return. archive.org and phish.in also serve
+    // audio files, which the proxy never fetches or stores. RadioBrowser's host
+    // also counts clicks per caller address, which the proxy must not relay.
+    const scoped: Partial<Record<ProviderKey, string[]>> = {
+      archive: ['/advancedsearch.php', '/metadata/'],
+      phishin: ['/api/v2/'],
+      radiobrowser: [
+        '/json/countrycodes',
+        '/json/languages',
+        '/json/stations',
+        '/json/stats',
+        '/json/tags',
+      ],
+    }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
         continue
       }
-      expect(definition.allowedPathPrefixes).toBeUndefined()
+      expect([definition.key, definition.allowedPathPrefixes]).toEqual([
+        definition.key,
+        scoped[definition.key],
+      ])
     }
   })
 })
@@ -199,6 +215,23 @@ describe('isPathAllowed', (): void => {
     expect(isPathAllowed(PROVIDERS.qobuz, '/api.json/0.2/track/get')).toBe(true)
   })
 
+  it('serves the RadioBrowser directory Music Assistant reads, and not its click counter', (): void => {
+    const station = '96062a7b-0601-11e8-ae97-52543be04c81'
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/countrycodes')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/countrycodes/NL')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/languages')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/languages/dutch')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stations')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stations/search')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/stations/byuuid/${station}`)).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stats')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/tags')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/tags/jazz')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/url/${station}`)).toBe(false)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/vote/${station}`)).toBe(false)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stationsx')).toBe(false)
+  })
+
   it('C4 (allowlist oracle): serves the real theaudiodb and fanarttv paths and nothing else', (): void => {
     expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v2/json/artist/1')).toBe(true)
     // v1 spells the key in the path. The json shape is refused earlier by the
@@ -210,6 +243,20 @@ describe('isPathAllowed', (): void => {
     expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v3/json/artist/1')).toBe(false)
     expect(isPathAllowed(PROVIDERS.fanarttv, '/v3/music/mbid')).toBe(true)
     expect(isPathAllowed(PROVIDERS.fanarttv, '/nope/here')).toBe(false)
+  })
+
+  it('serves the archive.org and phish.in metadata Music Assistant reads, and no audio', (): void => {
+    expect(isPathAllowed(PROVIDERS.archive, '/advancedsearch.php')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.archive, '/metadata/gd1977-05-08.sbd.miller')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.archive, '/download/gd1977/gd77-05-08d1t01.mp3')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.archive, '/serve/gd1977/gd77-05-08d1t01.flac')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.archive, '/details/gd1977-05-08.sbd.miller')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.archive, '/advancedsearch.phpX')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.archive, '/advancedsearch.php/anything')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.phishin, '/api/v2/shows/1997-11-22')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.phishin, '/api/v2/search/tweezer')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.phishin, '/blob/v4wjm3bxxd7mntc7ccs4f9gh8ymg.mp3')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.phishin, '/api/v1/shows')).toBe(false)
   })
 
   it('allows anything for a provider with no constraints', (): void => {
@@ -305,6 +352,7 @@ describe('spotify and tidal', (): void => {
 
   it.each([
     '/v2/playlists/0b6c2a3f',
+    '/v2/playlists',
     '/v2/userCollections/1',
     '/v2/searchResultsX',
     '/v2/searchHistory',
@@ -321,6 +369,14 @@ describe('spotify and tidal', (): void => {
     expect(resolvePolicy(withPlaylists.policies, '/v2/playlists/0b6c2a3f', '').id).toBe(
       'tidal.playlist',
     )
+    // The collection form, as for albums and tracks, at a segment boundary.
+    expect(served(withPlaylists, '/v2/playlists')).toBe(true)
+    expect(served(withPlaylists, '/v2/playlists/')).toBe(true)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlists', 'filter[id]=0b6c2a3f').id).toBe(
+      'tidal.playlist',
+    )
+    expect(served(withPlaylists, '/v2/playlistsX')).toBe(false)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlistsX', '').id).toBe('tidal.catalog')
     // Still the last row, and the shared registry is untouched.
     expect(withPlaylists.policies.slice(-1)[0]).toBe(PROVIDERS.tidal.policies.slice(-1)[0])
     expect(withPlaylists.policies.slice(-1)[0]?.match).toBeUndefined()
@@ -403,7 +459,7 @@ describe('spotify and tidal', (): void => {
     ]).toEqual([h, 'fixed', 2, 600, h])
   })
 
-  it('gives search and playlist rows a 1-hour stale window and every other row 7 days', (): void => {
+  it('gives search and playlist rows a 1-hour stale window, live rows none and every other row 7 days', (): void => {
     // Decision 21, over every provider: a row added later has to be placed on
     // one side or the other here.
     const hour = 3600
@@ -427,8 +483,11 @@ describe('spotify and tidal', (): void => {
       'tidal.playlist',
       'tidal.search',
     ])
-    const others = [...windows].filter(([, window]) => window !== hour)
-    expect(others.length).toBe(18)
+    // Live data is wrong once it is past, so it has no stale window at all.
+    const none = [...windows].filter(([, window]) => window === 0).map(([id]) => id)
+    expect(none).toEqual(['radioparadise.live'])
+    const others = [...windows].filter(([, window]) => window !== hour && window !== 0)
+    expect(others.length).toBe(20)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }
