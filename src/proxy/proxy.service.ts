@@ -9,7 +9,11 @@ import { runtimeSecretValues } from '../credentials/redaction.js'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
-import { ProviderDefinition, ResolvedProvider } from '../providers/provider.types.js'
+import {
+  type BodyError,
+  ProviderDefinition,
+  ResolvedProvider,
+} from '../providers/provider.types.js'
 import {
   injectedCredentialNames,
   isPathAllowed,
@@ -27,6 +31,7 @@ import {
   normalizeAcceptLanguage,
 } from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
+import { UpstreamPacer } from './upstream-pacer.js'
 import { UpstreamClient } from './upstream-client.js'
 import {
   buildOutboundHeaders,
@@ -172,6 +177,11 @@ interface Payment {
    * no minted token right now). Nothing will be fetched, so nothing is charged.
    */
   unreachable?: () => boolean
+  /**
+   * Takes an upstream slot for this request (UpstreamPacer.take): undefined
+   * when it may go upstream, otherwise the milliseconds until a slot frees up.
+   */
+  pace?: () => Promise<number | undefined>
 }
 
 /**
@@ -230,6 +240,7 @@ export class ProxyService {
     private readonly config: ConfigService,
     private readonly budget: BudgetService,
     private readonly minters: MinterRegistry,
+    private readonly pacer: UpstreamPacer,
   ) {}
 
   /**
@@ -538,7 +549,11 @@ export class ProxyService {
       onJoin,
       () => this.loadMiss(resolved, request, key, canon, stale),
       stale,
-      { ...payment, unreachable: (): boolean => this.lacksToken(resolved) },
+      {
+        ...payment,
+        unreachable: (): boolean => this.lacksToken(resolved),
+        pace: () => this.pacer.take(request.provider),
+      },
     )
   }
 
@@ -597,6 +612,13 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
+          // Before the charge: a request refused here reaches no upstream.
+          const pacedForMs = await payment.pace?.()
+          if (pacedForMs !== undefined) {
+            return stale !== undefined
+              ? this.serveStale(stale, request, 'paced')
+              : this.pacedRefusal(request, pacedForMs)
+          }
           if (payment.prepaid !== true && payment.unreachable?.() !== true) {
             await this.budget.charge(request.client, request.policy.missCost, request.provider)
             payment.onPaid?.()
@@ -854,7 +876,14 @@ export class ProxyService {
         : this.proxyOwnedFailure()
     }
 
-    const upstreamResponse = this.sanitizeUpstreamResponse(resolved, request.provider, raw)
+    // Last.fm reports a rate limit inside a 200: it is handled as the 429 it is,
+    // so it is never stored as data.
+    const bodyError = this.errorInBody(resolved, raw)
+    const upstreamResponse = this.sanitizeUpstreamResponse(
+      resolved,
+      request.provider,
+      bodyError === 'rate-limited' ? { ...raw, status: 429 } : raw,
+    )
     const nowSec = this.nowSec()
     const policy = request.policy
     const storedHeaders = this.redactHeaderValues(
@@ -887,7 +916,7 @@ export class ProxyService {
     if (status >= 200 && status <= 299 && !upstreamResponse.tooLarge) {
       // A provider's own "nothing here" answer says what a 404 says, so it is
       // kept like one, and data added upstream shows up within a negative TTL.
-      const noData = this.isNoDataAnswer(resolved, upstreamResponse.body)
+      const noData = bodyError === 'no-data' || this.isNoDataAnswer(resolved, upstreamResponse.body)
       // The row decides: `floor` honours the upstream's directives raised to the
       // row TTL, `fixed` stores for the row TTL whatever they say. The cap is
       // the usual maximum, or the row's own TTL when that is longer.
@@ -1344,6 +1373,26 @@ export class ProxyService {
   }
 
   /**
+   * The answer to a miss refused because its provider's upstream rate is
+   * taken: a 429 with the generic upstream-failure body, as the upstream's own
+   * 429 would be, and the wait for a free slot as Retry-After. Nothing is
+   * fetched and nothing is charged.
+   * @param request - The guarded request.
+   * @param waitMs - Milliseconds until a slot frees up.
+   * @returns The 429 MISS; never cached.
+   */
+  private pacedRefusal(request: GuardedRequest, waitMs: number): ProxyResult {
+    this.logger.debug(`PACED  ${request.provider} ${request.method} ${request.safePath}`)
+    return {
+      status: 429,
+      headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(Math.ceil(waitMs / 1000)) },
+      body: Buffer.from(GENERIC_ERROR_BODY),
+      cache: 'MISS',
+      ageSec: 0,
+    }
+  }
+
+  /**
    * Whether a provider needs a minted token and has none right now, so a miss
    * for it cannot reach the upstream.
    * @param resolved - The resolved provider definition.
@@ -1595,6 +1644,19 @@ export class ProxyService {
       this.config.get('MAX_DOWNLOADING_BYTES') ?? DEFAULT_MAX_DOWNLOADING_BYTES,
     )
     return Math.max(configured, this.maxFetchBytes())
+  }
+
+  /**
+   * The error a provider reports inside a 2xx body, if it declares how to read one.
+   * @param resolved - The resolved provider definition.
+   * @param raw - The upstream response.
+   * @returns The error, or undefined for an answer without one.
+   */
+  private errorInBody(resolved: ResolvedProvider, raw: UpstreamResponse): BodyError | undefined {
+    if (raw.status < 200 || raw.status > 299 || raw.tooLarge) {
+      return undefined
+    }
+    return resolved.errorInBody?.(raw.body)
   }
 
   /**

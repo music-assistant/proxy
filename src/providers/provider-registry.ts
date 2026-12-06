@@ -1,5 +1,10 @@
 import type { PolicyRow } from './policy.types.js'
-import { ProviderDefinition, ProviderKey, RegisteredProvider } from './provider.types.js'
+import {
+  type BodyError,
+  ProviderDefinition,
+  ProviderKey,
+  RegisteredProvider,
+} from './provider.types.js'
 
 const MINUTE = 60
 const HOUR = 60 * MINUTE
@@ -10,6 +15,36 @@ const DAY = 24 * HOUR
  * "recommendations" row): charts, tag and geo top lists, and per-user data.
  */
 const LASTFM_LIST_METHOD = /^(?:chart\.|geo\.|tag\.gettop|user\.)/i
+
+/** Last.fm's error code for "rate limit exceeded". */
+const LASTFM_RATE_LIMITED = 29
+
+/** The largest body read for a Last.fm error; its error answers are a short object. */
+const LASTFM_ERROR_MAX_BYTES = 1024
+
+/**
+ * Reads a Last.fm JSON error body (`{"error":6,"message":"…"}`), which Last.fm
+ * may send with a `200`.
+ * @param body - The response body.
+ * @returns `rate-limited` for error 29, `no-data` for any other error code,
+ * undefined for an answer without one.
+ */
+function lastfmErrorInBody(body: Buffer): BodyError | undefined {
+  if (body.length > LASTFM_ERROR_MAX_BYTES) {
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.toString('utf8'))
+  } catch {
+    return undefined
+  }
+  const code = (parsed as { error?: unknown } | null)?.error
+  if (typeof code !== 'number') {
+    return undefined
+  }
+  return code === LASTFM_RATE_LIMITED ? 'rate-limited' : 'no-data'
+}
 
 /** A Spotify search for a recording or release code, which names one item for good. */
 const SPOTIFY_CODE_QUERY = /\b(?:isrc|upc):/i
@@ -230,6 +265,10 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       },
     ],
     errorTtlSec: 60,
+    errorInBody: lastfmErrorInBody,
+    // Last.fm allows 5 requests a second per calling address, averaged over five
+    // minutes, and may suspend a key that keeps going over.
+    upstreamPerSecond: 4,
     credentials: [{ kind: 'query', name: 'api_key', secret: 'lastfm_api_key' }],
     allowedPathPrefixes: ['/2.0/'],
   },

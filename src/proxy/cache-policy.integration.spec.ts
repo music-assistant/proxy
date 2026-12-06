@@ -11,6 +11,12 @@ import type { CachedEntry, ProxyResult } from './proxy.models.js'
 import { ProxyService } from './proxy.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import type { FetchFn } from './upstream-client.js'
+import {
+  MAX_PACE_WAIT_MS,
+  PACE_LIMITERS,
+  type PaceLimiters,
+  UpstreamPacer,
+} from './upstream-pacer.js'
 
 setupTestEnv()
 
@@ -602,6 +608,75 @@ describe('cache policy through the proxy', (): void => {
       const res = await api().get(lrclib())
 
       expect(res.headers['cache-control']).toBe(`private, max-age=${LRCLIB_TTL}`)
+    })
+  })
+
+  describe('Last.fm', (): void => {
+    const lastfm = (): string =>
+      `/v1/lastfm/2.0/?method=artist.getSimilar&mbid=${(pathSeq += 1)}&format=json`
+    let pacer: UpstreamPacer
+
+    beforeEach(async (): Promise<void> => {
+      pacer = app.get(UpstreamPacer)
+      pacer.maxWaitMs = 0
+      // The rate is a shared limiter that outlives a test; start each one with it unused.
+      await app.get<PaceLimiters>(PACE_LIMITERS).lastfm.delete('all')
+    })
+
+    afterAll((): void => {
+      pacer.maxWaitMs = MAX_PACE_WAIT_MS
+    })
+
+    it('keeps an error answered with a 200 for the negative TTL, as it came', async (): Promise<void> => {
+      const body = '{"message":"The artist you supplied could not be found","error":6}'
+      upstream.answer({ status: 200, body })
+
+      const res = await api().get(lastfm())
+
+      expect(res.status).toBe(200)
+      expect(res.text).toBe(body)
+      expect(res.headers['cache-control']).toBe(`private, max-age=${DAY}`)
+      const [key] = await redis.keys('mapx:v3:*')
+      expect(await redis.ttl(key)).toBeLessThanOrEqual(DAY)
+    })
+
+    it('answers a rate-limit error in a 200 as a 429 and stores nothing', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"message":"Rate Limit Exceeded","error":29}' })
+
+      const res = await api().get(lastfm())
+
+      expect(res.status).toBe(429)
+      expect(res.text).toBe('{"error":"Upstream request failed"}')
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+    })
+
+    it('refuses a miss over the upstream rate before it is fetched or charged', async (): Promise<void> => {
+      for (let n = 0; n < 4; n += 1) {
+        await api().get(lastfm()).expect(200)
+      }
+      const before = charged('lastfm')
+
+      const refused = await api().get(lastfm())
+
+      expect(refused.status).toBe(429)
+      expect(refused.headers['retry-after']).toBe('1')
+      expect(refused.headers['x-cache']).toBe('MISS')
+      expect(upstream.calls).toBe(4)
+      expect(charged('lastfm')).toBe(before)
+    })
+
+    it('serves a stale copy when the upstream rate is taken', async (): Promise<void> => {
+      const path = lastfm()
+      await api().get(path).expect(200)
+      advance(7 * DAY + HOUR)
+      for (let n = 0; n < 3; n += 1) {
+        await api().get(lastfm()).expect(200)
+      }
+
+      const res = await api().get(path)
+
+      expect(res.headers['x-cache']).toBe('STALE')
+      expect(upstream.calls).toBe(4)
     })
   })
 
