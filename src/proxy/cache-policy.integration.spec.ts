@@ -95,6 +95,12 @@ describe('cache policy through the proxy', (): void => {
         providers: Record<string, { budgetPointsCharged?: number } | undefined>
       }
     ).providers[provider]?.budgetPointsCharged ?? 0
+  const coolDownRefused = (provider: string): number =>
+    (
+      app.get(MetricsService).snapshot() as {
+        providers: Record<string, { coolDownRefused?: number } | undefined>
+      }
+    ).providers[provider]?.coolDownRefused ?? 0
   const stale = (): number =>
     (app.get(MetricsService).snapshot() as { totals: { cacheStale: number } }).totals.cacheStale
 
@@ -322,6 +328,64 @@ describe('cache policy through the proxy', (): void => {
       expect(upstream.calls).toBe(1)
       expect(after.headers['x-cache']).toBe('MISS')
       expect(after.body).toEqual({ v: 2 })
+    })
+
+    it('answers 429 without asking or charging during the cool-down when no stale copy is held', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{"slow":"down"}', headers: { 'retry-after': '120' } })
+      const first = await api().get(lrclib())
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const before = charged('lrclib')
+      const refusedBefore = coolDownRefused('lrclib')
+
+      advance(30)
+      const cooling = await api().get(lrclib())
+      // answer() restarted the count: nothing was asked during the cool-down.
+      const askedWhileCooling = upstream.calls
+      advance(91)
+      const after = await api().get(lrclib())
+
+      expect(first.status).toBe(429)
+      expect(cooling.status).toBe(429)
+      expect(cooling.headers['x-cache']).toBe('MISS')
+      expect(cooling.headers['cache-control']).toBe('no-store')
+      expect(cooling.body).toEqual({ error: 'Upstream request failed' })
+      // An anonymous provider's Retry-After is relayed, so the time left is too.
+      expect(cooling.headers['retry-after']).toBe('90')
+      expect(askedWhileCooling).toBe(0)
+      expect(coolDownRefused('lrclib')).toBe(refusedBefore + 1)
+      expect(after.status).toBe(200)
+      expect(after.headers['x-cache']).toBe('MISS')
+      expect(charged('lrclib')).toBe(before + 1)
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(1)
+    })
+
+    it('answers a credentialed provider cooling down like its upstream 429, without Retry-After', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
+      const first = await api().get(apple())
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const before = charged('applemusic')
+
+      const cooling = await api().get(apple())
+
+      expect(cooling.status).toBe(429)
+      expect(cooling.headers['retry-after']).toBeUndefined()
+      expect(cooling.headers['x-cache']).toBe(first.headers['x-cache'])
+      expect(cooling.headers['content-type']).toBe(first.headers['content-type'])
+      expect(cooling.text).toBe(first.text)
+      expect(upstream.calls).toBe(0)
+      expect(charged('applemusic')).toBe(before)
+    })
+
+    it('refuses a Range request without asking during the cool-down', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '120' } })
+      await api().get(lrclib())
+      upstream.answer({ status: 206, body: '{"v":2}' })
+
+      const res = await api().get(lrclib()).set('Range', 'bytes=0-1')
+
+      expect(res.status).toBe(429)
+      expect(res.headers['x-cache']).toBe('MISS')
+      expect(upstream.calls).toBe(0)
     })
 
     it('caps the cool-down at five minutes', async (): Promise<void> => {
