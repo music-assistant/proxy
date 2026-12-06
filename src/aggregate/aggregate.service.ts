@@ -3,6 +3,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import type { Redis } from 'ioredis'
 import type { ProxyClient } from '../auth/auth.types.js'
+import { BudgetService } from '../budget/budget.service.js'
 import { type AggregatePieceResult, MetricsService } from '../metrics/metrics.service.js'
 import { PROVIDERS } from '../providers/provider-registry.js'
 import type { ProxyResult } from '../proxy/proxy.models.js'
@@ -57,6 +58,7 @@ export class AggregateService {
   constructor(
     private readonly proxy: ProxyService,
     private readonly metrics: MetricsService,
+    private readonly budget: BudgetService,
     @Inject(STATE_REDIS_CLIENT) private readonly stateRedis: Redis,
     configService: ConfigService,
   ) {
@@ -76,9 +78,14 @@ export class AggregateService {
     client: ProxyClient,
     arrivedAt: number,
   ): Promise<AggregateAnswer> {
-    const refresh = query.refresh && (await this.claimRefresh(client, query))
+    const deadlineAt = arrivedAt + this.deadlineMs
+    // A client its budget refuses cannot pay for a refresh, so it claims none.
+    const refresh =
+      query.refresh &&
+      !this.budget.refuses(client) &&
+      (await this.claimRefresh(client, query, deadlineAt))
     const pieces = new PieceFetcher(this.proxy, this.metrics, client, this.now, {
-      deadlineAt: arrivedAt + this.deadlineMs,
+      deadlineAt,
       maxPoints: this.maxPoints,
       background: query.background,
       refresh,
@@ -119,25 +126,26 @@ export class AggregateService {
    * Claims this client's forced refresh of the item for the next hour.
    * @param client - The caller.
    * @param query - The item.
+   * @param deadlineAt - Epoch ms after which the claim is no longer waited for.
    * @returns True when the refresh may run; false within the hour, or while
-   *   the state store cannot answer, when the request is a normal one.
+   *   the state store cannot answer by the deadline, when the request is a
+   *   normal one.
    */
-  private async claimRefresh(client: ProxyClient, query: AggregateQuery): Promise<boolean> {
+  private async claimRefresh(
+    client: ProxyClient,
+    query: AggregateQuery,
+    deadlineAt: number,
+  ): Promise<boolean> {
     const item = createHash('sha256')
       .update(query.kind + query.itemKey)
       .digest('hex')
-    try {
-      const claimed = await this.stateRedis.set(
-        `aggrefresh:${client.clientId}:${item}`,
-        '1',
-        'EX',
-        REFRESH_INTERVAL_SEC,
-        'NX',
+    const claiming = this.stateRedis
+      .set(`aggrefresh:${client.clientId}:${item}`, '1', 'EX', REFRESH_INTERVAL_SEC, 'NX')
+      .then(
+        (reply): boolean => reply === 'OK',
+        (): boolean => false,
       )
-      return claimed === 'OK'
-    } catch {
-      return false
-    }
+    return (await untilDeadline(claiming, deadlineAt - this.now())) === true
   }
 }
 
@@ -244,19 +252,11 @@ class PieceFetcher implements PieceSource {
     fetching: Promise<ProxyResult>,
     remainingMs: number,
   ): Promise<ProxyResult | 'deadline' | 'failed'> {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<'deadline'>((resolve): void => {
-      timer = setTimeout((): void => resolve('deadline'), remainingMs)
-    })
     const settled = fetching.catch((error: unknown): 'failed' => {
       this.logger.warn(`Aggregate piece failed (${errorClass(error)})`)
       return 'failed'
     })
-    try {
-      return await Promise.race([settled, deadline])
-    } finally {
-      clearTimeout(timer)
-    }
+    return untilDeadline(settled, remainingMs)
   }
 
   /**
@@ -288,6 +288,27 @@ class PieceFetcher implements PieceSource {
   private count(result: AggregatePieceResult): void {
     this.counts[result] += 1
     this.metrics.aggregatePiece(result)
+  }
+}
+
+/**
+ * Waits for a promise that never rejects until the deadline.
+ * @param settling - The promise.
+ * @param remainingMs - Milliseconds left.
+ * @returns Its value; `deadline` when the deadline came first.
+ */
+async function untilDeadline<T>(
+  settling: Promise<T>,
+  remainingMs: number,
+): Promise<T | 'deadline'> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<'deadline'>((resolve): void => {
+    timer = setTimeout((): void => resolve('deadline'), remainingMs)
+  })
+  try {
+    return await Promise.race([settling, deadline])
+  } finally {
+    clearTimeout(timer)
   }
 }
 

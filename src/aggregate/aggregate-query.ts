@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common'
+import { isDeniedQueryParam } from '../credentials/credential-names.js'
 
 /** The kinds of item an aggregate describes. */
 export type AggregateKind = 'artist' | 'album' | 'track'
@@ -42,7 +43,7 @@ export interface AggregateQuery {
   background: boolean
   /** `refresh=1`: a user's forced refresh. */
   refresh: boolean
-  /** The normalized query without `refresh` and `priority`: names the item for the refresh limit. */
+  /** The normalized evidence: names the item for the refresh limit. */
   itemKey: string
 }
 
@@ -130,7 +131,7 @@ export function parseAggregateQuery(kind: AggregateKind, rawQuery: string): Aggr
   }
 
   const itemKey = new URLSearchParams()
-  for (const name of [...EVIDENCE, 'services']) {
+  for (const name of EVIDENCE) {
     for (const value of all(name)) {
       itemKey.append(name, value)
     }
@@ -162,18 +163,37 @@ function normalizeUuid(value: string): string | undefined {
 /**
  * Checks a service URL, which is used verbatim.
  * @param value - The value sent.
- * @returns The value, or undefined unless it is an http(s) URL of at most 512 characters.
+ * @returns The value, or undefined unless it is an http(s) URL of at most 512
+ *   characters without credentials.
  */
 function normalizeUrl(value: string): string | undefined {
   if (value.length > MAX_URL_LENGTH) {
     return undefined
   }
+  let url: URL
   try {
-    const { protocol } = new URL(value)
-    return protocol === 'http:' || protocol === 'https:' ? value : undefined
+    url = new URL(value)
   } catch {
     return undefined
   }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return undefined
+  }
+  return carriesCredentials(url) ? undefined : value
+}
+
+/**
+ * Whether a URL carries credentials: userinfo, or a parameter the credential
+ * guard refuses, in its query or its fragment (where OAuth puts a token).
+ * @param url - The parsed URL.
+ * @returns True when it does.
+ */
+function carriesCredentials(url: URL): boolean {
+  if (url.username !== '' || url.password !== '') {
+    return true
+  }
+  const names = [...url.searchParams.keys(), ...new URLSearchParams(url.hash.slice(1)).keys()]
+  return names.some((name) => isDeniedQueryParam(name))
 }
 
 /**

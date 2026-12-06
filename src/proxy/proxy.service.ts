@@ -159,6 +159,19 @@ interface Negotiation {
   variant?: string
 }
 
+/**
+ * Thrown inside a flight whose leader the fleet cap refused, so each caller
+ * of the flight answers it under its own priority.
+ */
+class FleetRefusal extends Error {
+  /**
+   * @param background - Whether the leader asked as background work.
+   */
+  constructor(readonly background: boolean) {
+    super('Fleet cap refused the miss')
+  }
+}
+
 /** Why a miss this request led was not fetched. */
 export type MissRefusal = { by: 'budget'; retryAfterSec: number } | { by: 'fleet' }
 
@@ -657,9 +670,14 @@ export class ProxyService {
    * The flight slot is freed before its promise settles, so the retry finds
    * either nothing in flight or a newer flight.
    *
+   * A fleet cap refusal is answered by each caller under its own priority:
+   * an interactive joiner of a background leader may still fit the cap that
+   * refused the background share, so it tries again and leads itself.
+   *
    * The cost: if another worker stores the entry during the charge, the
    * leader's recheck in loadMiss answers a hit already paid for. That window is
-   * one state-store round trip, and the charge is not refunded.
+   * one state-store round trip; the fleet cap point is given back, the charge
+   * is not refunded.
    *
    * A miss that cannot reach its upstream at all (a provider whose minted
    * token is missing) is not charged: the budget is one per client across all
@@ -682,7 +700,6 @@ export class ProxyService {
    * told once the charge has gone through.
    * @returns The flight's result.
    * @throws BudgetExhaustedException when this caller led, was refused, and has
-   * no stale fallback; with one, the fallback is the answer.
    * no stale fallback; with one, the fallback is the answer. A caller that
    * never got to lead, because every flight it joined had a refused leader, is
    * answered 503 (or the fallback).
@@ -707,10 +724,7 @@ export class ProxyService {
             ? await this.admitToFleet(request, payment.background === true)
             : UNCAPPED_TICKET
           if (ticket === undefined) {
-            payment.onRefused?.({ by: 'fleet' })
-            return stale !== undefined
-              ? this.serveStale(stale, request, 'fleet cap')
-              : this.notServed(request, 'fleet cap')
+            throw new FleetRefusal(payment.background === true)
           }
           if (payment.prepaid !== true && payment.unreachable?.() !== true) {
             let points: number
@@ -726,7 +740,12 @@ export class ProxyService {
             }
             payment.onPaid?.(points)
           }
-          return load()
+          const result = await load()
+          if (result.cache === 'HIT') {
+            // Another worker stored the entry meanwhile: nothing was fetched.
+            await ticket.release()
+          }
+          return result
         },
         onJoin,
       )
@@ -735,6 +754,17 @@ export class ProxyService {
       } catch (error) {
         // `led` was set synchronously when run() started the loader, so it is
         // final here. Only another caller's refusal is retried.
+        if (error instanceof FleetRefusal) {
+          if (!led && error.background && payment.background !== true) {
+            continue
+          }
+          if (led) {
+            payment.onRefused?.({ by: 'fleet' })
+          }
+          return stale !== undefined
+            ? this.serveStale(stale, request, 'fleet cap')
+            : this.notServed(request, 'fleet cap')
+        }
         if (!(error instanceof BudgetExhaustedException)) {
           throw error
         }

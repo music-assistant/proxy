@@ -71,6 +71,9 @@ export function setupTestEnv(): void {
   // must be refused exactly like an unknown one.
   delete process.env.QOBUZ_APP_ID
 
+  // The aggregate specs answer the mirror at its default host (test/fake-mirror.ts).
+  delete process.env.MUSICBRAINZ_BASE_URL
+
   // `mise exec` loads the developer's .env into the process environment, and
   // ConfigModule reads process.env even with the file ignored, so a local
   // TTL_FLOOR_<KEY> would quietly change every default policy row under test.

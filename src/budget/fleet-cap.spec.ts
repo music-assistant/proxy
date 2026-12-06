@@ -39,6 +39,11 @@ async function admitted(cap: FleetCapService, background: boolean): Promise<numb
   throw new Error('never refused')
 }
 
+/** A whole minute since the epoch, where a fleet cap window starts. */
+const MINUTE = 29_500_000
+/** That minute in epoch ms. */
+const MINUTE_MS = MINUTE * 60_000
+
 describe('FleetCapService', (): void => {
   it('caps only the providers it has limiters for', async (): Promise<void> => {
     const { cap } = memoryCap(1, 1)
@@ -67,13 +72,54 @@ describe('FleetCapService', (): void => {
 
   it('gives the background point back when the whole cap refuses', async (): Promise<void> => {
     const { cap } = memoryCap(1, 2)
+    cap.now = (): number => MINUTE_MS + 30_000
     await cap.admit('musicbrainz', false)
 
     expect(await cap.admit('musicbrainz', true)).toBeUndefined()
 
     const limiters = (cap as unknown as { limiters: FleetLimiterTable }).limiters
-    const background = await limiters.musicbrainz?.background.get('musicbrainz:background')
+    const background = await limiters.musicbrainz?.background.get(
+      `musicbrainz:background:${MINUTE}`,
+    )
     expect(background?.consumedPoints ?? 0).toBe(0)
+  })
+
+  it('resets the background share and the whole cap together, on the minute', async (): Promise<void> => {
+    const { cap } = memoryCap(5, 3)
+    const at = async (second: number, background: boolean, count = 1): Promise<number> => {
+      cap.now = (): number => MINUTE_MS + second * 1000
+      let admittedCount = 0
+      for (let n = 0; n < count; n += 1) {
+        if ((await cap.admit('musicbrainz', background)) !== undefined) {
+          admittedCount += 1
+        }
+      }
+      return admittedCount
+    }
+
+    const admittedCounts = [
+      await at(0, false),
+      await at(30, true),
+      await at(61, true, 2),
+      await at(91, true, 3),
+      await at(92, false),
+    ]
+
+    // The window from 60 to 120 holds 3 background misses at most, so a user
+    // still finds room in it.
+    expect(admittedCounts).toEqual([1, 1, 2, 1, 1])
+  })
+
+  it('gives a point back only within the window it was taken in', async (): Promise<void> => {
+    const { cap } = memoryCap(1, 1)
+    cap.now = (): number => MINUTE_MS + 59_000
+    const ticket = await cap.admit('musicbrainz', false)
+    cap.now = (): number => MINUTE_MS + 61_000
+    await cap.admit('musicbrainz', false)
+
+    await ticket?.release()
+
+    expect(await cap.admit('musicbrainz', false)).toBeUndefined()
   })
 
   it('refuses when no limiter gives a verdict, because the cap protects the upstream', async (): Promise<void> => {

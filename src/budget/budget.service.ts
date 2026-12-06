@@ -110,6 +110,17 @@ export class BudgetService {
   }
 
   /**
+   * Whether this worker remembers refusing the client, without asking the
+   * state store.
+   * @param client - The caller.
+   * @returns True while a refusal this worker gave the client lasts.
+   */
+  refuses(client: ProxyClient): boolean {
+    const refusedUntil = this.refusedUntil.get(client.clientId)
+    return refusedUntil !== undefined && refusedUntil > this.now()
+  }
+
+  /**
    * Lets a miss through uncharged when a limiter answered with an error rather
    * than a verdict. The insurance limiter should make this unreachable; the
    * budget is abuse control, not access control, so the request goes ahead.

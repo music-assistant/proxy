@@ -60,15 +60,17 @@ describe('parseAggregateQuery', (): void => {
     ).toEqual(['GBAYE1900001', 'GBAYE1900002'])
   })
 
-  it('names the item by its normalized query, without refresh and priority', (): void => {
-    const plain = parseAggregateQuery('track', `mbid=${ID}&services=spotify`)
+  it('names the item by its normalized evidence alone', (): void => {
+    const plain = parseAggregateQuery('track', `mbid=${ID}`)
     const forced = parseAggregateQuery(
       'track',
-      `refresh=1&priority=low&mbid=${ID.toLowerCase()}&services=spotify`,
+      `refresh=1&priority=low&mbid=${ID.toLowerCase()}&services=spotify:NL,tidal`,
     )
+    const otherMarket = parseAggregateQuery('track', `mbid=${ID}&services=spotify:US`)
 
     expect(forced.itemKey).toBe(plain.itemKey)
-    expect(plain.itemKey).toBe(`mbid=${ID.toLowerCase()}&services=spotify`)
+    expect(otherMarket.itemKey).toBe(plain.itemKey)
+    expect(plain.itemKey).toBe(`mbid=${ID.toLowerCase()}`)
   })
 
   it.each([
@@ -136,6 +138,26 @@ describe('parseAggregateQuery', (): void => {
     ['album', '', 'No evidence: send at least one of mbid, rgid, url, barcode or isrc'],
   ] as Array<[AggregateKind, string, string]>)('refuses %s?%s', (kind, query, message): void => {
     expect(refusal(kind, query)).toBe(message)
+  })
+
+  it.each([
+    'https://user:secret@open.spotify.com/album/1',
+    'https://secret@open.spotify.com/album/1',
+    'https://open.spotify.com/album/1?access_token=secret',
+    'https://open.spotify.com/album/1?si=x&API_KEY=secret',
+    'https://open.spotify.com/album/1?api%5Fkey=secret',
+    'https://open.spotify.com/album/1#access_token=secret',
+  ])('refuses a URL carrying credentials, naming only the parameter: %s', (url): void => {
+    const message = refusal('album', `url=${encodeURIComponent(url)}`)
+
+    expect(message).toBe("Query parameter 'url' has an empty or invalid value")
+    expect(message).not.toContain('secret')
+  })
+
+  it('takes a URL whose query and fragment carry no credentials', (): void => {
+    const url = 'https://open.spotify.com/album/1?si=abc&utm_source=x#top'
+
+    expect(parseAggregateQuery('album', `url=${encodeURIComponent(url)}`).urls).toEqual([url])
   })
 
   it('never repeats a value in a refusal', (): void => {

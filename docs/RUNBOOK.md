@@ -436,10 +436,10 @@ deployment below that:
 
 - `MUSICBRAINZ_FLEET_MISSES_PER_MINUTE` (default 100): mirror misses per
   minute, all workers and nodes together (fixed 60-second windows on the state
-  Valkey, `fleet:musicbrainz`).
+  Valkey, starting on the minute, `fleet:musicbrainz:<minute>`).
 - `MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE` (default 70): how many of them
   background lookups (`priority=low`, Music Assistant's link runs) may take
-  (`fleet:musicbrainz:background`). The rest stays free for a user who is
+  (`fleet:musicbrainz:background:<minute>`). The rest stays free for a user who is
   waiting.
 - `WORKERS_PER_NODE` (default 4): set it to the node's real worker count, so
   the per-worker fallback during a state Valkey outage adds up to the cap.

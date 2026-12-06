@@ -295,6 +295,24 @@ describe('BudgetService', (): void => {
       expect(wait).toBeLessThanOrEqual(SETTINGS.blockSeconds - 100)
     })
 
+    it('tells whether it refuses a client, without asking the limiters', async (): Promise<void> => {
+      const { limiters: refusing, consumes } = alwaysRefusing(5000)
+      const service = new BudgetService(refusing, metrics)
+      service.now = (): number => NOW_MS
+      const client = clientAged('client-a', 30 * DAY)
+      expect(service.refuses(client)).toBe(false)
+      await service.charge(client, DEFAULT_MISS_COST, 'lrclib').catch((): undefined => undefined)
+      const afterCharge = consumes()
+
+      const refusedNow = service.refuses(client)
+      service.now = (): number => NOW_MS + 5001
+      const refusedLater = service.refuses(client)
+
+      expect([refusedNow, refusedLater]).toEqual([true, false])
+      expect(service.refuses(clientAged('client-b', 30 * DAY))).toBe(false)
+      expect(consumes()).toBe(afterCharge)
+    })
+
     it('asks the limiters again once the remembered refusal has ended', async (): Promise<void> => {
       const { limiters: refusing, consumes } = alwaysRefusing(5000)
       const service = new BudgetService(refusing, metrics)

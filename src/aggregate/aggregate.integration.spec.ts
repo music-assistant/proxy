@@ -15,6 +15,7 @@ import {
 import { MetricsService } from '../metrics/metrics.service.js'
 import { CacheKeyService, canonicalQueryOrder } from '../proxy/cache-key.service.js'
 import { ProxyService } from '../proxy/proxy.service.js'
+import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { AggregateService } from './aggregate.service.js'
 import {
   artistRequest,
@@ -92,6 +93,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
   let budget: BudgetService
   let fleetCap: FleetCapService
   let metrics: MetricsService
+  let cache: RedisCacheService
   const mirror = new FakeMirror()
   let clientSeq = 0
   let clock = Date.now()
@@ -103,6 +105,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     budget = app.get(BudgetService)
     fleetCap = app.get(FleetCapService)
     metrics = app.get(MetricsService)
+    cache = app.get(RedisCacheService)
     proxy.now = (): number => clock
   })
 
@@ -204,7 +207,16 @@ describe('GET /v1/aggregate/{kind}', (): void => {
   const snapshot = (): {
     aggregate: { total: Record<string, { complete: number; incomplete: number }> }
     fleet: { refused: Record<string, { background: number; interactive: number }> }
+    providers: Record<string, { coalesced: number }>
   } => metrics.snapshot() as ReturnType<typeof snapshot>
+
+  /**
+   * Waits.
+   * @param ms - Milliseconds.
+   * @returns Nothing.
+   */
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve): void => void setTimeout(resolve, ms))
 
   describe('the shared fixtures of note 14', (): void => {
     for (const name of [
@@ -591,6 +603,74 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(refused.body).toMatchObject({ complete: false, retry_after: 12 })
       expect(next.body).toMatchObject({ complete: true, retry_after: null })
     })
+
+    it('hands the point back when another worker stored the entry meanwhile', async (): Promise<void> => {
+      const [id, other] = [mbid(95), mbid(96)]
+      mirror.answer({
+        [recordingRequest(id).key]: ok({ id }),
+        [recordingRequest(other).key]: ok({ id: other }),
+      })
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+      setFleetCap(1, 1)
+      // The first read misses, as it would just before another worker stores
+      // the entry; the leader's recheck then finds it.
+      const read = cache.get.bind(cache)
+      let missed = false
+      replace(cache, 'get', async (key: string) => {
+        if (!missed) {
+          missed = true
+          return null
+        }
+        return read(key)
+      })
+
+      const raced = await get(`/v1/aggregate/track?mbid=${id}`)
+      const next = await get(`/v1/aggregate/track?mbid=${other}`)
+
+      expect(raced.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(next.body).toMatchObject({ complete: true, musicbrainz: { id: other } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+
+    it('lets a user who joined a refused background fetch try the cap itself', async (): Promise<void> => {
+      setFleetCap(5, 1)
+      await fleetCap.admit('musicbrainz', true)
+      const id = mbid(97)
+      const piece = recordingRequest(id)
+      mirror.answer({ [piece.key]: ok({ id }) })
+      // The background leader waits in admission, so the user joins its flight.
+      const admit = fleetCap.admit.bind(fleetCap)
+      let leaderAdmitting: () => void = (): void => undefined
+      const admitting = new Promise<void>((resolve): void => {
+        leaderAdmitting = resolve
+      })
+      replace(fleetCap, 'admit', async (provider: string, background: boolean) => {
+        if (background) {
+          leaderAdmitting()
+          await sleep(100)
+        }
+        return admit(provider, background)
+      })
+      const fetch = (background: boolean): ReturnType<ProxyService['fetchInternal']> =>
+        proxy.fetchInternal({
+          provider: 'musicbrainz',
+          path: piece.path,
+          query: piece.query,
+          client: { clientId: `aggregate-${(clientSeq += 1)}`, createdAt: undefined },
+          mode: 'normal',
+          background,
+        })
+      const coalesced = snapshot().providers.musicbrainz?.coalesced ?? 0
+
+      const background = fetch(true)
+      await admitting
+      const user = await fetch(false)
+
+      expect(snapshot().providers.musicbrainz.coalesced).toBe(coalesced + 1)
+      expect((await background).status).toBe(503)
+      expect(user.status).toBe(200)
+      expect(mirror.calls(piece.key)).toBe(1)
+    })
   })
 
   describe('the per-aggregate cap', (): void => {
@@ -716,6 +796,40 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(res.body.complete).toBe(true)
       expect(mirror.calls(recordingRequest(id).key)).toBe(1)
     })
+
+    it('waits for the state store no longer than the deadline', async (): Promise<void> => {
+      aggregates.deadlineMs = 200
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(path).expect(200)
+      const set = stateRedis.set.bind(stateRedis) as (...args: unknown[]) => Promise<unknown>
+      replace(stateRedis, 'set', (async (...args: unknown[]): Promise<unknown> => {
+        if (String(args[0]).startsWith('aggrefresh:')) {
+          await sleep(1000)
+        }
+        return set(...args)
+      }) as unknown as typeof stateRedis.set)
+
+      const started = Date.now()
+      const res = await get(`${path}&refresh=1`)
+      const tookMs = Date.now() - started
+
+      expect(res.status).toBe(200)
+      expect(tookMs).toBeLessThan(1000)
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+
+    it('claims nothing for a client its budget refuses', async (): Promise<void> => {
+      const clientId = `aggregate-${(clientSeq += 1)}`
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(path).expect(200)
+      replace(budget, 'refuses', (client): boolean => client.clientId === clientId)
+
+      const res = await get(`${path}&refresh=1`, mintTestToken({ clientId }))
+
+      expect(res.body.complete).toBe(true)
+      expect(await stateRedis.keys('aggrefresh:*')).toEqual([])
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
   })
 
   describe('refusals', (): void => {
@@ -745,6 +859,17 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       }
     })
 
+    it('answers 400 to a URL carrying credentials, never repeating them', async (): Promise<void> => {
+      const url = 'https://open.spotify.com/album/1?access_token=secret-value'
+
+      const res = await get(`/v1/aggregate/album?url=${encodeURIComponent(url)}`)
+
+      expect(res.status).toBe(400)
+      expect(res.body.message).toContain("'url'")
+      expect(res.text).not.toContain('secret-value')
+      expect(mirror.seen).toEqual([])
+    })
+
     it('answers 400 naming the parameter, never its value', async (): Promise<void> => {
       const res = await get('/v1/aggregate/track?isrc=NOT-AN-ISRC-AT-ALL')
 
@@ -771,5 +896,15 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     await get(`/v1/aggregate/artist?mbid=${id}`).expect(200)
 
     expect(snapshot().aggregate.total.artist.complete).toBe(before + 1)
+  })
+
+  describe('the test environment', (): void => {
+    it('drops a MUSICBRAINZ_BASE_URL the developer exported, so the fake mirror answers', (): void => {
+      process.env.MUSICBRAINZ_BASE_URL = 'http://mirror.internal:5000'
+
+      setupTestEnv()
+
+      expect(process.env.MUSICBRAINZ_BASE_URL).toBeUndefined()
+    })
   })
 })

@@ -65,10 +65,10 @@ describe('fleet cap against a real Valkey', (): void => {
 
     expect(background.map((ticket) => ticket !== undefined)).toEqual([true, true, true, false])
     expect(interactive.map((ticket) => ticket !== undefined)).toEqual([true, true, false])
-    expect((await clients[0].keys('fleet:*')).sort()).toEqual([
-      'fleet:musicbrainz',
-      'fleet:musicbrainz:background',
-    ])
+    const keys = (await clients[0].keys('fleet:*')).sort()
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).toMatch(/^fleet:musicbrainz:\d+$/)
+    expect(keys[1]).toBe(keys[0].replace('fleet:musicbrainz:', 'fleet:musicbrainz:background:'))
   })
 
   it('gives a released point back to every worker', async (): Promise<void> => {

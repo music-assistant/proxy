@@ -14,7 +14,8 @@ import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-
 /**
  * One capped provider's two fixed windows: every miss for that provider takes
  * a point from `all`; a background miss also takes one from `background`, so
- * the rest of `all` stays free for a user who is waiting.
+ * the rest of `all` stays free for a user who is waiting. Both windows start
+ * and end together, on the minute.
  */
 export interface FleetLimiters {
   all: RateLimiterAbstract
@@ -40,6 +41,9 @@ const FLEET_CAP_SETTINGS = {
     backgroundPerMinute: 'MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE',
   },
 } as const satisfies Partial<Record<ProviderKey, Record<keyof FleetCapSettings, string>>>
+
+/** How long a fleet cap window lasts. */
+const WINDOW_SEC = 60
 
 /** One limiter's shape, independent of its store. */
 interface LimiterShape {
@@ -84,15 +88,15 @@ export function readWorkersPerNode(configService: ConfigService): number {
 }
 
 /**
- * The two windows' shapes. Keyed by provider, so the state store holds
- * `fleet:<provider>` and `fleet:<provider>:background`.
+ * The two windows' shapes. Keyed by provider and window, so the state store
+ * holds `fleet:<provider>:<window>` and `fleet:<provider>:background:<window>`.
  * @param settings - The provider's numbers.
  * @returns The shapes.
  */
 function shapes(settings: FleetCapSettings): Record<keyof FleetLimiters, LimiterShape> {
   return {
-    all: { keyPrefix: 'fleet', points: settings.perMinute, duration: 60 },
-    background: { keyPrefix: 'fleet', points: settings.backgroundPerMinute, duration: 60 },
+    all: { keyPrefix: 'fleet', points: settings.perMinute, duration: WINDOW_SEC },
+    background: { keyPrefix: 'fleet', points: settings.backgroundPerMinute, duration: WINDOW_SEC },
   }
 }
 
@@ -192,6 +196,9 @@ export const fleetLimitersProvider: FactoryProvider<FleetLimiterTable> = {
 export class FleetCapService {
   private readonly logger = new Logger(FleetCapService.name)
 
+  /** The clock the windows read; replaceable in specs. */
+  now: () => number = (): number => Date.now()
+
   constructor(
     @Inject(FLEET_LIMITERS) private readonly limiters: FleetLimiterTable,
     private readonly metrics: MetricsService,
@@ -220,12 +227,18 @@ export class FleetCapService {
     if (limiters === undefined) {
       return UNCAPPED_TICKET
     }
+    // Both keys name the same window, so the background share and the whole
+    // cap reset together and background work cannot spill across a reset.
+    const window = Math.floor(this.now() / (WINDOW_SEC * 1000))
+    const windowEndsAt = (window + 1) * WINDOW_SEC * 1000
     const taken: Array<() => Promise<void>> = []
     try {
       if (background) {
-        taken.push(await this.take(limiters.background, `${provider}:background`))
+        taken.push(
+          await this.take(limiters.background, `${provider}:background:${window}`, windowEndsAt),
+        )
       }
-      taken.push(await this.take(limiters.all, provider))
+      taken.push(await this.take(limiters.all, `${provider}:${window}`, windowEndsAt))
     } catch (refusal) {
       await releaseAll(taken)
       if (!isLimiterRes(refusal)) {
@@ -244,14 +257,18 @@ export class FleetCapService {
    * Takes one point from a limiter.
    * @param limiter - The limiter.
    * @param key - The key in it.
+   * @param windowEndsAt - When the key's window ends, in epoch ms.
    * @returns Gives the point back while its window lasts; in a later window it
    *   is no longer counted.
    */
-  private async take(limiter: RateLimiterAbstract, key: string): Promise<() => Promise<void>> {
-    const taken = await limiter.consume(key)
-    const windowEndsAt = Date.now() + taken.msBeforeNext
+  private async take(
+    limiter: RateLimiterAbstract,
+    key: string,
+    windowEndsAt: number,
+  ): Promise<() => Promise<void>> {
+    await limiter.consume(key)
     return async (): Promise<void> => {
-      if (Date.now() >= windowEndsAt) {
+      if (this.now() >= windowEndsAt) {
         return
       }
       try {

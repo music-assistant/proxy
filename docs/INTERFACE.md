@@ -216,7 +216,7 @@ Accept: application/json
 | --- | --- | --- | --- | --- |
 | `mbid` | all | 0–1 | The item's own MusicBrainz id: artist, release or recording | UUID in any letter case, lowercased |
 | `rgid` | album | 0–1 | The album's release group id | UUID, lowercased |
-| `url` | all | 0–3 | Public URL of the item on a streaming service | `http`/`https`, at most 512 characters, used **verbatim** as the mirror's `resource` |
+| `url` | all | 0–3 | Public URL of the item on a streaming service | `http`/`https`, at most 512 characters, no userinfo and no credential parameter (`access_token`, `api_key`, ...) in its query or fragment, used **verbatim** as the mirror's `resource` |
 | `barcode` | album | 0–3 | Barcode as MA stores it (normally GTIN-14) | 8–15 digits, used verbatim |
 | `isrc` | track | 0–3 | ISRC | Uppercased, then `^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$` |
 | `services` | all | 0–1 | Comma-separated `domain[:market]` | At most 10 entries. Domain `^[a-z_]{2,32}$`, market `^[A-Za-z]{2}$` (accepted and ignored in v1). A domain the proxy does not classify gets no entry |
@@ -229,7 +229,7 @@ Accept: application/json
 - For an **artist**, a given `mbid` wins outright: `url` is then not looked up.
 - MA sends each value exactly as its own resolution would use it. That is what makes the request keys below match.
 
-**`refresh=1`.** Every piece of the plan is fetched from the mirror again, even a fresh one; the cached entry stays the fallback if the fetch fails. The fetches are charged as misses and the caps still apply. At most once per item per hour per client: the item is the kind and its normalized evidence. A refresh within the hour, or while the proxy's state store is down, is answered as a normal request. That is not an error. MA sends it on a forced refresh (`BYPASS_CACHE`).
+**`refresh=1`.** Every piece of the plan is fetched from the mirror again, even a fresh one; the cached entry stays the fallback if the fetch fails. The fetches are charged as misses and the caps still apply. At most once per item per hour per client: the item is the kind and its normalized evidence. A refresh within the hour, while the proxy's state store does not answer in time, or while the client's budget refuses misses, is answered as a normal request. That is not an error. MA sends it on a forced refresh (`BYPASS_CACHE`).
 
 ### Answer
 
