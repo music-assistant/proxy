@@ -74,8 +74,10 @@ export function setupTestEnv(): void {
   // `mise exec` loads the developer's .env into the process environment, and
   // ConfigModule reads process.env even with the file ignored, so a local
   // TTL_FLOOR_<KEY> would quietly change every default policy row under test,
+  // a local UPSTREAM_EGRESS_ID the pace key the specs reset,
   // and a local BUDGET_RAMP_EXEMPT_UNTIL every ramped charge.
   delete process.env.BUDGET_RAMP_EXEMPT_UNTIL
+  delete process.env.UPSTREAM_EGRESS_ID
   for (const name of Object.keys(process.env)) {
     if (name.startsWith('TTL_FLOOR_')) {
       delete process.env[name]

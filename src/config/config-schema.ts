@@ -294,6 +294,16 @@ export class EnvironmentVariables {
   @IsNumberString()
   UPSTREAM_TIMEOUT_MS?: string
 
+  // The outgoing address this worker's upstream requests leave from, for limits
+  // an upstream applies per calling address (Last.fm). Workers that share one
+  // set the same value. Unset: the whole deployment counts as one address.
+  @WhenSet('UPSTREAM_EGRESS_ID')
+  @Matches(/^[A-Za-z0-9._:-]{1,64}$/, {
+    message:
+      'UPSTREAM_EGRESS_ID must be 1 to 64 letters, digits, dots, colons, dashes or underscores',
+  })
+  UPSTREAM_EGRESS_ID?: string
+
   @IsOptional()
   @IsNumberString()
   MAX_CACHEABLE_BYTES?: string

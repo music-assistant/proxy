@@ -78,7 +78,7 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 - `theaudiodb`: `/api/v2/` only (v1 spells the key in the path and is refused - see the caveat below; the rest of the host is the web site)
 - `fanarttv`: `/v3/` only
 - `applemusic`: `/v1/catalog/` only (`/v1/me/` needs a per-user token this proxy does not hold)
-- `lastfm`: `/2.0/` only
+- `lastfm`: `/2.0/` only, at most 4 upstream requests a second per egress address (`UPSTREAM_EGRESS_ID`)
 - `acoustid`: `/v2/lookup` only
 - `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
 - `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
@@ -152,7 +152,7 @@ All configuration is provided via environment variables. [`.env.example`](.env.e
 - **Stores:** `REDIS_URL` (cache), `STATE_REDIS_URL` (state, a separate `noeviction` instance), `DATABASE_URL`, `DATABASE_REPLICA_URL`, `MIGRATE_DATABASE_URL` (read only by `dist/migrate.js`).
 - **Authentication:** `AUTH_ISSUER`, `AUTH_SIGNING_JWK` (required), `AUTH_VERIFICATION_JWKS` (rotation), `AUTH_TOKEN_TTL_SECONDS`, `IP_HASH_SALT` (required), `TRUST_PROXY`, and the per-address limits `REGISTER_LIMIT_PER_HOUR`, `REGISTER_LIMIT_PER_DAY`, `REGISTER_BLOCK_SECONDS`, `TOKEN_LIMIT_PER_HOUR`.
 - **Budget:** `BUDGET_POINTS_PER_MINUTE`, `BUDGET_BURST_POINTS`, `BUDGET_BURST_WINDOW_SECONDS`, `BUDGET_BLOCK_SECONDS`, and `BUDGET_RAMP_EXEMPT_UNTIL` (keys registered before this date get the full budget at once instead of the new-key ramp; unset by default).
-- **Outbound:** User-Agent, timeout, download and storage caps.
+- **Outbound:** User-Agent, timeout, download and storage caps, and `UPSTREAM_EGRESS_ID` (workers behind one outgoing address share Last.fm's 4 requests a second; unset, the whole deployment shares them).
 - **Provider credentials,** in three groups: six injected into upstream requests, four used only to mint the proxy's own Spotify and Tidal app tokens, and seven held but never sent anywhere. All are optional; leaving an injected or minting one unset takes that provider out of service (`404`). `TIDAL_PLAYLISTS_ENABLED=false` removes Tidal playlists. The Tidal minting pair may be the same client as MA's device-login pair.
 - **TTL overrides:** `TTL_FLOOR_<KEY>` sets a provider's default policy row.
 - **Build metadata:** `GIT_COMMIT`.

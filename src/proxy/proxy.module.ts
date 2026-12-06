@@ -9,6 +9,7 @@ import { ProxyService } from './proxy.service.js'
 import { CacheKeyService } from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
+import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
 
 @Module({
   // CredentialsModule and MintingModule are @Global, but are imported here
@@ -21,6 +22,8 @@ import { UpstreamClient } from './upstream-client.js'
     CacheKeyService,
     SingleFlightService,
     UpstreamClient,
+    UpstreamPacer,
+    paceLimitersProvider,
     ProviderConfigService,
     // UPSTREAM_FETCH comes from the global MintingModule, shared with the token
     // exchanges.

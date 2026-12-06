@@ -1,3 +1,5 @@
+import type { RateLimiterRes } from 'rate-limiter-flexible'
+
 /** Error classes that mean a bug in this code, not a store that is down. */
 const PROGRAMMING_ERRORS = new Set(['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError'])
 
@@ -31,4 +33,20 @@ export function errorClass(error: unknown): string {
     return 'object'
   }
   return typeof error
+}
+
+/**
+ * Reads a limiter rejection as a "limit reached" answer (a RateLimiterRes,
+ * which carries `msBeforeNext`) rather than an error. Duck-typed: the class
+ * can come from another module instance, where `instanceof` fails.
+ * @param value - A rejection.
+ * @returns True for a limit-reached answer, false for an error.
+ */
+export function isLimiterRes(value: unknown): value is RateLimiterRes {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !(value instanceof Error) &&
+    typeof (value as { msBeforeNext?: unknown }).msBeforeNext === 'number'
+  )
 }

@@ -1,9 +1,8 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
-import type { RateLimiterRes } from 'rate-limiter-flexible'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
-import { errorClass, isProgrammingError } from '../shared/limiter-errors.js'
+import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-errors.js'
 import { BudgetExhaustedException } from './budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
@@ -13,22 +12,6 @@ import { rampMultiplier } from './reputation-ramp.js'
  * kept as the reference value for the budget specs.
  */
 export const DEFAULT_MISS_COST = 2
-
-/**
- * Reads a limiter rejection as a "limit reached" answer (a RateLimiterRes,
- * which carries `msBeforeNext`) rather than an error. Duck-typed: the class
- * can come from another module instance, where `instanceof` fails.
- * @param value - A rejection.
- * @returns True for a limit-reached answer, false for an error.
- */
-function isLimiterRes(value: unknown): value is RateLimiterRes {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !(value instanceof Error) &&
-    typeof (value as { msBeforeNext?: unknown }).msBeforeNext === 'number'
-  )
-}
 
 /**
  * How far the sustained window may end before the burst block without being
@@ -99,16 +82,9 @@ export class BudgetService {
    * @throws BudgetExhaustedException when the budget cannot cover the miss.
    */
   async charge(client: ProxyClient, cost: number, provider: string): Promise<number> {
-    const now = this.now()
-    const refusedUntil = this.refusedUntil.get(client.clientId)
-    if (refusedUntil !== undefined) {
-      if (refusedUntil > now) {
-        this.metrics.budgetRejected(provider)
-        throw new BudgetExhaustedException(toRetryAfterSec(refusedUntil - now))
-      }
-      this.refusedUntil.delete(client.clientId)
-    }
+    this.assertNotRefused(client, provider)
 
+    const now = this.now()
     const points = cost * rampMultiplier(client.createdAt, now, this.rampExemptUntilSec)
     const { sustained, burst } = this.limiters
     try {
@@ -135,6 +111,26 @@ export class BudgetService {
     }
     this.metrics.budgetCharged(provider, points)
     return points
+  }
+
+  /**
+   * Refuses a client this worker already knows to be over its budget, without
+   * charging it or asking the state store.
+   * @param client - The caller, as the proxy token identified it.
+   * @param provider - The provider, for the bounded metrics label only.
+   * @throws BudgetExhaustedException while the client's refusal lasts.
+   */
+  assertNotRefused(client: ProxyClient, provider: string): void {
+    const refusedUntil = this.refusedUntil.get(client.clientId)
+    if (refusedUntil === undefined) {
+      return
+    }
+    const now = this.now()
+    if (refusedUntil > now) {
+      this.metrics.budgetRejected(provider)
+      throw new BudgetExhaustedException(toRetryAfterSec(refusedUntil - now))
+    }
+    this.refusedUntil.delete(client.clientId)
   }
 
   /**
