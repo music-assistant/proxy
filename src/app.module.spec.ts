@@ -369,7 +369,7 @@ describe('pino request logging', (): void => {
     expect(lines).toHaveLength(1)
     expect(lines[0]).not.toContain(CALLER_SECRET)
     const entry = JSON.parse(lines[0]) as LoggedRequest & { req: { params?: unknown } }
-    expect(entry.req.url).toBe('/v1/theaudiodb/api/v1/json/<id>/<id>?<v>')
+    expect(entry.req.url).toBe(`/v1/theaudiodb/api/v1/json/${REDACTED}/<id>?<v>`)
     expect(entry.req.params).toBeUndefined()
     // The live request's params are not the logger's to change.
     expect(params.path).toContain(CALLER_SECRET)
@@ -653,6 +653,14 @@ describe('x-log-path', (): void => {
 
     expect(response.status).toBe(404)
     expect(response.headers['x-log-path']).toBe('/v1/lrclib/api/get?<v>')
+  })
+
+  it('masks a key the provider spells into its path, even one spelled like an endpoint word', async (): Promise<void> => {
+    const response = await request(app.getHttpServer()).get(
+      '/v1/theaudiodb/api/v1/json/2/search.php?s=cher',
+    )
+
+    expect(response.headers['x-log-path']).toBe(`/v1/theaudiodb/api/v1/json/${REDACTED}/<id>?<v>`)
   })
 
   it('stays small for a request that would grow it past what nginx buffers', async (): Promise<void> => {

@@ -1,7 +1,8 @@
 import { DENIED_QUERY_PARAMS, decodeQueryNameLikeParser } from '../credentials/credential-names.js'
 import { REDACTED } from '../credentials/redaction.js'
-import { PROVIDERS } from '../providers/provider-registry.js'
+import { isProviderKey, PROVIDERS } from '../providers/provider-registry.js'
 import { canonicalizePath } from './cache-key.service.js'
+import { redactPathCredentials } from './credential-guard.js'
 
 /** What a log line shows in place of a path segment that is not an endpoint word. */
 export const LOGGED_ID = '<id>'
@@ -107,6 +108,9 @@ const PARAMETER_NAMES: ReadonlyMap<string, string> = spellings(
 /** The scheme and host of an absolute URL. */
 const URL_ORIGIN = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
 
+/** A canonical `/v1/<provider>/` path: the provider key, then the provider's own path. */
+const PROVIDER_PATH = /^v1\/([^/]+)\/(.*)$/s
+
 /** Printable ASCII: no Unicode case folding can turn it into a listed word. */
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
 
@@ -129,8 +133,11 @@ const USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i
  * @returns The URL as a log line may show it.
  */
 export function redactUrlForLog(url: string): string {
-  const origin = URL_ORIGIN.exec(url)?.[0] ?? ''
-  const [target] = url.slice(origin.length).split('#', 1)
+  // A URL parser reads `\` as `/` in an http(s) URL, as the proxy does in a
+  // path, so a path spelled with it cannot pass for the host.
+  const folded = url.replace(/\\/g, '/')
+  const origin = URL_ORIGIN.exec(folded)?.[0] ?? ''
+  const [target] = folded.slice(origin.length).split('#', 1)
   const queryStart = target.indexOf('?')
   const path = queryStart === -1 ? target : target.slice(0, queryStart)
   let logged = `${origin.replace(USERINFO, '$1')}${loggedPath(path)}`
@@ -148,9 +155,10 @@ export function redactUrlForLog(url: string): string {
  * Renders a path for a log line, read the way the proxy reads it
  * (`canonicalizePath`: escapes and separators decoded, dot segments resolved).
  * @param path - The path as sent.
- * @returns Each endpoint word in its listed spelling; any other segment, and
- *   every segment after a search word or a filter, as `<id>`. A path the proxy
- *   refuses to read is `<id>` throughout.
+ * @returns Each endpoint word in its listed spelling and a key a provider
+ *   spells into its path as `REDACTED`; any other segment, and every segment
+ *   after a search word or a filter, as `<id>`. A path the proxy refuses to read
+ *   is `<id>` throughout.
  */
 function loggedPath(path: string): string {
   const canonical = canonicalizePath(path)
@@ -161,19 +169,42 @@ function loggedPath(path: string): string {
       .join('/')
   }
   let searched = false
-  const segments = canonical.path.split('/').map((segment): string => {
-    // Only the trailing slash leaves an empty segment.
-    if (segment === '') {
-      return segment
-    }
-    const word = searched ? undefined : listedSpelling(ENDPOINT_WORDS, segment)
-    if (word === undefined) {
-      return LOGGED_ID
-    }
-    searched = VALUE_INTRODUCERS.has(word.toLowerCase())
-    return word
-  })
+  const segments = maskPathCredentials(canonical.path)
+    .split('/')
+    .map((segment): string => {
+      // Only the trailing slash leaves an empty segment.
+      if (segment === '') {
+        return segment
+      }
+      const word = searched ? undefined : listedSpelling(ENDPOINT_WORDS, segment)
+      if (word === undefined) {
+        return LOGGED_ID
+      }
+      searched = VALUE_INTRODUCERS.has(word.toLowerCase())
+      return word
+    })
   return `${path.startsWith('/') ? '/' : ''}${segments.join('/')}`
+}
+
+/**
+ * Masks a key a provider spells into its path (its `credentialPathPrefixes`,
+ * such as TheAudioDB v1's `api/v1/json/<key>/`) by position, with the
+ * credential guard's own matching: a key can be spelled like any endpoint word,
+ * and TheAudioDB's public test key is `2`.
+ * @param canonical - A canonical path.
+ * @returns The path with such a key as `REDACTED`.
+ */
+function maskPathCredentials(canonical: string): string {
+  const match = PROVIDER_PATH.exec(canonical)
+  if (match === null) {
+    return canonical
+  }
+  const [, provider, rest] = match
+  const key = provider.toLowerCase()
+  const prefixes = isProviderKey(key) ? (PROVIDERS[key].credentialPathPrefixes ?? []) : []
+  return prefixes.length === 0
+    ? canonical
+    : `v1/${provider}/${redactPathCredentials(rest, prefixes)}`
 }
 
 /**

@@ -142,6 +142,22 @@ describe('redactUrlForLog', (): void => {
     }
   })
 
+  it('masks a key a provider spells into its path, whatever it is spelled like', (): void => {
+    // TheAudioDB's public test key `2` is also MusicBrainz's `ws/2`.
+    expect(redactUrlForLog('/v1/theaudiodb/api/v1/json/2/search.php?s=cher')).toBe(
+      `/v1/theaudiodb/api/v1/json/${REDACTED}/<id>?<v>`,
+    )
+    expect(redactUrlForLog('/v1/TheAudioDB/api/v1/JSON/2/search.php')).toBe(
+      `/v1/theaudiodb/api/v1/json/${REDACTED}/<id>`,
+    )
+  })
+
+  it('reads an absolute target whose path is spelled with backslashes', (): void => {
+    expect(
+      redactUrlForLog('http://proxy.test\\v1\\theaudiodb\\api\\v2\\json\\search\\album\\folklore'),
+    ).toBe('http://proxy.test/v1/theaudiodb/api/v2/json/search/<id>/<id>')
+  })
+
   it('keeps the placeholder of a credential masked earlier', (): void => {
     expect(redactUrlForLog(`api/v1/json/${REDACTED}/search.php`)).toBe(
       `api/v1/json/${REDACTED}/<id>`,
