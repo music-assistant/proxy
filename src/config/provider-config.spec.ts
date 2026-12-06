@@ -233,6 +233,7 @@ describe('ProviderConfigService', (): void => {
         'credentials',
         'errorTtlSec',
         'key',
+        'noDataBodies',
         'policies',
       ])
     })
@@ -264,14 +265,14 @@ describe('ProviderConfigService', (): void => {
         'leaves playlists off the allowlist with %j',
         (env: Record<string, string>): void => {
           const resolved = makeService(env, tidalSecrets).get('tidal')
-          expect(resolved?.allowedPathPrefixes).not.toContain('/v2/playlists/')
+          expect(resolved?.allowedPathPrefixes).not.toContain('/v2/playlists')
           expect(resolved?.policies.map((row) => row.id)).not.toContain('tidal.playlist')
         },
       )
 
       it('adds the playlist path and row when on', (): void => {
         const resolved = makeService({ TIDAL_PLAYLISTS_ENABLED: 'true' }, tidalSecrets).get('tidal')
-        expect(resolved?.allowedPathPrefixes).toContain('/v2/playlists/')
+        expect(resolved?.allowedPathPrefixes).toContain('/v2/playlists')
         expect(resolved?.policies.map((row) => row.id)).toEqual([
           'tidal.search',
           'tidal.lookup.code',

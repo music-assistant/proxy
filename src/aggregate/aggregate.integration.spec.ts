@@ -208,7 +208,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
   const snapshot = (): {
     aggregate: { total: Record<string, { complete: number; incomplete: number }> }
     fleet: { refused: Record<string, { background: number; interactive: number }> }
-    providers: Record<string, { coalesced: number }>
+    providers: Record<string, { coalesced: number; coolDownRefused: number }>
   } => metrics.snapshot() as ReturnType<typeof snapshot>
 
   /**
@@ -551,7 +551,8 @@ describe('GET /v1/aggregate/{kind}', (): void => {
         musicbrainz: { id: null, responses: {} },
       })
       expect(mirror.calls(recordingRequest(b).key)).toBe(0)
-      expect(snapshot().fleet.refused.musicbrainz.interactive).toBeGreaterThan(0)
+      // Refused before the fleet cap is asked: the provider is cooling down.
+      expect(snapshot().providers.musicbrainz.coolDownRefused).toBeGreaterThan(0)
     })
 
     it('serves a stale copy while the mirror cools down', async (): Promise<void> => {

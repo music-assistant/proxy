@@ -11,6 +11,7 @@ interface ProviderCounters {
   credentialRejected: number
   pathRejected: number
   bypassRefused: number
+  coolDownRefused: number
   upstreamAuthFailure: number
   secretEcho: number
   budgetPointsCharged: number
@@ -86,6 +87,7 @@ export class MetricsService {
       credentialRejected: 0,
       pathRejected: 0,
       bypassRefused: 0,
+      coolDownRefused: 0,
       upstreamAuthFailure: 0,
       secretEcho: 0,
       budgetPointsCharged: 0,
@@ -178,6 +180,15 @@ export class MetricsService {
    */
   bypassRefused(provider: string): void {
     this.bump(provider, 'bypassRefused')
+  }
+
+  /**
+   * Records a request answered 429 without asking the upstream: its provider
+   * is cooling down and no stale copy is held.
+   * @param provider - The provider key.
+   */
+  coolDownRefused(provider: string): void {
+    this.bump(provider, 'coolDownRefused')
   }
 
   /**
