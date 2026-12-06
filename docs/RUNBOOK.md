@@ -37,7 +37,7 @@ port):
   plain text; `debug` and `verbose` are off, and requests are not logged.
   `LOG_LEVEL` changes none of this: it sets the level of the request log,
   which only a development process writes.
-  - No log line holds what a client looked up: a URL keeps only the words
+  - No application log line holds what a client looked up: a URL keeps only the words
     that name an endpoint, with every other path segment as `<id>` and every
     query value as `<v>` (`/v1/spotify/v1/albums/<id>?market=<v>`). nginx's
     access log shows the same, from the app's `X-Log-Path` header; a request
@@ -46,6 +46,11 @@ port):
     exact path for `/register`, `/token` and the closed node paths, else
     `/<id>`. A real endpoint word or parameter name that shows as `<id>` or
     `<v>` is missing from the lists in `src/proxy/log-url.ts`.
+  - nginx's error log is the exception: an entry (a worker that timed out or
+    refused the connection) holds the full request line, ids and query values
+    included, and nginx cannot be told otherwise. Keep it readable by the nginx
+    and ops groups only, rotate it quickly, and filter it before it leaves the
+    host.
   - An upstream that cannot be reached or answers badly logs `Upstream fetch
     failed for <provider> <url>: <failure> (logged at most once a minute per
     provider)`, where `<failure>` is `timeout` or an error class with its

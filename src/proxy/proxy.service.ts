@@ -647,8 +647,10 @@ export class ProxyService {
    * @returns The path as a log line may show it.
    */
   private safePath(normPath: string, credentialPathPrefixes: string[]): string {
-    return redactUrlForLog(
-      this.secrets.redact(redactPathCredentials(normPath, credentialPathPrefixes)),
+    // Words first: a configured secret is masked in what is left, so masking
+    // cannot remove the search word that marks what follows it as a value.
+    return this.secrets.redact(
+      redactUrlForLog(redactPathCredentials(normPath, credentialPathPrefixes)),
     )
   }
 
