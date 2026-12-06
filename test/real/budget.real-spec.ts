@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { ConfigService } from '@nestjs/config'
 import { Redis } from 'ioredis'
 import type { ProxyClient } from '../../src/auth/auth.types.js'
 import { BudgetExhaustedException } from '../../src/budget/budget-exhausted.exception.js'
@@ -52,6 +53,7 @@ describe('budget against a real Valkey', (): void => {
         insurance += 1
       }),
       new MetricsService(),
+      new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: '' }),
     )
   })
 
