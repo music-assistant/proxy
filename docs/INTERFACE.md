@@ -264,8 +264,8 @@ The provider key is the first path segment after `/v1/`. Only the listed paths a
 | `tunein` | https://opml.radiotime.com | all | 1 |
 | `radioparadise` | https://api.radioparadise.com | all | 1 |
 | `itunes` | https://itunes.apple.com | all | 1 |
-| `archive` | https://archive.org | all | 1 |
-| `phishin` | https://phish.in | all | 1 |
+| `archive` | https://archive.org | `/advancedsearch.php`, `/metadata/` (no files: `/download/` and `/serve/` are audio) | 1 |
+| `phishin` | https://phish.in | `/api/v2/` (no recordings) | 1 |
 | `radiobrowser` | https://all.api.radio-browser.info | `/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats`, `/json/tags` (not the click counter `/json/url/`) | 1 |
 | `applemusic` | https://api.music.apple.com | `/v1/catalog/` | 2 |
 | `lastfm` | https://ws.audioscrobbler.com | `/2.0/` | 5 |

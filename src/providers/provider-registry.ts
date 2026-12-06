@@ -164,12 +164,21 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://archive.org',
     policies: [{ id: 'archive.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
     errorTtlSec: 60,
+    // Search and item metadata only. The rest of the host is the web site and
+    // the files themselves (`/download/`, `/serve/`): audio is never fetched or
+    // stored through this proxy.
+    allowedPathPrefixes: ['/advancedsearch.php', '/metadata/'],
+    // The search is one script: nothing below it is served.
+    deniedPathPrefixes: ['/advancedsearch.php/'],
   },
   phishin: {
     key: 'phishin',
     baseUrl: 'https://phish.in',
     policies: [{ id: 'phishin.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
     errorTtlSec: 60,
+    // The v2 API only. The host also serves the show recordings themselves,
+    // and audio is never fetched or stored through this proxy.
+    allowedPathPrefixes: ['/api/v2/'],
   },
   radiobrowser: {
     key: 'radiobrowser',

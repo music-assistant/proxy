@@ -86,6 +86,8 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 
 The anonymous `radiobrowser` provider is limited too: it serves the directory (`/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats` and `/json/tags`) only, never the click counter `/json/url/`, which counts each caller's address once a day.
 
+Two anonymous providers are limited too, because their hosts also serve audio files and the proxy never fetches or stores audio: `archive` serves `/advancedsearch.php` and `/metadata/` only, and `phishin` serves `/api/v2/` only.
+
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
 ### Operational caveats
