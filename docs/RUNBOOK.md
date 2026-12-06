@@ -101,7 +101,7 @@ starts within a minute even when no client is registering.
 |---|---|
 | `/v1/...` proxy requests | Unaffected. |
 | `/token`, client found on the replica | Unaffected, if the replica is up. |
-| `/token`, client not on the replica | **Fails open**: the token is issued as if the key were brand new (`created_at` = now, so the 25% budget of the reputation ramp). Counted in `auth.failOpenTokens`. A client whose registration is queued (below) keeps its real `created_at`. |
+| `/token`, client not on the replica | **Fails open**: the token is issued as if the key were brand new (`created_at` = now, so the 25% budget of the reputation ramp, or the full budget while `BUDGET_RAMP_EXEMPT_UNTIL` is in the future). Counted in `auth.failOpenTokens`. A client whose registration is queued (below) keeps its real `created_at`. |
 | `/register` | **Queued** in the state Valkey (`auth:pending_reg`, at most 10,000 entries, kept 7 days) and acknowledged. |
 | Revocation | The last revoked set read is kept in memory and mirrored in the state Valkey (`auth:revoked`). A revoked client stays refused. |
 | `last_seen_at` | Counted in the state Valkey (`auth:last_seen`); the hourly flush is deferred. |

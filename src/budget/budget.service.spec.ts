@@ -21,6 +21,9 @@ const SETTINGS: BudgetSettings = {
   blockSeconds: 600,
 }
 
+/** Configuration without the optional budget settings. */
+const NO_CONFIG = new ConfigService({})
+
 const NOW_MS = 1_800_000_000_000
 const DAY = 86_400
 
@@ -44,7 +47,7 @@ describe('BudgetService', (): void => {
   beforeEach((): void => {
     limiters = buildMemoryBudgetLimiters(SETTINGS)
     metrics = new MetricsService()
-    budget = new BudgetService(limiters, metrics)
+    budget = new BudgetService(limiters, metrics, NO_CONFIG)
     budget.now = (): number => NOW_MS
   })
 
@@ -86,6 +89,20 @@ describe('BudgetService', (): void => {
     await expect(
       budget.charge({ clientId: 'client-a', createdAt: undefined }, DEFAULT_MISS_COST, 'lrclib'),
     ).resolves.toBe(8)
+  })
+
+  it('charges a key registered before BUDGET_RAMP_EXEMPT_UNTIL the base cost', async (): Promise<void> => {
+    const exemptUntil = new Date(NOW_MS + 3600_000).toISOString()
+    const service = new BudgetService(
+      limiters,
+      metrics,
+      new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: exemptUntil }),
+    )
+    service.now = (): number => NOW_MS
+
+    await expect(
+      service.charge(clientAged('fresh', 60), DEFAULT_MISS_COST, 'lrclib'),
+    ).resolves.toBe(DEFAULT_MISS_COST)
   })
 
   it('lets a fresh key lead 7 misses in the sustained minute before spilling into burst', async (): Promise<void> => {
@@ -173,7 +190,7 @@ describe('BudgetService', (): void => {
       blocks.push(seconds)
       return Promise.resolve(new RateLimiterRes(0, seconds * 1000, 61, false))
     }
-    const service = new BudgetService({ sustained, burst }, metrics)
+    const service = new BudgetService({ sustained, burst }, metrics, NO_CONFIG)
     service.now = (): number => NOW_MS
 
     const refusal: unknown = await service
@@ -198,7 +215,7 @@ describe('BudgetService', (): void => {
       clock += 2000
       return Promise.reject(new RateLimiterRes(0, 600_000, 302, false))
     }
-    const service = new BudgetService({ sustained, burst }, metrics)
+    const service = new BudgetService({ sustained, burst }, metrics, NO_CONFIG)
     service.now = (): number => clock
     const client = clientAged('client-a', 30 * DAY)
     await service.charge(client, DEFAULT_MISS_COST, 'lrclib').catch((): undefined => undefined)
@@ -216,7 +233,7 @@ describe('BudgetService', (): void => {
   it('lets the miss through, uncharged, when no limiter answers at all', async (): Promise<void> => {
     const failing = new RateLimiterMemory({ points: 1, duration: 1 })
     failing.consume = (): Promise<never> => Promise.reject(new Error('store down'))
-    const service = new BudgetService({ sustained: failing, burst: failing }, metrics)
+    const service = new BudgetService({ sustained: failing, burst: failing }, metrics, NO_CONFIG)
 
     await expect(
       service.charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
@@ -231,7 +248,7 @@ describe('BudgetService', (): void => {
   ])('rethrows a %s instead of turning the budget off', async (_name, bug): Promise<void> => {
     const failing = new RateLimiterMemory({ points: 1, duration: 1 })
     failing.consume = (): Promise<never> => Promise.reject(bug)
-    const service = new BudgetService({ sustained: failing, burst: failing }, metrics)
+    const service = new BudgetService({ sustained: failing, burst: failing }, metrics, NO_CONFIG)
     const before = (metrics.snapshot() as { budget: { unavailable: number } }).budget.unavailable
 
     await expect(
@@ -248,7 +265,7 @@ describe('BudgetService', (): void => {
     const broken = new RateLimiterMemory({ points: 1, duration: 1 })
     const bug = new TypeError('burst is broken')
     broken.consume = (): Promise<never> => Promise.reject(bug)
-    const service = new BudgetService({ sustained: refusing, burst: broken }, metrics)
+    const service = new BudgetService({ sustained: refusing, burst: broken }, metrics, NO_CONFIG)
 
     await expect(
       service.charge(clientAged('client-a', 30 * DAY), DEFAULT_MISS_COST, 'lrclib'),
@@ -297,7 +314,7 @@ describe('BudgetService', (): void => {
 
     it('asks the limiters again once the remembered refusal has ended', async (): Promise<void> => {
       const { limiters: refusing, consumes } = alwaysRefusing(5000)
-      const service = new BudgetService(refusing, metrics)
+      const service = new BudgetService(refusing, metrics, NO_CONFIG)
       service.now = (): number => NOW_MS
       const client = clientAged('client-a', 30 * DAY)
       await service.charge(client, DEFAULT_MISS_COST, 'lrclib').catch((): undefined => undefined)
@@ -311,7 +328,7 @@ describe('BudgetService', (): void => {
 
     it('remembers a bounded number of clients', async (): Promise<void> => {
       const { limiters: refusing } = alwaysRefusing(60_000)
-      const service = new BudgetService(refusing, metrics)
+      const service = new BudgetService(refusing, metrics, NO_CONFIG)
       service.now = (): number => NOW_MS
 
       for (let n = 0; n <= MAX_REMEMBERED_REFUSALS; n += 1) {
@@ -345,7 +362,7 @@ describe('budget insurance limiters', (): void => {
     const limiters = buildRedisBudgetLimiters(redis, SETTINGS, (): void => {
       insurance += 1
     })
-    const budget = new BudgetService(limiters, new MetricsService())
+    const budget = new BudgetService(limiters, new MetricsService(), NO_CONFIG)
     budget.now = (): number => NOW_MS
 
     await expect(budget.charge(clientAged('client-a', 30 * DAY), 2, 'lrclib')).resolves.toBe(2)
@@ -365,7 +382,7 @@ describe('budget insurance limiters', (): void => {
         })[name] ?? '',
     } as unknown as ConfigService
     const limiters = budgetLimitersProvider.useFactory(redis, config, metrics) as BudgetLimiters
-    const budget = new BudgetService(limiters, metrics)
+    const budget = new BudgetService(limiters, metrics, NO_CONFIG)
 
     await budget.charge(clientAged('client-a', 30 * DAY), 2, 'lrclib')
 
