@@ -1,5 +1,10 @@
 import { REDACTED } from '../credentials/redaction.js'
-import { LOGGED_CUT, MAX_LOGGED_URL_LENGTH, redactUrlForLog } from './log-url.js'
+import {
+  LOGGED_CUT,
+  MAX_LOGGED_URL_LENGTH,
+  redactRequestTargetForLog,
+  redactUrlForLog,
+} from './log-url.js'
 
 describe('redactUrlForLog', (): void => {
   it.each([
@@ -150,6 +155,24 @@ describe('redactUrlForLog', (): void => {
     expect(redactUrlForLog('/v1/TheAudioDB/api/v1/JSON/2/search.php')).toBe(
       `/v1/theaudiodb/api/v1/json/${REDACTED}/<id>`,
     )
+    // `/V1/` is no route, but the line is written before the 404.
+    expect(redactUrlForLog('/V1/theaudiodb/api/v1/json/2/search.php')).toBe(
+      `/v1/theaudiodb/api/v1/json/${REDACTED}/<id>`,
+    )
+  })
+
+  it('drops the scheme and host of an inbound request target', (): void => {
+    // An absolute-form target names a host the caller chose.
+    expect(redactRequestTargetForLog('http://CALLERSECRET.invalid/v1/lrclib/api/get?q=x')).toBe(
+      '/v1/lrclib/api/get?q=<v>',
+    )
+    expect(redactRequestTargetForLog('http://alice:CALLERSECRET@proxy.test/v1/lrclib')).toBe(
+      '/v1/lrclib',
+    )
+    expect(
+      redactRequestTargetForLog('http://CALLERSECRET.invalid\\v1\\phishin\\api\\v2\\search\\x'),
+    ).toBe('/v1/phishin/api/v2/search/<id>')
+    expect(redactRequestTargetForLog('/v1/lrclib/api/get?q=x')).toBe('/v1/lrclib/api/get?q=<v>')
   })
 
   it('reads an absolute target whose path is spelled with backslashes', (): void => {

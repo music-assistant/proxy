@@ -108,8 +108,12 @@ const PARAMETER_NAMES: ReadonlyMap<string, string> = spellings(
 /** The scheme and host of an absolute URL. */
 const URL_ORIGIN = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
 
-/** A canonical `/v1/<provider>/` path: the provider key, then the provider's own path. */
-const PROVIDER_PATH = /^v1\/([^/]+)\/(.*)$/s
+/**
+ * A canonical `/v1/<provider>/` path: the provider key, then the provider's own
+ * path. In any letter case, as the endpoint words are matched: `/V1/` is no
+ * route, but its line would show the key all the same.
+ */
+const PROVIDER_PATH = /^v1\/([^/]+)\/(.*)$/is
 
 /** Printable ASCII: no Unicode case folding can turn it into a listed word. */
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
@@ -128,11 +132,36 @@ const USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i
  * spelling; anything else reads `<id>` or `<v>`. The scheme and host of an
  * absolute URL stay, its userinfo goes, and the result is cut at
  * MAX_LOGGED_URL_LENGTH.
- * @param url - An absolute URL, a request target or a bare path, with or without
- *   its query.
+ *
+ * For a URL the proxy built, such as an upstream's: its host is a provider's.
+ * A caller's request target goes through `redactRequestTargetForLog`.
+ * @param url - An absolute URL or a bare path, with or without its query.
  * @returns The URL as a log line may show it.
  */
 export function redactUrlForLog(url: string): string {
+  return renderForLog(url, true)
+}
+
+/**
+ * Renders an inbound request target for a log line, as `redactUrlForLog` does
+ * but without the scheme and host of an absolute-form target
+ * (`GET http://host/path`): the caller writes that host, and nothing checks it
+ * against the proxy's own.
+ * @param target - The request target as sent: a path, or an absolute URL.
+ * @returns The path and query as a log line may show them.
+ */
+export function redactRequestTargetForLog(target: string): string {
+  return renderForLog(target, false)
+}
+
+/**
+ * Renders a URL for a log line.
+ * @param url - An absolute URL, a request target or a bare path, with or without
+ *   its query.
+ * @param keepOrigin - Whether the scheme and host of an absolute URL stay.
+ * @returns The URL as a log line may show it.
+ */
+function renderForLog(url: string, keepOrigin: boolean): string {
   // A URL parser reads `\` as `/` in an http(s) URL, as the proxy does in a
   // path, so a path spelled with it cannot pass for the host.
   const folded = url.replace(/\\/g, '/')
@@ -140,7 +169,7 @@ export function redactUrlForLog(url: string): string {
   const [target] = folded.slice(origin.length).split('#', 1)
   const queryStart = target.indexOf('?')
   const path = queryStart === -1 ? target : target.slice(0, queryStart)
-  let logged = `${origin.replace(USERINFO, '$1')}${loggedPath(path)}`
+  let logged = `${keepOrigin ? origin.replace(USERINFO, '$1') : ''}${loggedPath(path)}`
   if (queryStart !== -1) {
     logged += `?${target
       .slice(queryStart + 1)

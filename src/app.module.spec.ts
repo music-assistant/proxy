@@ -582,6 +582,8 @@ describe('setLogPathHeader', (): void => {
 
     expect(headerFor(`/v1/lrclib/api/get?${APP_SECRET}=1`)).toBe('/v1/lrclib/api/get?<v>')
     expect(headerFor('/v1/lrclib/api/get?notasecret99=1')).toBe('/v1/lrclib/api/get?<v>')
+    // The host of an absolute-form target is the caller's text too.
+    expect(headerFor('http://CALLERSECRET.invalid/v1/lrclib/api/get')).toBe('/v1/lrclib/api/get')
   })
 })
 

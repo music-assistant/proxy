@@ -18,7 +18,7 @@ import {
   normalizeQueryParamName,
 } from './credentials/credential-names.js'
 import { REDACTED, scrubText } from './credentials/redaction.js'
-import { redactUrlForLog } from './proxy/log-url.js'
+import { redactRequestTargetForLog } from './proxy/log-url.js'
 import { RedisModule } from './redis/redis.module.js'
 import { RedisCacheService } from './redis/redis-cache.service.js'
 import { StateRedisService } from './redis/state-redis.service.js'
@@ -116,7 +116,7 @@ export function buildHeaderRedactPaths(): string[] {
  * Removes what a caller looked up, and any credential, from a serialized request.
  *
  * The URL keeps only the endpoint words of its path and the names of its query
- * parameters (`redactUrlForLog`): the shape of the request, never its ids, search
+ * parameters (`redactRequestTargetForLog`): the shape of the request, never its ids, search
  * terms or values. A credential parameter's value reads `REDACTED`. The request
  * logger runs before the credential guard refuses a caller's credential, so the
  * log line must not hold it either.
@@ -125,7 +125,7 @@ export function buildHeaderRedactPaths(): string[] {
  */
 export function scrubSerializedRequest(req: SerializedRequest): SerializedRequest {
   if (typeof req.url === 'string') {
-    req.url = scrubText(redactUrlForLog(req.url))
+    req.url = scrubText(redactRequestTargetForLog(req.url))
   }
   // The parsed query and the route params (`params.path`, `params.splat`) repeat
   // the URL, values included, so they are dropped from the log line rather than
@@ -388,7 +388,7 @@ export const LOG_PATH_HEADER = 'X-Log-Path'
 
 /**
  * Sets `X-Log-Path` to the request URL as a log line may show it
- * (`redactUrlForLog`). Set before guards and handlers run, so a refused request
+ * (`redactRequestTargetForLog`). Set before guards and handlers run, so a refused request
  * carries it too.
  * @param req - The inbound request.
  * @param res - The outbound response.
@@ -398,7 +398,7 @@ export const LOG_PATH_HEADER = 'X-Log-Path'
 export function setLogPathHeader(req: Request, res: Response, next: NextFunction): void {
   // Built from the request alone: without nginx in front a client sees this
   // header, and masking our secrets in it would confirm a guessed one.
-  res.setHeader(LOG_PATH_HEADER, redactUrlForLog(req.originalUrl))
+  res.setHeader(LOG_PATH_HEADER, redactRequestTargetForLog(req.originalUrl))
   next()
 }
 
