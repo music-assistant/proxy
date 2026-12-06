@@ -67,14 +67,27 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.fanarttv.allowedPathPrefixes).toEqual(['/v3/'])
   })
 
-  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained', (): void => {
+  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except radiobrowser', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
-    // requests for nothing in return.
+    // requests for nothing in return. RadioBrowser's host also counts clicks
+    // per caller address, which the proxy must not relay.
+    const scoped: Partial<Record<ProviderKey, string[]>> = {
+      radiobrowser: [
+        '/json/countrycodes',
+        '/json/languages',
+        '/json/stations',
+        '/json/stats',
+        '/json/tags',
+      ],
+    }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
         continue
       }
-      expect(definition.allowedPathPrefixes).toBeUndefined()
+      expect([definition.key, definition.allowedPathPrefixes]).toEqual([
+        definition.key,
+        scoped[definition.key],
+      ])
     }
   })
 })
@@ -194,6 +207,23 @@ describe('isPathAllowed', (): void => {
     expect(isPathAllowed(PROVIDERS.qobuz, '/api.json/0.2/track/get')).toBe(true)
   })
 
+  it('serves the RadioBrowser directory Music Assistant reads, and not its click counter', (): void => {
+    const station = '96062a7b-0601-11e8-ae97-52543be04c81'
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/countrycodes')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/countrycodes/NL')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/languages')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/languages/dutch')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stations')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stations/search')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/stations/byuuid/${station}`)).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stats')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/tags')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/tags/jazz')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/url/${station}`)).toBe(false)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/vote/${station}`)).toBe(false)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stationsx')).toBe(false)
+  })
+
   it('C4 (allowlist oracle): serves the real theaudiodb and fanarttv paths and nothing else', (): void => {
     expect(isPathAllowed(PROVIDERS.theaudiodb, '/api/v2/json/artist/1')).toBe(true)
     // v1 spells the key in the path. The json shape is refused earlier by the
@@ -300,6 +330,7 @@ describe('spotify and tidal', (): void => {
 
   it.each([
     '/v2/playlists/0b6c2a3f',
+    '/v2/playlists',
     '/v2/userCollections/1',
     '/v2/searchResultsX',
     '/v2/searchHistory',
@@ -316,6 +347,14 @@ describe('spotify and tidal', (): void => {
     expect(resolvePolicy(withPlaylists.policies, '/v2/playlists/0b6c2a3f', '').id).toBe(
       'tidal.playlist',
     )
+    // The collection form, as for albums and tracks, at a segment boundary.
+    expect(served(withPlaylists, '/v2/playlists')).toBe(true)
+    expect(served(withPlaylists, '/v2/playlists/')).toBe(true)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlists', 'filter[id]=0b6c2a3f').id).toBe(
+      'tidal.playlist',
+    )
+    expect(served(withPlaylists, '/v2/playlistsX')).toBe(false)
+    expect(resolvePolicy(withPlaylists.policies, '/v2/playlistsX', '').id).toBe('tidal.catalog')
     // Still the last row, and the shared registry is untouched.
     expect(withPlaylists.policies.slice(-1)[0]).toBe(PROVIDERS.tidal.policies.slice(-1)[0])
     expect(withPlaylists.policies.slice(-1)[0]?.match).toBeUndefined()

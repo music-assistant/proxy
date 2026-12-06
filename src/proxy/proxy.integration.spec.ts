@@ -9,6 +9,7 @@ import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { CachedEntry } from './proxy.models.js'
+import { ProxyService } from './proxy.service.js'
 import { FetchFn } from './upstream-client.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 
@@ -177,6 +178,8 @@ describe('Proxy integration', (): void => {
   beforeEach(async (): Promise<void> => {
     await redis.flushall()
     upstream.reset()
+    // Cool-downs are per provider and outlive a test; start each one without.
+    ;(app.get(ProxyService) as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
   })
 
   const json = (value: unknown): MockReply => ({
@@ -423,7 +426,7 @@ describe('Proxy integration', (): void => {
     expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
 
-  it('g2. passes through 429 with Retry-After and does NOT cache it (upstream hit twice)', async (): Promise<void> => {
+  it('g2. passes through 429 with Retry-After and does NOT cache it, then rests the upstream', async (): Promise<void> => {
     upstream.on(
       (u): boolean => u.hostname === 'lrclib.net',
       (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '30' } }),
@@ -437,9 +440,12 @@ describe('Proxy integration', (): void => {
     const second = await api().get('/v1/lrclib/api/get?artist=ratelimited')
     expect(second.status).toBe(429)
     expect(second.headers['x-cache']).toBe('MISS')
+    expect(second.headers['retry-after']).toBeDefined()
 
-    // 429 is never cached: upstream was hit on both requests.
-    expect(upstream.countForHost('lrclib.net')).toBe(2)
+    // 429 is never cached, and during the cool-down it started the upstream is
+    // not asked again.
+    expect(await redis.keys('mapx:*')).toHaveLength(0)
+    expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
 
   it('h1. HEAD shares the GET cache (GET populates, HEAD hits, empty body, content-length set)', async (): Promise<void> => {
@@ -776,16 +782,17 @@ describe('Proxy integration', (): void => {
     expect(upstream.calls[1].headers['accept-encoding']).toBe('gzip, deflate, br')
   })
 
-  it('n. M14: suppresses Retry-After on a credentialed 429 only', async (): Promise<void> => {
+  it('n. M14: rounds Retry-After up on a credentialed 429 only', async (): Promise<void> => {
     upstream.on(
       (u): boolean => u.hostname === 'webservice.fanart.tv',
-      (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '30' } }),
+      (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '42' } }),
     )
 
     const res = await api().get('/v1/fanarttv/v3/music/throttled')
     expect(res.status).toBe(429)
-    // Retry-After on a shared key reports how close OUR quota is to its limit.
-    expect(res.headers['retry-after']).toBeUndefined()
+    // The exact Retry-After on a shared key reports how close OUR quota is to
+    // its limit; the step it is rounded up to does not.
+    expect(res.headers['retry-after']).toBe('60')
   })
 
   it('o. M15: refuses a path outside the provider constraint before any key is attached', async (): Promise<void> => {
@@ -827,6 +834,25 @@ describe('Proxy integration', (): void => {
     // Only the client-visible answer is indistinguishable; the counters stay
     // distinct, and no credential was attached to the refused path.
     expect(upstream.countForHost('api.music.apple.com')).toBe(1)
+  })
+
+  it('o3. serves the RadioBrowser directory but refuses its click counter, without fetching it', async (): Promise<void> => {
+    // RadioBrowser counts a click once a day per caller address: relayed,
+    // every listener would count as the proxy's address.
+    upstream.on(
+      (u): boolean => u.hostname === 'all.api.radio-browser.info',
+      (): MockReply => json([]),
+    )
+
+    const directory = await api().get('/v1/radiobrowser/json/stations/search?name=jazz')
+    const click = await api().get('/v1/radiobrowser/json/url/96062a7b-0601-11e8-ae97-52543be04c81')
+
+    expect(directory.status).toBe(200)
+    expect(click.status).toBe(404)
+    expect(click.body.message).toBe('Unknown provider')
+    expect(upstream.calls.map((call): string => new URL(call.url).pathname)).toEqual([
+      '/json/stations/search',
+    ])
   })
 
   it('p. H8/D4: refuses an unconfigured provider and a disallowed path exactly like an unknown one', async (): Promise<void> => {

@@ -82,7 +82,9 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 - `acoustid`: `/v2/lookup` only
 - `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
 - `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
-- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; plus `/v2/playlists/` unless `TIDAL_PLAYLISTS_ENABLED=false` (a live check on 2026-11-14 showed that an app token reads public playlists and their items)
+- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; plus `/v2/playlists` (the collection and single playlists) unless `TIDAL_PLAYLISTS_ENABLED=false` (a live check on 2026-11-14 showed that an app token reads public playlists and their items)
+
+The anonymous `radiobrowser` provider is limited too: it serves the directory (`/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats` and `/json/tags`) only, never the click counter `/json/url/`, which counts each caller's address once a day.
 
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
@@ -164,7 +166,7 @@ Error reporting is off unless `SENTRY_DSN` is set. It can be set in `.env`.
 - No log line keeps what a client looked up: a URL in a log line, nginx's access log included, keeps only the endpoint words of its path and the names of known query parameters (`/v1/spotify/v1/albums/<id>?market=<v>`), and no line quotes an upstream's error body.
 - A request that carries credential material of its own is refused with `400`: a provider or user bearer token, a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
 - An unknown provider, an unconfigured one and a path outside an allowlist all answer the same `404`, byte for byte.
-- For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and `Retry-After` is dropped from `429`, so callers cannot use the proxy to probe the state of a shared key.
+- For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and the `Retry-After` of a `429` is rounded up to the next of 5, 15, 30, 60, 120 or 300 seconds (enough to back off by, too coarse to read the shared key's quota from), so callers cannot use the proxy to probe the state of a shared key.
 - Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB) each and by `MAX_DOWNLOADING_BYTES` (default 512 MiB) for all downloads in progress in one worker; `MAX_CACHEABLE_BYTES` separately caps what gets stored.
 - Redirects are followed by the proxy itself: injected credentials are not sent past the provider's own origin, and a redirect to an internal address or from `https` to `http` is refused.
 - Run the cache Valkey with a memory bound and eviction (`maxmemory` + `allkeys-lfu`, see `docker-compose.yml`), since cache keys derive from client-controlled URLs. Run the state Valkey with `noeviction`: evicting a budget or a replay id would quietly lift a limit.

@@ -54,6 +54,21 @@ const DEFAULT_TIMEOUT_MS = 10000
 const MAX_COOL_DOWN_SEC = 300
 
 /**
+ * The cool-down after an upstream 429 that names no wait the proxy can read
+ * (Apple Music sends none): long enough for a per-second limit to pass, short
+ * enough that a passing capacity limit does not hold the provider back for long.
+ */
+const DEFAULT_COOL_DOWN_SEC = 10
+
+/**
+ * The waits a credentialed provider's Retry-After is rounded up to, so the
+ * cool-down it starts and the wait relayed to the caller say how long to back
+ * off without reading out our key's quota. Small enough steps that a short
+ * refusal (Spotify asks 6 to 14 seconds) is not held for a minute.
+ */
+const CREDENTIALED_COOL_DOWN_STEPS_SEC = [5, 15, 30, 60, 120, MAX_COOL_DOWN_SEC]
+
+/**
  * How many flights a caller may join in turn whose leaders were refused by the
  * budget before it gives up. Each refused flight ends after one state-store
  * round trip and the retry runs before any new request can claim the slot, so
@@ -195,8 +210,8 @@ export class ProxyService {
   now: () => number = (): number => Date.now()
 
   /**
-   * Per provider, until when (epoch ms) a stale fallback is served without
-   * asking the upstream, after it answered 429 with Retry-After. Process memory.
+   * Per provider, until when (epoch ms) the upstream is not asked, after it
+   * answered 429. Process memory.
    */
   private readonly coolUntil = new Map<string, number>()
 
@@ -502,9 +517,12 @@ export class ProxyService {
     // request goes on as a miss and keeps it, to answer with if the upstream
     // fails or the caller cannot pay.
     const stale = cached ?? undefined
-    if (stale !== undefined && this.coolingDown(request.provider)) {
-      // The upstream asked us to back off; a stale answer costs it nothing.
-      return this.serveStale(stale, request, 'cool-down')
+    if (this.coolingDown(request.provider)) {
+      // The upstream asked us to back off; a stale answer costs it nothing, and
+      // without one the request is not sent at all.
+      return stale !== undefined
+        ? this.serveStale(stale, request, 'cool-down')
+        : this.coolDownRefusal(request)
     }
 
     // HEAD gets its own coalescing slot even though it shares the cache key: a
@@ -708,6 +726,9 @@ export class ProxyService {
       throw new NotFoundException(REFUSED_MESSAGE)
     }
 
+    if (this.coolingDown(request.provider)) {
+      return this.coolDownRefusal(request)
+    }
     // Every bypass reaches the upstream, so every one is charged, before the fetch.
     await this.budget.charge(request.client, request.policy.missCost, request.provider)
     this.metrics.bypass(request.provider)
@@ -947,12 +968,16 @@ export class ProxyService {
         // The upstream's own Retry-After is not relayed on this path either.
         return this.serveStale(stale, request, `upstream ${status}`)
       }
-      const retryAfter = upstreamResponse.headers['retry-after']
-      // Retry-After on a credentialed provider is a shared-quota oracle: it
-      // reports how close OUR key is to its limit, so it is suppressed there
-      // and kept only for anonymous providers.
-      if (status === 429 && retryAfter !== undefined && !this.hasCredentials(resolved)) {
-        returnedHeaders['retry-after'] = retryAfter
+      if (status === 429) {
+        // Retry-After on a credentialed provider is a shared-quota oracle: it
+        // reports how close OUR key is to its limit, so the caller gets the
+        // rounded cool-down this 429 started instead.
+        const retryAfter = this.hasCredentials(resolved)
+          ? this.coolDownLeftSec(request.provider)
+          : upstreamResponse.headers['retry-after']
+        if (retryAfter !== undefined) {
+          returnedHeaders['retry-after'] = String(retryAfter)
+        }
       }
     }
 
@@ -1450,12 +1475,53 @@ export class ProxyService {
   }
 
   /**
-   * Starts a cool-down from an upstream 429's Retry-After (delay-seconds or an
-   * HTTP date), capped at MAX_COOL_DOWN_SEC. The header itself is never relayed.
+   * Whole seconds left in a provider's cool-down, rounded up.
+   * @param provider - The provider key.
+   * @returns The seconds, at least 1; undefined when it is not cooling down.
+   */
+  private coolDownLeftSec(provider: string): number | undefined {
+    if (!this.coolingDown(provider)) {
+      return undefined
+    }
+    const untilMs = this.coolUntil.get(provider) ?? this.now()
+    return Math.max(1, Math.ceil((untilMs - this.now()) / 1000))
+  }
+
+  /**
+   * The answer to a request that would need an upstream fetch while its
+   * provider cools down: a 429 shaped like the one the upstream gave, with the
+   * generic body and the time left in the cool-down as Retry-After. Nothing is
+   * fetched and nothing is charged.
+   * @param request - The guarded request.
+   * @returns The 429 MISS; never cached.
+   */
+  private coolDownRefusal(request: GuardedRequest): ProxyResult {
+    this.metrics.coolDownRefused(request.provider)
+    this.logger.debug(`COOL   ${request.provider} ${request.method} ${request.safePath}`)
+    const headers: Record<string, string> = { ...GENERIC_ERROR_HEADERS }
+    const leftSec = this.coolDownLeftSec(request.provider)
+    if (leftSec !== undefined) {
+      headers['retry-after'] = String(leftSec)
+    }
+    return {
+      status: 429,
+      headers,
+      body: Buffer.from(GENERIC_ERROR_BODY),
+      cache: 'MISS',
+      ageSec: 0,
+    }
+  }
+
+  /**
+   * Starts a cool-down after an upstream 429: for its Retry-After, capped at
+   * MAX_COOL_DOWN_SEC, or for DEFAULT_COOL_DOWN_SEC when it carries none the
+   * proxy can read. A Retry-After that asks for no wait starts none.
    *
-   * For a credentialed provider the delay is rounded up to whole minutes: the
-   * moment STALE turns back into MISS is visible to any caller, and an exact
-   * delay would relay the Retry-After for OUR key that the 429 path suppresses.
+   * For a credentialed provider a Retry-After is rounded up to the next of
+   * CREDENTIALED_COOL_DOWN_STEPS_SEC: the cool-down is relayed as the caller's
+   * Retry-After, and the moment STALE turns back into MISS is visible to any
+   * caller, so an exact delay would read out OUR key's quota. The default is
+   * not the upstream's figure, so it is not rounded.
    * @param provider - The provider key.
    * @param retryAfter - The raw header, if any.
    * @param credentialed - Whether the provider carries one of our credentials.
@@ -1466,25 +1532,37 @@ export class ProxyService {
     retryAfter: string | undefined,
     credentialed: boolean,
   ): void {
-    if (retryAfter === undefined) {
-      return
-    }
-    const trimmed = retryAfter.trim()
-    // Digits only, so an absurdly long value parses to Infinity and is capped.
-    let delaySec = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN
-    if (Number.isNaN(delaySec)) {
-      const at = Date.parse(trimmed)
-      delaySec = Number.isNaN(at) ? NaN : (at - this.now()) / 1000
-    }
+    const askedSec = this.retryAfterSec(retryAfter)
+    let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
     if (!(delaySec > 0)) {
       return
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
-    if (credentialed) {
-      delaySec = Math.min(Math.ceil(delaySec / 60) * 60, MAX_COOL_DOWN_SEC)
+    if (credentialed && askedSec !== undefined) {
+      delaySec =
+        CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
     const until = this.now() + delaySec * 1000
     this.coolUntil.set(provider, Math.max(until, this.coolUntil.get(provider) ?? 0))
+  }
+
+  /**
+   * Reads a Retry-After value: delay-seconds or an HTTP date.
+   * @param retryAfter - The raw header, if any.
+   * @returns The seconds it asks to wait (zero or less for none), or undefined
+   * when it is missing or unreadable.
+   */
+  private retryAfterSec(retryAfter: string | undefined): number | undefined {
+    if (retryAfter === undefined) {
+      return undefined
+    }
+    const trimmed = retryAfter.trim()
+    // Digits only, so an absurdly long value parses to Infinity and is capped.
+    if (/^\d+$/.test(trimmed)) {
+      return Number(trimmed)
+    }
+    const at = Date.parse(trimmed)
+    return Number.isNaN(at) ? undefined : (at - this.now()) / 1000
   }
 
   /**
