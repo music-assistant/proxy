@@ -67,14 +67,27 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.fanarttv.allowedPathPrefixes).toEqual(['/v3/'])
   })
 
-  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained', (): void => {
+  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except radiobrowser', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
-    // requests for nothing in return.
+    // requests for nothing in return. RadioBrowser's host also counts clicks
+    // per caller address, which the proxy must not relay.
+    const scoped: Partial<Record<ProviderKey, string[]>> = {
+      radiobrowser: [
+        '/json/countrycodes',
+        '/json/languages',
+        '/json/stations',
+        '/json/stats',
+        '/json/tags',
+      ],
+    }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
         continue
       }
-      expect(definition.allowedPathPrefixes).toBeUndefined()
+      expect([definition.key, definition.allowedPathPrefixes]).toEqual([
+        definition.key,
+        scoped[definition.key],
+      ])
     }
   })
 })
@@ -192,6 +205,23 @@ describe('isPathAllowed', (): void => {
   it('allows a qobuz read that is not denied', (): void => {
     expect(isPathAllowed(PROVIDERS.qobuz, '/api.json/0.2/album/get')).toBe(true)
     expect(isPathAllowed(PROVIDERS.qobuz, '/api.json/0.2/track/get')).toBe(true)
+  })
+
+  it('serves the RadioBrowser directory Music Assistant reads, and not its click counter', (): void => {
+    const station = '96062a7b-0601-11e8-ae97-52543be04c81'
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/countrycodes')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/countrycodes/NL')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/languages')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/languages/dutch')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stations')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stations/search')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/stations/byuuid/${station}`)).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stats')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/tags')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/tags/jazz')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/url/${station}`)).toBe(false)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, `/json/vote/${station}`)).toBe(false)
+    expect(isPathAllowed(PROVIDERS.radiobrowser, '/json/stationsx')).toBe(false)
   })
 
   it('C4 (allowlist oracle): serves the real theaudiodb and fanarttv paths and nothing else', (): void => {

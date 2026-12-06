@@ -156,6 +156,16 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://all.api.radio-browser.info',
     policies: [{ id: 'radiobrowser.default', ttlSec: DAY, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
+    // The directory only. The click counter (`/json/url/{uuid}`) counts each
+    // caller's address once a day, so through the proxy every listener would
+    // count as the proxy's one address.
+    allowedPathPrefixes: [
+      '/json/countrycodes',
+      '/json/languages',
+      '/json/stations',
+      '/json/stats',
+      '/json/tags',
+    ],
   },
   applemusic: {
     key: 'applemusic',
