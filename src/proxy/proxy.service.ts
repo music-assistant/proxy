@@ -82,6 +82,9 @@ const DEFAULT_MAX_DOWNLOADING_BYTES = 536870912
 const DEFAULT_ERROR_TTL_SEC = 60
 const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 
+/** The largest body compared with a provider's `noDataBodies`. */
+const NO_DATA_MAX_BYTES = 256
+
 /**
  * Single wording for every upstream failure, so the body and the thrown
  * exception cannot drift into two answers a caller could tell apart. It is
@@ -892,17 +895,22 @@ export class ProxyService {
     // with the upstream's own `private`/`no-store` already discarded by the
     // sanitizer, so it sat in the cache for the full provider floor.
     if (status >= 200 && status <= 299 && !upstreamResponse.tooLarge) {
+      // A provider's own "nothing here" answer says what a 404 says, so it is
+      // kept like one, and data added upstream shows up within a negative TTL.
+      const noData = this.isNoDataAnswer(resolved, upstreamResponse.body)
       // The row decides: `floor` honours the upstream's directives raised to the
       // row TTL, `fixed` stores for the row TTL whatever they say. The cap is
       // the usual maximum, or the row's own TTL when that is longer.
-      const ttl = computeTtl({
-        cacheControl: upstreamResponse.headers['cache-control'],
-        expires: upstreamResponse.headers['expires'],
-        floorSec: policy.ttlSec,
-        maxSec: Math.max(DEFAULT_MAX_SEC, policy.ttlSec),
-        mode: policy.mode,
-        nowSec,
-      })
+      const ttl = noData
+        ? this.errorTtl(resolved, policy, upstreamResponse.headers, nowSec)
+        : computeTtl({
+            cacheControl: upstreamResponse.headers['cache-control'],
+            expires: upstreamResponse.headers['expires'],
+            floorSec: policy.ttlSec,
+            maxSec: Math.max(DEFAULT_MAX_SEC, policy.ttlSec),
+            mode: policy.mode,
+            nowSec,
+          })
       if (ttl > 0 && storable) {
         const stored = await this.store(
           key,
@@ -913,7 +921,7 @@ export class ProxyService {
           nowSec,
           upstreamUrl.safeUrl,
           ttl,
-          staleWindowOf(policy),
+          noData ? 0 : staleWindowOf(policy),
         )
         // Only an entry that was written advertises a max-age; a failed write
         // answers no-store and, below, drops the fallback it superseded.
@@ -1627,6 +1635,21 @@ export class ProxyService {
       this.config.get('MAX_DOWNLOADING_BYTES') ?? DEFAULT_MAX_DOWNLOADING_BYTES,
     )
     return Math.max(configured, this.maxFetchBytes())
+  }
+
+  /**
+   * Whether a 2xx body is one of the provider's own "nothing here" answers.
+   * @param resolved - The resolved provider definition.
+   * @param body - The response body.
+   * @returns True when the provider declares this body in `noDataBodies`.
+   */
+  private isNoDataAnswer(resolved: ResolvedProvider, body: Buffer): boolean {
+    const bodies = resolved.noDataBodies ?? []
+    // Only a short body can be one of them, so no larger body is ever decoded.
+    if (bodies.length === 0 || body.length > NO_DATA_MAX_BYTES) {
+      return false
+    }
+    return bodies.includes(body.toString('latin1').trim())
   }
 
   /**

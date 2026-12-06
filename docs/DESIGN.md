@@ -263,7 +263,7 @@ How long a response stays fresh is decided by a **policy table**: per provider, 
 | TTL | Seconds the entry is fresh |
 | mode | `floor`: the original rule, described below. `fixed`: the row's TTL is used whatever the upstream's `Cache-Control` or `Expires` say, including `private`, `no-store` and `no-cache` |
 | miss cost | Budget points charged to the caller who leads an upstream fetch (see "Budget") |
-| negative TTL | TTL for a stored `404`/`410`; defaults to the provider's error TTL |
+| negative TTL | TTL for a stored `404`/`410`, and for a provider's own "no data" `200` (see "Negative / Error Caching"); defaults to the provider's error TTL |
 | stale window | Seconds past freshness during which the entry may be served on upstream failure. Default 7 days, capped at 7 days, `0` turns it off |
 
 For `floor` rows, the original rule still applies:
@@ -369,7 +369,7 @@ Each cached entry is **one Redis Hash** keyed by the cache key, with fields:
 | `canon`    | The canonical key input string (debug/audit)                    |
 | `body`     | The raw response body as a Buffer (uncompressed bytes)          |
 
-Reads fetch every field in one `HMGET` (binary for the body only), so a refresh by another worker landing between two reads cannot pair one write's body with another's headers and `freshUntil`. Writes use one `MULTI`/`EXEC` transaction: `hset` of all fields followed by `expire` with the **hard expiry**, which is TTL + the row's stale window, so no entry is ever left without an expiry, and a refused `hset` (OOM) cannot leave the `expire` applied to the previous entry. A write that fails is reported to the proxy, which then answers `no-store` and drops the fallback the answer superseded. A read treats an entry past `freshUntil` as stale, and so does an entry with a missing or unparsable `freshUntil`. Negative entries (`404`/`410`) are written with a stale window of 0. Bodies larger than `MAX_CACHEABLE_BYTES` are **not** stored - the response is still streamed to the client, just not cached.
+Reads fetch every field in one `HMGET` (binary for the body only), so a refresh by another worker landing between two reads cannot pair one write's body with another's headers and `freshUntil`. Writes use one `MULTI`/`EXEC` transaction: `hset` of all fields followed by `expire` with the **hard expiry**, which is TTL + the row's stale window, so no entry is ever left without an expiry, and a refused `hset` (OOM) cannot leave the `expire` applied to the previous entry. A write that fails is reported to the proxy, which then answers `no-store` and drops the fallback the answer superseded. A read treats an entry past `freshUntil` as stale, and so does an entry with a missing or unparsable `freshUntil`. Negative entries (`404`/`410`, and a provider's own "no data" `200`) are written with a stale window of 0. Bodies larger than `MAX_CACHEABLE_BYTES` are **not** stored - the response is still streamed to the client, just not cached.
 
 The cache Valkey runs `allkeys-lfu`, which evicts by access frequency and ignores TTL. A long hard expiry therefore does not protect a stale key: cold stale entries are evicted first under memory pressure. That bounds the memory cost of the stale window, at the price of losing cold entries just when an outage would make them useful.
 
@@ -394,6 +394,7 @@ It moved from v1 to v2 with the credential-handling rework, because entries writ
 ## Negative / Error Caching
 
 - `404` / `410`: cached for the policy row's negative TTL (default `ERROR_TTL_SECONDS`) to absorb repeated misses for genuinely-missing resources. A negative entry has no stale window.
+- A provider's own "no data" `200`: fanart.tv answers `{}` for an unknown artist or album, and TheAudioDB `{"Message":"No data found"}` for an unknown id. The registry declares these bodies per provider (`noDataBodies`), and a `200` whose whole body is one of them, surrounding whitespace aside, is cached like a `404`: for the row's negative TTL, with no stale window. Under the row's 30-day TTL an artist added upstream would stay missing for the whole fleet for a month; now it shows up within a day on fanart.tv and within a week on TheAudioDB.
 - `5xx`: **never cached** - always re-attempt upstream. A stale fallback is served instead when one exists (see "Stale-if-error").
 - `429`: **passed through** to the client, **not cached**, unless a stale fallback exists. While the provider cools down (see "Stale-if-error") the proxy gives the same answer without asking it. For a credentialed provider the upstream `Retry-After` is not relayed as it is: the answer carries the cool-down it started, rounded up (see "Upstream credential clues are filtered"). This `429` is the upstream's. The proxy's own budget `429` is a different answer with its own `Retry-After` (see "Budget").
 - `401` / `403` from a credentialed provider: **never relayed and never cached**. The client sees a proxy-owned `502`, for the same reason. On a minted app token, a `401` first triggers one forced token refresh and one retry; if that still fails, the answer is the same `502`. A `403` is not retried.

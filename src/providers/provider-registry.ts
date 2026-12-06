@@ -88,6 +88,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       },
     ],
     errorTtlSec: 60,
+    // An unknown id answers 200 with this body.
+    noDataBodies: ['{"Message":"No data found"}'],
     credentials: [{ kind: 'header', name: 'X-API-KEY', secret: 'theaudiodb_api_key' }],
     // v2 only: it is the surface the injected header is for. v1 spells the key
     // in the path, so no caller can use it through the proxy (see
@@ -116,6 +118,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       },
     ],
     errorTtlSec: 60,
+    // An unknown artist or album answers 200 with an empty object.
+    noDataBodies: ['{}'],
     credentials: [{ kind: 'query', name: 'api_key', secret: 'fanarttv_api_key' }],
     // v3 is the whole of the fanart.tv webservice API.
     allowedPathPrefixes: ['/v3/'],
