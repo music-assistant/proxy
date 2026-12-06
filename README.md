@@ -37,13 +37,13 @@ More: the full design in [docs/DESIGN.md](docs/DESIGN.md) and the C4 model in [d
 
 Routes:
 
-| Route                                                                              | Auth        | Purpose                                                   |
-| ---------------------------------------------------------------------------------- | ----------- | --------------------------------------------------------- |
-| `POST /register`                                                                   | public      | Register a client key (RFC 7591)                          |
-| `POST /token`                                                                      | public      | Exchange a signed assertion for a proxy token             |
-| `GET`/`HEAD /v1/<provider>/<upstream-path>?<query>`                                | proxy token | The proxy                                                 |
-| `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, `/__exception__`, `/metrics` | public      | Operations; nginx denies them on the public edge          |
-| `/api`                                                                             | public      | Swagger UI, in development or with `SWAGGER_ENABLED=true` |
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `POST /register` | public | Register a client key (RFC 7591) |
+| `POST /token` | public | Exchange a signed assertion for a proxy token |
+| `GET`/`HEAD /v1/<provider>/<upstream-path>?<query>` | proxy token | The proxy |
+| `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, `/__exception__`, `/metrics` | public | Operations; nginx denies them on the public edge |
+| `/api` | public | Swagger UI, in development or with `SWAGGER_ENABLED=true` |
 
 Every route is behind the token guard unless it is marked public; there is no switch that turns it off. `/__version__` reports the version from `package.json` and the commit from `GIT_COMMIT`; stamp that variable at build or deploy time or it reports `dev`. Default port: `3002`.
 
@@ -51,23 +51,23 @@ Every route is behind the token guard unless it is marked public; there is no sw
 
 > MusicBrainz is intentionally **excluded** - OHF runs its own dedicated mirror.
 
-| Provider key    | Upstream base URL                  | Default TTL | Miss cost | Injected key            |
-| --------------- | ---------------------------------- | ----------- | --------- | ----------------------- |
-| `theaudiodb`    | https://www.theaudiodb.com         | 30d         | 3         | `X-API-KEY` header      |
-| `fanarttv`      | https://webservice.fanart.tv       | 30d         | 1         | `api_key` query         |
-| `lrclib`        | https://lrclib.net                 | 14d         | 1         | none                    |
-| `tunein`        | https://opml.radiotime.com         | 1h          | 1         | none                    |
-| `radioparadise` | https://api.radioparadise.com      | 7d          | 1         | none                    |
-| `itunes`        | https://itunes.apple.com           | 30d         | 1         | none                    |
-| `archive`       | https://archive.org                | 7d          | 1         | none                    |
-| `phishin`       | https://phish.in                   | 7d          | 1         | none                    |
-| `radiobrowser`  | https://all.api.radio-browser.info | 1d          | 1         | none                    |
-| `applemusic`    | https://api.music.apple.com        | 24h         | 2         | `Authorization: Bearer` |
-| `lastfm`        | https://ws.audioscrobbler.com      | 7d          | 5         | `api_key` query         |
-| `acoustid`      | https://api.acoustid.org           | 90d         | 5         | `client` query          |
-| `qobuz`         | https://www.qobuz.com              | 30d         | 1         | `X-App-Id` header       |
-| `spotify`       | https://api.spotify.com            | 6h          | 2         | minted app token        |
-| `tidal`         | https://openapi.tidal.com          | 24h         | 2         | minted app token        |
+| Provider key   | Upstream base URL                   | Default TTL | Miss cost | Injected key            |
+| -------------- | ----------------------------------- | ----------- | --------- | ----------------------- |
+| `theaudiodb`   | https://www.theaudiodb.com          | 30d         | 3         | `X-API-KEY` header      |
+| `fanarttv`     | https://webservice.fanart.tv        | 30d         | 1         | `api_key` query         |
+| `lrclib`       | https://lrclib.net                  | 14d         | 1         | none                    |
+| `tunein`       | https://opml.radiotime.com          | 1h          | 1         | none                    |
+| `radioparadise`| https://api.radioparadise.com       | 7d          | 1         | none                    |
+| `itunes`       | https://itunes.apple.com            | 30d         | 1         | none                    |
+| `archive`      | https://archive.org                 | 7d          | 1         | none                    |
+| `phishin`      | https://phish.in                    | 7d          | 1         | none                    |
+| `radiobrowser` | https://all.api.radio-browser.info  | 1d          | 1         | none                    |
+| `applemusic`   | https://api.music.apple.com         | 24h         | 2         | `Authorization: Bearer` |
+| `lastfm`       | https://ws.audioscrobbler.com       | 7d          | 5         | `api_key` query         |
+| `acoustid`     | https://api.acoustid.org            | 90d         | 5         | `client` query          |
+| `qobuz`        | https://www.qobuz.com               | 30d         | 1         | `X-App-Id` header       |
+| `spotify`      | https://api.spotify.com             | 6h          | 2         | minted app token        |
+| `tidal`        | https://openapi.tidal.com           | 24h         | 2         | minted app token        |
 
 "Default TTL" is the provider's default policy row; per-path rows (search, code lookups, item details, playlists, Radio Paradise now-playing at 30 seconds) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
 
@@ -179,14 +179,14 @@ Procedures for a Postgres or state Valkey outage, revoking a client, rotating th
 
 Run `mise run` to see all tasks. The ones used most:
 
-| Task                 | What it does                                                                                                               |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `mise setup`         | Install tools and dependencies, create `.env`                                                                              |
-| `mise dev`           | Run the app in watch mode                                                                                                  |
-| `mise migrate`       | Build, then apply pending database migrations (`node dist/migrate.js`)                                                     |
-| `mise test`          | Default test suite (no external services)                                                                                  |
-| `mise run test:real` | Specs against real Postgres and Valkey (start them with compose first)                                                     |
-| `mise ci`            | Lint, typecheck, test, build. CI runs the same, plus a dependency audit and the real-services suite (`mise run test:real`) |
+| Task | What it does |
+| --- | --- |
+| `mise setup` | Install tools and dependencies, create `.env` |
+| `mise dev` | Run the app in watch mode |
+| `mise migrate` | Build, then apply pending database migrations (`node dist/migrate.js`) |
+| `mise test` | Default test suite (no external services) |
+| `mise run test:real` | Specs against real Postgres and Valkey (start them with compose first) |
+| `mise ci` | Lint, typecheck, test, build. CI runs the same, plus a dependency audit and the real-services suite (`mise run test:real`) |
 
 ## Contributing
 
