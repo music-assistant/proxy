@@ -125,6 +125,7 @@ services:
       BUDGET_BURST_POINTS: ${BUDGET_BURST_POINTS:-300}
       BUDGET_BURST_WINDOW_SECONDS: ${BUDGET_BURST_WINDOW_SECONDS:-600}
       BUDGET_BLOCK_SECONDS: ${BUDGET_BLOCK_SECONDS:-600}
+      BUDGET_RAMP_EXEMPT_UNTIL: ${BUDGET_RAMP_EXEMPT_UNTIL:-}
       IP_HASH_SALT: ${IP_HASH_SALT:-}
       # nginx on the host reaches this container through the published port, so
       # the peer is the Docker bridge gateway, not loopback: trust the private

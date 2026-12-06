@@ -30,4 +30,40 @@ describe('rampMultiplier', (): void => {
   ])('treats a created_at that is %s as brand new', (_label, createdAt): void => {
     expect(rampMultiplier(createdAt, nowMs)).toBe(4)
   })
+
+  describe('with a rollout window', (): void => {
+    const exemptUntilSec = nowSec + 3600
+
+    it.each([
+      ['registered this instant', 0],
+      ['a day old', RAMP_QUARTER_UNTIL_SEC],
+      ['thirty days old', 30 * 86_400],
+    ])('lets a key %s before the window ends pay 1×', (_label, ageSec): void => {
+      expect(rampMultiplier(aged(ageSec), nowMs, exemptUntilSec)).toBe(1)
+    })
+
+    it('ramps a key registered at the end of the window or later', (): void => {
+      const lateNowMs = (exemptUntilSec + 60) * 1000
+
+      expect(rampMultiplier(exemptUntilSec, lateNowMs, exemptUntilSec)).toBe(4)
+      expect(rampMultiplier(exemptUntilSec + 30, lateNowMs, exemptUntilSec)).toBe(4)
+    })
+
+    it('keeps the exemption once the window has closed, for a key registered inside it', (): void => {
+      // An hour before the cutoff, read ten minutes after it: still a new key.
+      const createdAtSec = exemptUntilSec - 3600
+      const lateNowMs = (exemptUntilSec + 600) * 1000
+
+      expect(rampMultiplier(createdAtSec, lateNowMs)).toBe(4)
+      expect(rampMultiplier(createdAtSec, lateNowMs, exemptUntilSec)).toBe(1)
+    })
+
+    it('ramps a key whose created_at is in the future', (): void => {
+      expect(rampMultiplier(nowSec + 10, nowMs, exemptUntilSec)).toBe(4)
+    })
+
+    it('still treats a missing created_at as brand new', (): void => {
+      expect(rampMultiplier(undefined, nowMs, exemptUntilSec)).toBe(4)
+    })
+  })
 })

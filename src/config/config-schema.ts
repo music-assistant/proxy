@@ -7,6 +7,7 @@ import {
   IsIn,
   IsUrl,
   IsIP,
+  isISO8601,
   ValidateIf,
   MinLength,
   Validate,
@@ -25,6 +26,13 @@ const POSITIVE_INTEGER = /^[1-9][0-9]*$/
  * Redis refuses as an EXPIRE, leaving a stored key with no hard expiry.
  */
 const TTL_SECONDS = /^(?:0|[1-9][0-9]{0,7})$/
+
+/**
+ * An ISO 8601 date, or a date and time with `Z` or an offset: a time without
+ * one would be read in the server's own time zone.
+ */
+const ISO_DATE_OR_ZONED_TIME =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2}))?$/
 
 /** A `postgres://` or `postgresql://` connection string. */
 const POSTGRES_URL = /^postgres(ql)?:\/\//
@@ -67,6 +75,31 @@ class TrustProxyConstraint implements ValidatorConstraintInterface {
    */
   defaultMessage(): string {
     return 'TRUST_PROXY must list loopback, linklocal, uniquelocal, addresses or CIDR ranges'
+  }
+}
+
+/** Validates BUDGET_RAMP_EXEMPT_UNTIL as a calendar date or a zoned date-time. */
+@ValidatorConstraint({ name: 'isoDateOrZonedTime' })
+class IsoDateOrZonedTimeConstraint implements ValidatorConstraintInterface {
+  /**
+   * Checks the shape and that the date exists.
+   * @param value - The setting.
+   * @returns True for a date such as 2027-01-31 or a date-time with Z or an offset.
+   */
+  validate(value: unknown): boolean {
+    return (
+      typeof value === 'string' &&
+      ISO_DATE_OR_ZONED_TIME.test(value) &&
+      isISO8601(value, { strict: true, strictSeparator: true })
+    )
+  }
+
+  /**
+   * The error message.
+   * @returns Fixed text.
+   */
+  defaultMessage(): string {
+    return 'BUDGET_RAMP_EXEMPT_UNTIL must be a date (2027-01-31) or a date-time with Z or an offset'
   }
 }
 
@@ -192,6 +225,12 @@ export class EnvironmentVariables {
 
   @Matches(POSITIVE_INTEGER, { message: 'BUDGET_BLOCK_SECONDS must be a positive integer' })
   BUDGET_BLOCK_SECONDS: string = '600'
+
+  // End of the rollout window: a key registered before it gets the full budget
+  // at once instead of the new-key ramp. Unset keeps the ramp for every key.
+  @WhenSet('BUDGET_RAMP_EXEMPT_UNTIL')
+  @Validate(IsoDateOrZonedTimeConstraint)
+  BUDGET_RAMP_EXEMPT_UNTIL?: string
 
   // Tidal public playlists are proxied because a live call (2026-11-14) showed
   // that an app token reads them. `false` takes them out again; a user token is

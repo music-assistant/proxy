@@ -1,4 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-errors.js'
@@ -54,13 +55,23 @@ export class BudgetService {
   /** Refused clients and when their refusal ends, in epoch ms (rememberRefusal). */
   private readonly refusedUntil = new Map<string, number>()
 
+  /**
+   * End of the rollout window (BUDGET_RAMP_EXEMPT_UNTIL), in whole epoch seconds
+   * like the `created_at` claim it is compared with.
+   */
+  private readonly rampExemptUntilSec: number | undefined
+
   /** The clock the ramp and the remembered refusals read; replaceable in specs. */
   now: () => number = (): number => Date.now()
 
   constructor(
     @Inject(BUDGET_LIMITERS) private readonly limiters: BudgetLimiters,
     private readonly metrics: MetricsService,
-  ) {}
+    configService: ConfigService,
+  ) {
+    const exemptUntil = configService.get<string>('BUDGET_RAMP_EXEMPT_UNTIL')
+    this.rampExemptUntilSec = exemptUntil ? Math.floor(Date.parse(exemptUntil) / 1000) : undefined
+  }
 
   /**
    * Charges one miss.
@@ -74,7 +85,7 @@ export class BudgetService {
     this.assertNotRefused(client, provider)
 
     const now = this.now()
-    const points = cost * rampMultiplier(client.createdAt, now)
+    const points = cost * rampMultiplier(client.createdAt, now, this.rampExemptUntilSec)
     const { sustained, burst } = this.limiters
     try {
       await sustained.consume(client.clientId, points)
