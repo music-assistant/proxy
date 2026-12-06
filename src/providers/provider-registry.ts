@@ -135,7 +135,22 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   radioparadise: {
     key: 'radioparadise',
     baseUrl: 'https://api.radioparadise.com',
-    policies: [{ id: 'radioparadise.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
+    policies: [
+      // What is on air now: the song changes every few minutes and the block
+      // (`/api/play`) every half hour or so. Music Assistant polls it every 10
+      // seconds during playback, so half a minute keeps it current while the
+      // fleet shares one fetch per channel. A past answer is wrong rather than
+      // old, so it is never served stale.
+      {
+        id: 'radioparadise.live',
+        match: { pathPattern: /^\/api\/(?:play|now_playing)\/?$/i },
+        ttlSec: 30,
+        mode: 'fixed',
+        missCost: 1,
+        staleWindowSec: 0,
+      },
+      { id: 'radioparadise.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 },
+    ],
     errorTtlSec: 60,
   },
   itunes: {

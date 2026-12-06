@@ -437,7 +437,7 @@ describe('spotify and tidal', (): void => {
     ]).toEqual([h, 'fixed', 2, 600, h])
   })
 
-  it('gives search and playlist rows a 1-hour stale window and every other row 7 days', (): void => {
+  it('gives search and playlist rows a 1-hour stale window, live rows none and every other row 7 days', (): void => {
     // Decision 21, over every provider: a row added later has to be placed on
     // one side or the other here.
     const hour = 3600
@@ -461,7 +461,10 @@ describe('spotify and tidal', (): void => {
       'tidal.playlist',
       'tidal.search',
     ])
-    const others = [...windows].filter(([, window]) => window !== hour)
+    // Live data is wrong once it is past, so it has no stale window at all.
+    const none = [...windows].filter(([, window]) => window === 0).map(([id]) => id)
+    expect(none).toEqual(['radioparadise.live'])
+    const others = [...windows].filter(([, window]) => window !== hour && window !== 0)
     expect(others.length).toBe(18)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
