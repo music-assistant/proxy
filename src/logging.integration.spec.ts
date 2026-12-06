@@ -17,8 +17,17 @@ setupTestEnv()
 /** The keys test/setup-env.ts configures. */
 const CONFIGURED_KEYS = ['testfanartkey', 'theaudiodbsecretvalue', 'lastfmsecretvalue']
 
-const upstream: FetchFn = async (): Promise<Response> =>
-  new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+const upstream: FetchFn = async (input): Promise<Response> =>
+  new Response('{"ok":true}', {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      // An upstream may name the item in its validator and its file name.
+      ...(String(input).includes('validators')
+        ? { etag: '"folklore-etag"', 'content-disposition': 'attachment; filename="folklore.json"' }
+        : {}),
+    },
+  })
 
 describe('request logging as the app wires it', (): void => {
   // First in the file on purpose: nestjs-pino builds its request logger once
@@ -130,6 +139,30 @@ describe('request logging as the app wires it', (): void => {
         const entry = JSON.parse(line) as { res: { headers: Record<string, string> } }
         expect(entry.res.headers['x-log-path']).toBe(REDACTED)
       }
+    })
+
+    it('logs no validator or file name an upstream built from the item', async (): Promise<void> => {
+      const server = app.getHttpServer() as Parameters<typeof request>[0]
+      const before = lines.length
+
+      const res = await request(server)
+        .get('/v1/lrclib/api/get?track_name=validators')
+        .set('Authorization', bearer(mintTestToken()))
+        .set('If-None-Match', '"folklore-earlier"')
+
+      // The answer itself keeps them.
+      expect(res.headers.etag).toBe('"folklore-etag"')
+      expect(res.headers['content-disposition']).toBe('attachment; filename="folklore.json"')
+      const logged = lines.slice(before)
+      expect(logged).toHaveLength(1)
+      expect(logged[0]).not.toContain('folklore')
+      const entry = JSON.parse(logged[0]) as {
+        req: { headers: Record<string, string> }
+        res: { headers: Record<string, string> }
+      }
+      expect(entry.req.headers['if-none-match']).toBe(REDACTED)
+      expect(entry.res.headers.etag).toBe(REDACTED)
+      expect(entry.res.headers['content-disposition']).toBe(REDACTED)
     })
   })
 

@@ -1,6 +1,7 @@
 import { DENIED_QUERY_PARAMS, decodeQueryNameLikeParser } from '../credentials/credential-names.js'
 import { REDACTED } from '../credentials/redaction.js'
 import { PROVIDERS } from '../providers/provider-registry.js'
+import { canonicalizePath } from './cache-key.service.js'
 
 /** What a log line shows in place of a path segment that is not an endpoint word. */
 export const LOGGED_ID = '<id>'
@@ -19,9 +20,9 @@ export const LOGGED_CUT = '<cut>'
 export const MAX_LOGGED_URL_LENGTH = 512
 
 /**
- * The path segments a log line keeps, lower-cased: the words that name an
- * endpoint of the proxy or of a provider's API. Every other segment is an id, a
- * name or a search term a caller looked up.
+ * The path segments a log line keeps, keyed lower-cased to the spelling it
+ * shows: the words that name an endpoint of the proxy or of a provider's API.
+ * Every other segment is an id, a name or a search term a caller looked up.
  *
  * An allowlist because spelling alone cannot tell the two apart: Music
  * Assistant puts album names and phish.in slugs in the path
@@ -29,7 +30,7 @@ export const MAX_LOGGED_URL_LENGTH = 512
  * exactly like `v1/albums` or `api/get`. A word missing here only makes a log
  * line harder to read, so add the words of an endpoint when it is first served.
  */
-const ENDPOINT_WORDS: ReadonlySet<string> = new Set(
+const ENDPOINT_WORDS: ReadonlyMap<string, string> = spellings(
   [
     // The proxy's own routes.
     'v1 aggregate register token metrics __heartbeat__ __lbheartbeat__ __version__ __exception__',
@@ -42,11 +43,11 @@ const ENDPOINT_WORDS: ReadonlySet<string> = new Set(
     // MusicBrainz and TheAudioDB.
     'release release-group recording work url isrc discid artist_mb album_mb track_mb mvid mvid_mb',
     // fanart.tv, LRCLIB, Radio Paradise and TuneIn.
-    'latest get-cached play now_playing get_block browse.ashx search.ashx describe.ashx tune.ashx',
+    'latest get-cached play now_playing get_block Browse.ashx Search.ashx Describe.ashx Tune.ashx',
     // Spotify, Apple Music, Tidal and Qobuz.
-    'top-tracks related-artists view top-songs charts suggestions relationships searchresults',
-    'searchsuggestions similarartists similaralbums similartracks artworks providers coverart',
-    'page getfeatured getreleaseslist',
+    'top-tracks related-artists view top-songs charts suggestions relationships searchResults',
+    'searchSuggestions similarArtists similarAlbums similarTracks artworks providers coverArt',
+    'page getFeatured getReleasesList',
     // archive.org and phish.in.
     'advancedsearch.php files shows day_of_year random tours venues years eras',
     // radio-browser.
@@ -56,7 +57,7 @@ const ENDPOINT_WORDS: ReadonlySet<string> = new Set(
   ]
     .flatMap((words): string[] => words.split(' '))
     // The provider keys, and the placeholder for a credential masked earlier.
-    .concat(Object.keys(PROVIDERS), REDACTED.toLowerCase()),
+    .concat(Object.keys(PROVIDERS), REDACTED),
 )
 
 /**
@@ -74,27 +75,28 @@ const VALUE_INTRODUCERS: ReadonlySet<string> = new Set(
 )
 
 /**
- * The query parameter names a log line keeps, lower-cased: the names the
- * providers' APIs and the proxy's own routes use. A caller picks a name as
- * freely as a value, so a pair under any other name is `<v>` as a whole.
+ * The query parameter names a log line keeps, keyed lower-cased to the spelling
+ * it shows: the names the providers' APIs and the proxy's own routes use. A
+ * caller picks a name as freely as a value, so a pair under any other name is
+ * `<v>` as a whole.
  */
-const PARAMETER_NAMES: ReadonlySet<string> = new Set(
+const PARAMETER_NAMES: ReadonlyMap<string, string> = spellings(
   [
     // Shared by several providers.
     'q query term type types id ids limit offset page per_page rows sort order reverse format fmt',
-    'output market country countrycode lang language l locale include extend fields with',
+    'output market country countryCode lang language l locale include extend fields with',
     // MusicBrainz and the aggregate.
     'inc resource mbid isrc barcode url rgid services priority refresh',
     // Last.fm and LRCLIB.
     'method artist album track autocorrect period user tag track_name artist_name album_name',
     'duration',
     // Spotify, Apple Music, Tidal and Qobuz.
-    'include_groups additional_types filter[isrc] filter[upc] filter[id] filter[barcodeid]',
-    'filter[query] explicitfilter album_id track_id artist_id playlist_id extra',
+    'include_groups additional_types filter[isrc] filter[upc] filter[id] filter[barcodeId]',
+    'filter[query] explicitFilter album_id track_id artist_id playlist_id extra',
     // archive.org and phish.in.
     'fl fl[] sort[] audio_status venue_slug tag_slug song_slug tour_slug year year_range',
     // radio-browser, TuneIn, Radio Paradise, iTunes and AcoustID.
-    'hidebroken name taglist uuids is_https has_geo_info c render formats chan bitrate info',
+    'hidebroken name tagList uuids is_https has_geo_info c render formats chan bitrate info',
     'media entity attribute explicit meta',
   ]
     .flatMap((names): string[] => names.split(' '))
@@ -105,6 +107,9 @@ const PARAMETER_NAMES: ReadonlySet<string> = new Set(
 /** The scheme and host of an absolute URL. */
 const URL_ORIGIN = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
 
+/** Printable ASCII: no Unicode case folding can turn it into a listed word. */
+const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
+
 /**
  * The userinfo (`user:password@`) of a URL's origin, with the scheme before it.
  * It runs to the last `@`, as a URL parser reads it.
@@ -113,10 +118,12 @@ const USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i
 
 /**
  * Renders a URL for a log line without anything a caller looked up:
- * `/v1/spotify/v1/albums/<id>/tracks?market=<v>`. A path segment stays only as an
- * endpoint word before any search word, a query pair only as a known name with
- * `<v>`; anything else reads `<id>` or `<v>`. The scheme and host of an absolute
- * URL stay, its userinfo goes, and the result is cut at MAX_LOGGED_URL_LENGTH.
+ * `/v1/spotify/v1/albums/<id>/tracks?market=<v>`. The path is read the way the
+ * proxy reads it; a segment stays only as an endpoint word before any search
+ * word, a query pair only under a known name with `<v>`, each in its listed
+ * spelling; anything else reads `<id>` or `<v>`. The scheme and host of an
+ * absolute URL stay, its userinfo goes, and the result is cut at
+ * MAX_LOGGED_URL_LENGTH.
  * @param url - An absolute URL, a request target or a bare path, with or without
  *   its query.
  * @returns The URL as a log line may show it.
@@ -138,27 +145,35 @@ export function redactUrlForLog(url: string): string {
 }
 
 /**
- * Renders a path for a log line.
+ * Renders a path for a log line, read the way the proxy reads it
+ * (`canonicalizePath`: escapes and separators decoded, dot segments resolved).
  * @param path - The path as sent.
- * @returns The path with every segment but an endpoint word as `<id>`, and every
- *   segment after a search word or a filter as `<id>` too.
+ * @returns Each endpoint word in its listed spelling; any other segment, and
+ *   every segment after a search word or a filter, as `<id>`. A path the proxy
+ *   refuses to read is `<id>` throughout.
  */
 function loggedPath(path: string): string {
+  const canonical = canonicalizePath(path)
+  if (!canonical.ok) {
+    return path
+      .split('/')
+      .map((segment): string => (segment === '' ? segment : LOGGED_ID))
+      .join('/')
+  }
   let searched = false
-  return path
-    .split('/')
-    .map((segment): string => {
-      if (segment === '') {
-        return segment
-      }
-      const word = segment.toLowerCase()
-      if (searched || !ENDPOINT_WORDS.has(word)) {
-        return LOGGED_ID
-      }
-      searched = VALUE_INTRODUCERS.has(word)
+  const segments = canonical.path.split('/').map((segment): string => {
+    // Only the trailing slash leaves an empty segment.
+    if (segment === '') {
       return segment
-    })
-    .join('/')
+    }
+    const word = searched ? undefined : listedSpelling(ENDPOINT_WORDS, segment)
+    if (word === undefined) {
+      return LOGGED_ID
+    }
+    searched = VALUE_INTRODUCERS.has(word.toLowerCase())
+    return word
+  })
+  return `${path.startsWith('/') ? '/' : ''}${segments.join('/')}`
 }
 
 /**
@@ -172,11 +187,34 @@ function loggedPair(pair: string): string {
     return pair
   }
   const equals = pair.indexOf('=')
-  const name = decodeQueryNameLikeParser(equals === -1 ? pair : pair.slice(0, equals))
-  if (!PARAMETER_NAMES.has(name.toLowerCase())) {
+  const name = listedSpelling(
+    PARAMETER_NAMES,
+    decodeQueryNameLikeParser(equals === -1 ? pair : pair.slice(0, equals)),
+  )
+  if (name === undefined) {
     return LOGGED_VALUE
   }
   return equals === -1 ? name : `${name}=${LOGGED_VALUE}`
+}
+
+/**
+ * Looks a word up in a list, in any letter case but ASCII only.
+ * @param list - The list, keyed lower-cased to the spelling it shows.
+ * @param word - The word as sent.
+ * @returns The listed spelling, never the caller's, or undefined when the word
+ *   is not listed.
+ */
+function listedSpelling(list: ReadonlyMap<string, string>, word: string): string | undefined {
+  return PRINTABLE_ASCII.test(word) ? list.get(word.toLowerCase()) : undefined
+}
+
+/**
+ * Keys each word to itself, lower-cased.
+ * @param words - The words in the spelling a log line shows.
+ * @returns The lookup for listedSpelling.
+ */
+function spellings(words: string[]): ReadonlyMap<string, string> {
+  return new Map(words.map((word): [string, string] => [word.toLowerCase(), word]))
 }
 
 /**

@@ -35,22 +35,33 @@ import { HealthControllerConfigParams, HealthModule } from './health/health.modu
 import type { Version } from './health/health.models.js'
 
 /**
- * Header names whose value never reaches a log line.
- *
- * The list is the one the credential guard refuses, plus `cookie`, `set-cookie`
- * and `referer`. A cookie is deliberately not refused - it is dropped silently
+ * Header names a log line must not show although the credential guard does not
+ * refuse them. A cookie is deliberately not refused - it is dropped silently
  * once the outbound allowlist has excluded it - so the logger is the only place
- * session material is ever handled. A Referer can hold the URL of what the
- * caller looked up.
+ * session material is ever handled. The others can hold what the caller looked
+ * up: a Referer is a URL, an upstream may build an ETag or a file name from the
+ * item, and the `If-*` validators repeat the ETag.
  */
-const REDACTED_HEADERS: string[] = [...DENIED_CLIENT_HEADERS, 'cookie', 'set-cookie', 'referer']
+const LOOKUP_AND_SESSION_HEADERS = [
+  'cookie',
+  'set-cookie',
+  'referer',
+  'etag',
+  'if-match',
+  'if-none-match',
+  'if-range',
+  'content-disposition',
+]
+
+/** Header names whose value never reaches a log line: the ones the guard refuses, and the above. */
+const REDACTED_HEADERS: string[] = [...DENIED_CLIENT_HEADERS, ...LOOKUP_AND_SESSION_HEADERS]
 
 /**
- * The three names above that the credential guard does not refuse, folded so
- * they compose with `isDeniedClientHeader`'s own folding.
+ * The names the credential guard does not refuse, folded so they compose with
+ * `isDeniedClientHeader`'s own folding.
  */
 const EXTRA_REDACTED_HEADERS = new Set(
-  ['cookie', 'set-cookie', 'referer'].map((name): string => normalizeQueryParamName(name)),
+  LOOKUP_AND_SESSION_HEADERS.map((name): string => normalizeQueryParamName(name)),
 )
 
 /**

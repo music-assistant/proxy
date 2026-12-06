@@ -52,13 +52,13 @@ describe('redactUrlForLog', (): void => {
     )
   })
 
-  it('matches endpoint words in any case and keeps them as sent', (): void => {
-    expect(redactUrlForLog('/v1/tidal/v2/searchResults')).toBe('/v1/tidal/v2/searchResults')
-    expect(redactUrlForLog('/v1/tunein/Browse.ashx?c=local')).toBe('/v1/tunein/Browse.ashx?c=<v>')
+  it('matches endpoint words in any case and logs them as listed', (): void => {
+    expect(redactUrlForLog('/v1/tidal/v2/SEARCHRESULTS')).toBe('/v1/tidal/v2/searchResults')
+    expect(redactUrlForLog('/v1/tunein/browse.ashx?c=local')).toBe('/v1/tunein/Browse.ashx?c=<v>')
   })
 
-  it('keeps empty segments, a trailing slash and an empty query', (): void => {
-    expect(redactUrlForLog('/v1/lastfm//2.0/?')).toBe('/v1/lastfm//2.0/?')
+  it('reads the path as the proxy does, keeping a trailing slash and an empty query', (): void => {
+    expect(redactUrlForLog('/v1/lastfm//2.0/./?')).toBe('/v1/lastfm/2.0/?')
   })
 
   it('logs a query pair without a name as a value', (): void => {
@@ -69,6 +69,28 @@ describe('redactUrlForLog', (): void => {
 
   it('drops a fragment', (): void => {
     expect(redactUrlForLog('/v1/lrclib/api/get#folklore')).toBe('/v1/lrclib/api/get')
+  })
+
+  it('finds a search word the way the proxy reads the path', (): void => {
+    for (const path of [
+      '/v1/theaudiodb/api/v2/json/%73earch/album/Music',
+      '/v1/theaudiodb/api/v2/json/search%2Falbum%2FMusic',
+      '/v1/theaudiodb/api/v2/json/x/../search/album/Music',
+    ]) {
+      expect([path, redactUrlForLog(path)]).toEqual([
+        path,
+        '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
+      ])
+    }
+    expect(redactUrlForLog('/v1/radiobrowser/json/stations/%62ytag/music')).toBe(
+      '/v1/radiobrowser/json/stations/bytag/<id>',
+    )
+  })
+
+  it('logs a path the proxy refuses to read as ids throughout', (): void => {
+    expect(redactUrlForLog('/v1/theaudiodb/api/v2/json/search%25/album/Music')).toBe(
+      '/<id>/<id>/<id>/<id>/<id>/<id>/<id>/<id>',
+    )
   })
 
   it('treats everything after a search word or a filter as what was looked up', (): void => {
@@ -85,7 +107,15 @@ describe('redactUrlForLog', (): void => {
   it('keeps only the query parameter names it knows', (): void => {
     expect(
       redactUrlForLog(`/v1/applemusic/v1/catalog/nl/songs?filter%5Bisrc%5D=X&folklore=1&L=nl`),
-    ).toBe('/v1/applemusic/v1/catalog/<id>/songs?filter[isrc]=<v>&<v>&L=<v>')
+    ).toBe('/v1/applemusic/v1/catalog/<id>/songs?filter[isrc]=<v>&<v>&l=<v>')
+  })
+
+  it('matches a parameter name in ASCII only, and logs its listed spelling', (): void => {
+    // The Kelvin sign lower-cases to `k`: matched by Unicode case folding, the
+    // client's spelling went into X-Log-Path, which Node refuses to send.
+    expect(
+      redactUrlForLog('/v1/spotify/v1/albums?mar%E2%84%AAet=NL&MARKET=NL&COUNTRYCODE=nl'),
+    ).toBe('/v1/spotify/v1/albums?<v>&market=<v>&countryCode=<v>')
   })
 
   it('drops the userinfo of an absolute URL', (): void => {

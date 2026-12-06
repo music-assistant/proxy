@@ -153,6 +153,14 @@ describe('buildHeaderRedactPaths', (): void => {
   it("covers the response's X-Log-Path, which repeats the request URL unmasked", (): void => {
     expect(buildHeaderRedactPaths()).toContain('res.headers["x-log-path"]')
   })
+
+  it('covers the validators and the file name an upstream may build from the item', (): void => {
+    const paths = buildHeaderRedactPaths()
+
+    expect(paths).toContain('res.headers["etag"]')
+    expect(paths).toContain('res.headers["content-disposition"]')
+    expect(paths).toContain('req.headers["if-none-match"]')
+  })
 })
 
 describe('buildPinoHttpOptions', (): void => {
@@ -447,6 +455,11 @@ describe('isRedactedLogHeader', (): void => {
     expect(isRedactedLogHeader('Referer')).toBe(true)
   })
 
+  it('covers the validators that repeat an ETag', (): void => {
+    expect(isRedactedLogHeader('If-None-Match')).toBe(true)
+    expect(isRedactedLogHeader('if-range')).toBe(true)
+  })
+
   it('R4 (header folding): leaves the headers a real client sends alone', (): void => {
     for (const name of [
       'accept',
@@ -631,6 +644,15 @@ describe('x-log-path', (): void => {
     expect(response.headers['x-log-path']).toBe(
       '/v1/theaudiodb/api/v2/json/search/<id>/<id>?page=<v>',
     )
+  })
+
+  it('holds only what Node can send, whatever a parameter name decodes to', async (): Promise<void> => {
+    // The Kelvin sign lower-cases to `k`; echoed as sent, it made the header
+    // invalid and the answer a 500.
+    const response = await request(app.getHttpServer()).get('/v1/lrclib/api/get?mar%E2%84%AAet=NL')
+
+    expect(response.status).toBe(404)
+    expect(response.headers['x-log-path']).toBe('/v1/lrclib/api/get?<v>')
   })
 
   it('stays small for a request that would grow it past what nginx buffers', async (): Promise<void> => {
