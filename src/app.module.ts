@@ -41,6 +41,8 @@ import type { Version } from './health/health.models.js'
  * session material is ever handled. The others can hold what the caller looked
  * up: a Referer is a URL, an upstream may build an ETag or a file name from the
  * item, and the `If-*` validators repeat the ETag or a date the caller chose.
+ * A front proxy that rewrites a request repeats the URL it received, query
+ * included, in one of the `X-Original-*` family.
  */
 const LOOKUP_AND_SESSION_HEADERS = [
   'cookie',
@@ -53,6 +55,10 @@ const LOOKUP_AND_SESSION_HEADERS = [
   'if-modified-since',
   'if-unmodified-since',
   'content-disposition',
+  'x-original-uri',
+  'x-original-url',
+  'x-forwarded-uri',
+  'x-rewrite-url',
 ]
 
 /** Header names whose value never reaches a log line: the ones the guard refuses, and the above. */

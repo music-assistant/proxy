@@ -109,6 +109,23 @@ describe('redactUrlForLog', (): void => {
     )
   })
 
+  it('treats what follows a radio-browser list as a filter', (): void => {
+    // `music` is an endpoint word, and a tag filter here.
+    for (const [path, logged] of [
+      ['/v1/radiobrowser/json/tags/music', '/v1/radiobrowser/json/tags/<id>'],
+      ['/v1/radiobrowser/json/languages/english', '/v1/radiobrowser/json/languages/<id>'],
+      ['/v1/radiobrowser/json/countrycodes/nl', '/v1/radiobrowser/json/countrycodes/<id>'],
+      ['/v1/radiobrowser/json/states/albums/search', '/v1/radiobrowser/json/states/<id>/<id>'],
+      ['https://radio.example/json/tags/music', 'https://radio.example/json/tags/<id>'],
+      ['json/tags/music', 'json/tags/<id>'],
+    ]) {
+      expect([path, redactUrlForLog(path)]).toEqual([path, logged])
+    }
+    // The lists themselves, and the same words elsewhere, stay readable.
+    expect(redactUrlForLog('/v1/radiobrowser/json/tags')).toBe('/v1/radiobrowser/json/tags')
+    expect(redactUrlForLog('/v1/phishin/api/v2/tags/shows')).toBe('/v1/phishin/api/v2/tags/shows')
+  })
+
   it('keeps only the query parameter names it knows', (): void => {
     expect(
       redactUrlForLog(`/v1/applemusic/v1/catalog/nl/songs?filter%5Bisrc%5D=X&folklore=1&L=nl`),

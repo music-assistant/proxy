@@ -149,6 +149,9 @@ describe('request logging as the app wires it', (): void => {
         .get('/v1/lrclib/api/get?track_name=validators')
         .set('Authorization', bearer(mintTestToken()))
         .set('If-None-Match', '"folklore-earlier"')
+        // What a rewriting front proxy adds: the URL it received.
+        .set('X-Original-URI', '/v1/lrclib/api/get?track_name=folklore')
+        .set('X-Original-URL', 'https://proxy.test/v1/lrclib/api/get?track_name=folklore')
 
       // The answer itself keeps them.
       expect(res.headers.etag).toBe('"folklore-etag"')
@@ -161,6 +164,8 @@ describe('request logging as the app wires it', (): void => {
         res: { headers: Record<string, string> }
       }
       expect(entry.req.headers['if-none-match']).toBe(REDACTED)
+      expect(entry.req.headers['x-original-uri']).toBe(REDACTED)
+      expect(entry.req.headers['x-original-url']).toBe(REDACTED)
       expect(entry.res.headers.etag).toBe(REDACTED)
       expect(entry.res.headers['content-disposition']).toBe(REDACTED)
     })

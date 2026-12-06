@@ -75,6 +75,24 @@ const VALUE_INTRODUCERS: ReadonlySet<string> = new Set(
   ].flatMap((words): string[] => words.split(' ')),
 )
 
+/** The segment radio-browser's API paths start with. */
+const LIST_PARENT = 'json'
+
+/**
+ * radio-browser's list endpoints, which take a free-text filter as the rest of
+ * the path: `json/tags/<filter>`, `json/states/<country>/<filter>`. Read by
+ * position, directly under `json`, since these words name plain collections in
+ * other providers' paths.
+ */
+const FILTERED_LISTS: ReadonlySet<string> = new Set([
+  'tags',
+  'languages',
+  'countrycodes',
+  'countries',
+  'codecs',
+  'states',
+])
+
 /**
  * The query parameter names a log line keeps, keyed lower-cased to the spelling
  * it shows: the names the providers' APIs and the proxy's own routes use. A
@@ -198,6 +216,7 @@ function loggedPath(path: string): string {
       .join('/')
   }
   let searched = false
+  let parent = ''
   const segments = maskPathCredentials(canonical.path)
     .split('/')
     .map((segment): string => {
@@ -209,7 +228,10 @@ function loggedPath(path: string): string {
       if (word === undefined) {
         return LOGGED_ID
       }
-      searched = VALUE_INTRODUCERS.has(word.toLowerCase())
+      const lower = word.toLowerCase()
+      searched =
+        VALUE_INTRODUCERS.has(lower) || (parent === LIST_PARENT && FILTERED_LISTS.has(lower))
+      parent = lower
       return word
     })
   return `${path.startsWith('/') ? '/' : ''}${segments.join('/')}`
