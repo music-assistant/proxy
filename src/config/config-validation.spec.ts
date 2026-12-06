@@ -193,14 +193,17 @@ describe('validate', (): void => {
     },
   )
 
-  it.each(['2027-01-31', '2027-01-31T00:00:00Z', '2027-01-31T12:30+01:00', ''])(
-    'accepts BUDGET_RAMP_EXEMPT_UNTIL %p',
-    (value): void => {
-      expect((): unknown =>
-        validate({ ...VALID_CONFIG, BUDGET_RAMP_EXEMPT_UNTIL: value }),
-      ).not.toThrow()
-    },
-  )
+  it.each([
+    '2027-01-31',
+    '2027-01-31T00:00:00Z',
+    '2027-01-31T12:30+01:00',
+    '2027-01-31T12:30:00.123456Z',
+    '',
+  ])('accepts BUDGET_RAMP_EXEMPT_UNTIL %p', (value): void => {
+    expect((): unknown =>
+      validate({ ...VALID_CONFIG, BUDGET_RAMP_EXEMPT_UNTIL: value }),
+    ).not.toThrow()
+  })
 
   it.each(['2027-02-30', '2027-01-31T00:00:00', '2027-01-31 00:00:00Z', '31-01-2027', 'soon'])(
     'refuses BUDGET_RAMP_EXEMPT_UNTIL %p',

@@ -32,7 +32,7 @@ const TTL_SECONDS = /^(?:0|[1-9][0-9]{0,7})$/
  * one would be read in the server's own time zone.
  */
 const ISO_DATE_OR_ZONED_TIME =
-  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2}))?$/
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2}))?$/
 
 /** A `postgres://` or `postgresql://` connection string. */
 const POSTGRES_URL = /^postgres(ql)?:\/\//
