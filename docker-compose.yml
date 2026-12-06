@@ -132,6 +132,7 @@ services:
       MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE: ${MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE:-70}
       # One app container is one worker.
       WORKERS_PER_NODE: ${WORKERS_PER_NODE:-1}
+      BUDGET_RAMP_EXEMPT_UNTIL: ${BUDGET_RAMP_EXEMPT_UNTIL:-}
       IP_HASH_SALT: ${IP_HASH_SALT:-}
       # nginx on the host reaches this container through the published port, so
       # the peer is the Docker bridge gateway, not loopback: trust the private
