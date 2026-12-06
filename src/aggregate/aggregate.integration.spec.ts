@@ -477,6 +477,20 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(mirror.seen).toHaveLength(2)
     })
 
+    it('leaves the group out with listing=0, and the edition links nothing', async (): Promise<void> => {
+      const id = mbid(66)
+      const group = mbid(67)
+      mirror.answer({ [releaseRequest(id).key]: ok(release(id, { group })) })
+
+      const res = await get(`/v1/aggregate/album?mbid=${id}&listing=0&services=spotify`)
+
+      expect(res.body.complete).toBe(true)
+      expect(Object.keys(res.body.musicbrainz.responses)).toEqual([releaseRequest(id).key])
+      expect(res.body.services).toEqual({ spotify: { status: 'not_linked' } })
+      expect(mirror.unexpected).toEqual([])
+      expect(mirror.seen).toHaveLength(1)
+    })
+
     it("lists the group of the release's own body, not the rgid sent", async (): Promise<void> => {
       const id = mbid(63)
       const group = mbid(64)

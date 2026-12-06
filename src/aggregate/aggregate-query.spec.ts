@@ -51,7 +51,19 @@ describe('parseAggregateQuery', (): void => {
       services: ['spotify', 'tidal'],
       background: true,
       refresh: true,
+      listing: true,
     })
+  })
+
+  it('takes listing=0 for an album only', (): void => {
+    expect(parseAggregateQuery('album', `mbid=${ID}&listing=0`).listing).toBe(false)
+    expect(parseAggregateQuery('album', `mbid=${ID}`).listing).toBe(true)
+    expect(refusal('artist', `mbid=${ID}&listing=0`)).toBe(
+      "Query parameter 'listing' is not taken by kind 'artist'",
+    )
+    expect(refusal('track', `mbid=${ID}&listing=0`)).toBe(
+      "Query parameter 'listing' is not taken by kind 'track'",
+    )
   })
 
   it('uppercases an ISRC and drops a repeated value after its first use', (): void => {
@@ -69,6 +81,9 @@ describe('parseAggregateQuery', (): void => {
     const otherMarket = parseAggregateQuery('track', `mbid=${ID}&services=spotify:US`)
 
     expect(forced.itemKey).toBe(plain.itemKey)
+    expect(parseAggregateQuery('album', `mbid=${ID}&listing=0`).itemKey).toBe(
+      parseAggregateQuery('album', `mbid=${ID}`).itemKey,
+    )
     expect(otherMarket.itemKey).toBe(plain.itemKey)
     expect(plain.itemKey).toBe(`mbid=${ID.toLowerCase()}`)
   })
@@ -130,6 +145,10 @@ describe('parseAggregateQuery', (): void => {
       "Query parameter 'priority' has an empty or invalid value",
     ],
     ['album', `mbid=${ID}&refresh=true`, "Query parameter 'refresh' has an empty or invalid value"],
+    ['album', `mbid=${ID}&listing=1`, "Query parameter 'listing' has an empty or invalid value"],
+    ['album', `mbid=${ID}&listing=`, "Query parameter 'listing' has an empty or invalid value"],
+    ['album', `mbid=${ID}&listing=0&listing=0`, "Too many values for query parameter 'listing'"],
+    ['album', 'listing=0', 'No evidence: send at least one of mbid, rgid, url, barcode or isrc'],
     [
       'album',
       'services=spotify&priority=low',
