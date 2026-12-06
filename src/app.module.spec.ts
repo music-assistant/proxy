@@ -483,6 +483,30 @@ describe('isRedactedLogHeader', (): void => {
     expect(isRedactedLogHeader('if-range')).toBe(true)
   })
 
+  it('covers the headers a rewriting front proxy repeats the request target in', (): void => {
+    for (const name of [
+      'x-original-uri',
+      'X-Original-URL',
+      'x-envoy-original-path',
+      'x-forwarded-uri',
+      'x-forwarded-path',
+      'x-rewrite-url',
+      'x-replaced-path',
+      'x_original_uri',
+    ]) {
+      expect([name, isRedactedLogHeader(name)]).toEqual([name, true])
+    }
+    // Forwarding headers that hold no target stay readable.
+    for (const name of [
+      'x-forwarded-for',
+      'x-forwarded-proto',
+      'x-forwarded-host',
+      'x-request-id',
+    ]) {
+      expect([name, isRedactedLogHeader(name)]).toEqual([name, false])
+    }
+  })
+
   it('R4 (header folding): leaves the headers a real client sends alone', (): void => {
     for (const name of [
       'accept',

@@ -42,7 +42,8 @@ import type { Version } from './health/health.models.js'
  * up: a Referer is a URL, an upstream may build an ETag or a file name from the
  * item, and the `If-*` validators repeat the ETag or a date the caller chose.
  * A front proxy that rewrites a request repeats the URL it received, query
- * included, in one of the `X-Original-*` family.
+ * included, in one of the `X-Original-*` family; the common ones are listed
+ * and `REQUEST_TARGET_HEADER` covers the rest by name.
  */
 const LOOKUP_AND_SESSION_HEADERS = [
   'cookie',
@@ -71,6 +72,15 @@ const REDACTED_HEADERS: string[] = [...DENIED_CLIENT_HEADERS, ...LOOKUP_AND_SESS
 const EXTRA_REDACTED_HEADERS = new Set(
   LOOKUP_AND_SESSION_HEADERS.map((name): string => normalizeQueryParamName(name)),
 )
+
+/**
+ * A header in which a front proxy repeats the request target it received before
+ * a rewrite, query included: `X-Original-URI`, `X-Envoy-Original-Path`,
+ * `X-Forwarded-Uri`, `X-Replaced-Path`. Each proxy names its own, so they are
+ * matched by the words such names are built from, not listed.
+ */
+const REQUEST_TARGET_HEADER =
+  /(?:^|[-_])(?:original|rewrite|rewritten|replaced)(?:[-_]|$)|[-_](?:ur[il]|path)$/i
 
 /** The header a log line keeps the media type of, and nothing else. */
 const CONTENT_TYPE = 'content-type'
@@ -105,7 +115,11 @@ export function loggedContentType(value: unknown): string {
  * @returns True when the value must be replaced before the line is written.
  */
 export function isRedactedLogHeader(name: string): boolean {
-  return isDeniedClientHeader(name) || EXTRA_REDACTED_HEADERS.has(normalizeQueryParamName(name))
+  return (
+    isDeniedClientHeader(name) ||
+    EXTRA_REDACTED_HEADERS.has(normalizeQueryParamName(name)) ||
+    REQUEST_TARGET_HEADER.test(name)
+  )
 }
 
 /**

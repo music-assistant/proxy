@@ -152,6 +152,7 @@ describe('request logging as the app wires it', (): void => {
         // What a rewriting front proxy adds: the URL it received.
         .set('X-Original-URI', '/v1/lrclib/api/get?track_name=folklore')
         .set('X-Original-URL', 'https://proxy.test/v1/lrclib/api/get?track_name=folklore')
+        .set('X-Envoy-Original-Path', '/v1/lrclib/api/get?track_name=folklore')
 
       // The answer itself keeps them.
       expect(res.headers.etag).toBe('"folklore-etag"')
@@ -166,6 +167,7 @@ describe('request logging as the app wires it', (): void => {
       expect(entry.req.headers['if-none-match']).toBe(REDACTED)
       expect(entry.req.headers['x-original-uri']).toBe(REDACTED)
       expect(entry.req.headers['x-original-url']).toBe(REDACTED)
+      expect(entry.req.headers['x-envoy-original-path']).toBe(REDACTED)
       expect(entry.res.headers.etag).toBe(REDACTED)
       expect(entry.res.headers['content-disposition']).toBe(REDACTED)
     })
