@@ -97,13 +97,16 @@ export const paceLimitersProvider: FactoryProvider<PaceLimiters> = {
  * worker that shares the address.
  *
  * A request over the rate waits for the next free slot, up to
- * MAX_PACE_WAIT_MS, and is refused after that. While the state store cannot
+ * MAX_PACE_WAIT_MS, and is refused after that, or at once when as many
+ * requests are already waiting as that wait can serve. While the state store cannot
  * answer, every request for a paced provider is refused.
  */
 @Injectable()
 export class UpstreamPacer {
   private readonly logger = new Logger(UpstreamPacer.name)
   private readonly egressId: string
+  /** Requests waiting for a slot right now, per provider. */
+  private readonly waiting = new Map<string, number>()
 
   /** How long a request may wait for a slot; replaceable in specs. */
   maxWaitMs = MAX_PACE_WAIT_MS
@@ -138,13 +141,34 @@ export class UpstreamPacer {
           return { ...NO_SLOT, waited, refusedForMs: this.unavailable(provider, refusal) }
         }
         const waitMs = Math.max(1, refusal.msBeforeNext)
-        if (Date.now() + waitMs > deadline) {
+        const waiting = this.waiting.get(provider) ?? 0
+        if (Date.now() + waitMs > deadline || waiting >= this.maxWaiting(provider)) {
           this.metrics.paceRefused(provider)
           return { ...NO_SLOT, waited, refusedForMs: waitMs }
         }
-        await new Promise((resolve): void => void setTimeout(resolve, waitMs))
+        this.waiting.set(provider, waiting + 1)
+        try {
+          await new Promise((resolve): void => void setTimeout(resolve, waitMs))
+        } finally {
+          this.waiting.set(provider, (this.waiting.get(provider) ?? 1) - 1)
+        }
       }
     }
+  }
+
+  /**
+   * The most requests that may wait for a slot at once in this worker: as many
+   * as the rate can serve within the longest wait. One more could only be
+   * refused after holding its connection and a timer for that long, so it is
+   * refused at once instead, and a client cannot queue requests without end.
+   * @param provider - The provider key.
+   * @returns The bound, at least the provider's rate for one second.
+   */
+  private maxWaiting(provider: string): number {
+    const perSecond =
+      (PROVIDERS as Record<string, { upstreamPerSecond?: number } | undefined>)[provider]
+        ?.upstreamPerSecond ?? 1
+    return perSecond * Math.max(1, Math.ceil(this.maxWaitMs / 1000))
   }
 
   /**

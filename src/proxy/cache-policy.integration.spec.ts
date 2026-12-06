@@ -1,4 +1,5 @@
 import { type INestApplication } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
 import { createTestApp } from '../../test/app-factory.js'
@@ -857,6 +858,58 @@ describe('cache policy through the proxy', (): void => {
         expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
       },
     )
+
+    it('reads an error in a 200 whatever the cacheable size is', async (): Promise<void> => {
+      // A body over MAX_CACHEABLE_BYTES is not stored, but it is still an error.
+      const config = app.get(ConfigService)
+      const originalGet = config.get.bind(config)
+      config.get = ((name: string): unknown =>
+        name === 'MAX_CACHEABLE_BYTES' ? '16' : originalGet(name)) as typeof config.get
+      try {
+        upstream.answer({ status: 200, body: '{"message":"Suspended API key","error":26}' })
+        const refused = await api().get(lastfm())
+        upstream.answer({ status: 200, body: '{"message":"Rate Limit Exceeded","error":29}' })
+        const limited = await api().get(lastfm())
+
+        expect(refused.status).toBe(502)
+        expect(refused.text).toBe('{"error":"Upstream request failed"}')
+        expect(limited.status).toBe(429)
+        expect(limited.text).toBe('{"error":"Upstream request failed"}')
+      } finally {
+        config.get = originalGet
+      }
+    })
+
+    it('sends nothing for a miss whose provider began cooling down while it waited for a slot', async (): Promise<void> => {
+      const original = pacer.take
+      let released = 0
+      pacer.take = async (provider: string): Promise<PaceOutcome> => {
+        const outcome = await original.call(pacer, provider)
+        pacer.take = original
+        // While this request holds its slot, another is told to back off.
+        upstream.answer({ status: 200, body: '{"message":"Rate Limit Exceeded","error":29}' })
+        await api().get(lastfm()).expect(429)
+        upstream.answer({ status: 200, body: '{"v":1}' })
+        return {
+          ...outcome,
+          release: (): Promise<void> => {
+            released += 1
+            return outcome.release()
+          },
+        }
+      }
+      try {
+        const res = await api().get(lastfm())
+
+        expect(res.status).toBe(429)
+        expect(res.headers['retry-after']).toBeDefined()
+        // Counted from the last scripted answer: the waiting miss sent nothing.
+        expect(upstream.calls).toBe(0)
+        expect(released).toBe(1)
+      } finally {
+        pacer.take = original
+      }
+    })
 
     it('does not follow a redirect, which would be a request without a slot', async (): Promise<void> => {
       upstream.answer({

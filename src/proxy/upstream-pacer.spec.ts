@@ -72,6 +72,28 @@ describe('UpstreamPacer', (): void => {
     expect(refused('lastfm')).toBe(1)
   })
 
+  it('refuses at once when as many requests wait as the wait can serve', async (): Promise<void> => {
+    const subject = pacer()
+    subject.maxWaitMs = 1500
+    for (let n = 0; n < 4; n += 1) {
+      await subject.take('lastfm')
+    }
+    // Two seconds of waiting at 4 a second: eight may queue.
+    const queued = Array.from({ length: 8 }, () => subject.take('lastfm'))
+    await new Promise((resolve): void => void setTimeout(resolve, 20))
+    const started = Date.now()
+
+    const ninth = await subject.take('lastfm')
+
+    expect(ninth.refusedForMs).toBeGreaterThan(0)
+    expect(Date.now() - started).toBeLessThan(100)
+    expect(refused('lastfm')).toBe(1)
+    // The queue drains, and has room again afterwards.
+    const outcomes = await Promise.all(queued)
+    expect(outcomes.filter((outcome) => outcome.refusedForMs === undefined)).toHaveLength(4)
+    await expect(subject.take('lastfm')).resolves.toMatchObject({ waited: true })
+  }, 10_000)
+
   it('keeps one limit per egress address', async (): Promise<void> => {
     const nodeA = pacer({ UPSTREAM_EGRESS_ID: 'node-a' })
     const nodeB = pacer({ UPSTREAM_EGRESS_ID: 'node-b' })

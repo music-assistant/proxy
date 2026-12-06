@@ -650,6 +650,14 @@ export class ProxyService {
                 ? this.serveStale(stale, request, 'paced')
                 : this.pacedRefusal(request, paced.refusedForMs)
             }
+            if (this.coolingDown(request.provider)) {
+              // A request ahead of this one was told to back off while this
+              // one waited for its slot: it is not sent, and not charged.
+              await paced.release()
+              return stale !== undefined
+                ? this.serveStale(stale, request, 'cool-down')
+                : this.coolDownRefusal(request)
+            }
           }
           if (chargeable) {
             try {
@@ -660,7 +668,13 @@ export class ProxyService {
             }
             payment.onPaid?.()
           }
-          return load()
+          const result = await load()
+          if (paced !== undefined && result.cache === 'HIT') {
+            // Another worker stored the entry during the charge: nothing was
+            // fetched, so the slot goes back.
+            await paced.release()
+          }
+          return result
         },
         onJoin,
       )
@@ -1792,7 +1806,9 @@ export class ProxyService {
    * @returns The error, or undefined for an answer without one.
    */
   private errorInBody(resolved: ResolvedProvider, raw: UpstreamResponse): BodyError | undefined {
-    if (raw.status < 200 || raw.status > 299 || raw.tooLarge) {
+    // Read whatever MAX_CACHEABLE_BYTES is: `tooLarge` only says the body will
+    // not be stored, and the provider's reader sets its own bound.
+    if (raw.status < 200 || raw.status > 299) {
       return undefined
     }
     return resolved.errorInBody?.(raw.body)
