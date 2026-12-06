@@ -18,6 +18,8 @@ const HOUR = 3_600
 const DAY = 86_400
 /** LRCLIB's default row: fresh for two weeks. */
 const LRCLIB_TTL = 14 * DAY
+/** What phish.in sends on every answer. */
+const PHISHIN_CC = 'max-age=0, private, must-revalidate'
 
 interface Reply {
   status: number
@@ -95,6 +97,12 @@ describe('cache policy through the proxy', (): void => {
         providers: Record<string, { budgetPointsCharged?: number } | undefined>
       }
     ).providers[provider]?.budgetPointsCharged ?? 0
+  const coolDownRefused = (provider: string): number =>
+    (
+      app.get(MetricsService).snapshot() as {
+        providers: Record<string, { coolDownRefused?: number } | undefined>
+      }
+    ).providers[provider]?.coolDownRefused ?? 0
   const stale = (): number =>
     (app.get(MetricsService).snapshot() as { totals: { cacheStale: number } }).totals.cacheStale
 
@@ -130,6 +138,31 @@ describe('cache policy through the proxy', (): void => {
 
       expect(res.headers['x-cache']).toBe('MISS')
       expect(res.headers['cache-control']).toBe('no-store')
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+    })
+
+    it('keeps a phish.in show list an hour despite its private', async (): Promise<void> => {
+      upstream.answer({
+        status: 200,
+        body: '{"shows":[]}',
+        headers: { 'cache-control': PHISHIN_CC },
+      })
+
+      const miss = await api().get('/v1/phishin/api/v2/shows?per_page=20&sort=date:desc')
+
+      expect(miss.headers['x-cache']).toBe('MISS')
+      expect(miss.headers['cache-control']).toBe(`private, max-age=${HOUR}`)
+    })
+
+    it('never stores the random show of phish.in', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"id":1}', headers: { 'cache-control': PHISHIN_CC } })
+
+      const first = await api().get('/v1/phishin/api/v2/shows/random')
+      const second = await api().get('/v1/phishin/api/v2/shows/random')
+
+      expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'MISS'])
+      expect(second.headers['cache-control']).toBe('no-store')
+      expect(upstream.calls).toBe(2)
       expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
     })
   })
@@ -324,6 +357,67 @@ describe('cache policy through the proxy', (): void => {
       expect(after.body).toEqual({ v: 2 })
     })
 
+    it('answers 429 without asking or charging during the cool-down when no stale copy is held', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{"slow":"down"}', headers: { 'retry-after': '120' } })
+      const first = await api().get(lrclib())
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const before = charged('lrclib')
+      const refusedBefore = coolDownRefused('lrclib')
+
+      advance(30)
+      const cooling = await api().get(lrclib())
+      // answer() restarted the count: nothing was asked during the cool-down.
+      const askedWhileCooling = upstream.calls
+      advance(91)
+      const after = await api().get(lrclib())
+
+      expect(first.status).toBe(429)
+      expect(cooling.status).toBe(429)
+      expect(cooling.headers['x-cache']).toBe('MISS')
+      expect(cooling.headers['cache-control']).toBe('no-store')
+      expect(cooling.body).toEqual({ error: 'Upstream request failed' })
+      // An anonymous provider's Retry-After is relayed, so the time left is too.
+      expect(cooling.headers['retry-after']).toBe('90')
+      expect(askedWhileCooling).toBe(0)
+      expect(coolDownRefused('lrclib')).toBe(refusedBefore + 1)
+      expect(after.status).toBe(200)
+      expect(after.headers['x-cache']).toBe('MISS')
+      expect(charged('lrclib')).toBe(before + 1)
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(1)
+    })
+
+    it('answers a credentialed provider cooling down like its upstream 429, with the rounded wait', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
+      const first = await api().get(apple())
+      upstream.answer({ status: 200, body: '{"v":2}' })
+      const before = charged('applemusic')
+
+      advance(4)
+      const cooling = await api().get(apple())
+
+      // Seven seconds would be the key's exact quota state; fifteen is a step.
+      expect(first.headers['retry-after']).toBe('15')
+      expect(cooling.status).toBe(429)
+      expect(cooling.headers['retry-after']).toBe('11')
+      expect(cooling.headers['x-cache']).toBe(first.headers['x-cache'])
+      expect(cooling.headers['content-type']).toBe(first.headers['content-type'])
+      expect(cooling.text).toBe(first.text)
+      expect(upstream.calls).toBe(0)
+      expect(charged('applemusic')).toBe(before)
+    })
+
+    it('refuses a Range request without asking during the cool-down', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '120' } })
+      await api().get(lrclib())
+      upstream.answer({ status: 206, body: '{"v":2}' })
+
+      const res = await api().get(lrclib()).set('Range', 'bytes=0-1')
+
+      expect(res.status).toBe(429)
+      expect(res.headers['x-cache']).toBe('MISS')
+      expect(upstream.calls).toBe(0)
+    })
+
     it('caps the cool-down at five minutes', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)
@@ -392,16 +486,32 @@ describe('cache policy through the proxy', (): void => {
       expect(after.headers['x-cache']).toBe('MISS')
     })
 
-    it('starts no cool-down from a missing, zero or unparsable Retry-After', async (): Promise<void> => {
-      for (const headers of [
-        {} as Record<string, string>,
-        { 'retry-after': '0' },
-        { 'retry-after': 'soon' },
-      ]) {
+    it('cools down for ten seconds after a 429 without a Retry-After it can read', async (): Promise<void> => {
+      for (const headers of [{} as Record<string, string>, { 'retry-after': 'soon' }]) {
+        upstream.answer({ status: 429, body: '{}', headers })
+        await api().get(lrclib())
+        upstream.answer({ status: 200, body: '{"v":2}' })
+
+        advance(9)
+        const cooling = await api().get(lrclib())
+        const askedWhileCooling = upstream.calls
+        advance(2)
+        const after = await api().get(lrclib())
+
+        expect(cooling.status).toBe(429)
+        expect(cooling.headers['retry-after']).toBe('1')
+        expect(askedWhileCooling).toBe(0)
+        expect(after.status).toBe(200)
+        expect(upstream.calls).toBe(1)
+      }
+    })
+
+    it('starts no cool-down when Retry-After asks for no wait', async (): Promise<void> => {
+      for (const retryAfter of ['0', new Date(clock - 60_000).toUTCString()]) {
         const path = lrclib()
         await api().get(path).expect(200)
         advance(LRCLIB_TTL + HOUR)
-        upstream.answer({ status: 429, body: '{}', headers })
+        upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': retryAfter } })
         await api().get(path)
         upstream.answer({ status: 200, body: '{"v":2}' })
 
@@ -409,6 +519,24 @@ describe('cache policy through the proxy', (): void => {
 
         expect(next.headers['x-cache']).toBe('MISS')
       }
+    })
+
+    it('does not round the default cool-down of a credentialed provider', async (): Promise<void> => {
+      const path = apple()
+      await api().get(path).expect(200)
+      advance(DAY + HOUR)
+      upstream.answer({ status: 429, body: '{}' })
+      await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      // Ten seconds is the proxy's own figure, so it tells nothing about our key.
+      advance(9)
+      const cooling = await api().get(path)
+      advance(2)
+      const after = await api().get(path)
+
+      expect(cooling.headers['x-cache']).toBe('STALE')
+      expect(after.headers['x-cache']).toBe('MISS')
     })
 
     it('ignores a Retry-After from a redirect target on another origin', async (): Promise<void> => {
@@ -428,22 +556,42 @@ describe('cache policy through the proxy', (): void => {
       expect(next.headers['x-cache']).toBe('MISS')
     })
 
-    it('cools a credentialed provider down for whole minutes only', async (): Promise<void> => {
-      const path = apple()
-      await api().get(path).expect(200)
-      advance(DAY + HOUR)
-      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
-      await api().get(path)
-      upstream.answer({ status: 200, body: '{"v":2}' })
+    it.each([
+      ['3', 5],
+      ['7', 15],
+      ['15', 15],
+      ['16', 30],
+      ['31', 60],
+      ['61', 120],
+      ['121', 300],
+      ['86400', 300],
+    ])(
+      "rounds a credentialed provider's Retry-After of %s s up to a %i s cool-down",
+      async (retryAfter, stepSec): Promise<void> => {
+        const path = apple()
+        await api().get(path).expect(200)
+        advance(DAY + HOUR)
+        upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': retryAfter } })
+        await api().get(path)
+        upstream.answer({ status: 200, body: '{"v":2}' })
 
-      // Seven seconds would be the key's exact quota state; a minute is not.
-      advance(59)
-      const cooling = await api().get(path)
-      advance(2)
-      const after = await api().get(path)
+        advance(stepSec - 1)
+        const cooling = await api().get(path)
+        advance(2)
+        const after = await api().get(path)
 
-      expect(cooling.headers['x-cache']).toBe('STALE')
-      expect(after.headers['x-cache']).toBe('MISS')
+        expect(cooling.headers['x-cache']).toBe('STALE')
+        expect(after.headers['x-cache']).toBe('MISS')
+      },
+    )
+
+    it('tells the caller of a credentialed 429 without Retry-After the default cool-down', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{}' })
+
+      const res = await api().get(apple())
+
+      expect(res.status).toBe(429)
+      expect(res.headers['retry-after']).toBe('10')
     })
 
     it('keeps a cool-down to the provider that asked for it', async (): Promise<void> => {
@@ -470,6 +618,19 @@ describe('cache policy through the proxy', (): void => {
       // Search rows: fresh a day, kept one more hour as a fallback.
       expect(ttl).toBeGreaterThan(DAY + HOUR - 5)
       expect(ttl).toBeLessThanOrEqual(DAY + HOUR)
+    })
+
+    it('keeps Radio Paradise now-playing half a minute, with no stale window', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"v":1}', headers: { 'cache-control': 'no-cache' } })
+
+      const miss = await api().get('/v1/radioparadise/api/now_playing?chan=0')
+
+      expect(miss.headers['cache-control']).toBe('private, max-age=30')
+      const [key] = await redis.keys('mapx:v3:*')
+      // The hard expiry is the freshness itself: nothing is kept to serve stale.
+      const ttl = await redis.ttl(key)
+      expect(ttl).toBeGreaterThan(25)
+      expect(ttl).toBeLessThanOrEqual(30)
     })
 
     it('answers a HEAD from a stale entry like a hit, with its length', async (): Promise<void> => {
