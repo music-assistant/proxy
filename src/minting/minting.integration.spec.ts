@@ -6,7 +6,6 @@ import { authedRequest } from '../../test/auth-helper.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import type { FetchFn } from '../proxy/upstream-client.js'
-import { UPSTREAM_DECODE_BYTES, UPSTREAM_EXCERPT_CHARS } from '../proxy/proxy.service.js'
 import { MAX_TOKEN_LENGTH } from './token-endpoint.client.js'
 import type { MinterClock } from './client-credentials.minter.js'
 import { ProxyService } from '../proxy/proxy.service.js'
@@ -224,12 +223,8 @@ describe('minted app tokens through the proxy', (): void => {
     expect(res.text).toBe(`{"t":"REDACTED"}`)
   })
 
-  it('masks a maximum-length, fully escaped token in the logged error excerpt', async (): Promise<void> => {
-    // The decode cap must hold the excerpt plus the longest escaped token, or
-    // a cut token would escape the matcher and its start would be logged.
-    expect(UPSTREAM_DECODE_BYTES).toBeGreaterThanOrEqual(
-      UPSTREAM_EXCERPT_CHARS + MAX_TOKEN_LENGTH * 6,
-    )
+  it('logs a refused token without the body the upstream refused it with', async (): Promise<void> => {
+    // The body is never logged: it may quote the token, or the request.
     let long = ''
     while (long.length < MAX_TOKEN_LENGTH) long += Math.random().toString(36).slice(2)
     tokens.fixed = long.slice(0, MAX_TOKEN_LENGTH)
@@ -243,11 +238,11 @@ describe('minted app tokens through the proxy', (): void => {
     const res = await api().get(freshPath())
 
     expect(res.status).toBe(502)
-    const auth =
-      logged.slice(loggedBefore).find((line) => line.includes('check the configured credential')) ??
-      ''
-    expect(auth).toContain('{"t":"REDACTED"}')
-    expect(auth).not.toContain('\\u00')
+    const lines = logged.slice(loggedBefore)
+    const auth = lines.find((line) => line.includes('check the configured credential')) ?? ''
+    expect(auth).toContain('<- upstream 403')
+    expect(lines.join('\n')).not.toContain('{"t":')
+    expect(lines.join('\n')).not.toContain('\\u00')
   })
 
   it('still serves a cached entry while the token endpoint fails, and 502s a miss', async (): Promise<void> => {

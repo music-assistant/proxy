@@ -37,19 +37,20 @@ import type { Version } from './health/health.models.js'
 /**
  * Header names whose value never reaches a log line.
  *
- * The list is the one the credential guard refuses, plus `cookie` and
- * `set-cookie`. A cookie is deliberately not refused - it is dropped silently
+ * The list is the one the credential guard refuses, plus `cookie`, `set-cookie`
+ * and `referer`. A cookie is deliberately not refused - it is dropped silently
  * once the outbound allowlist has excluded it - so the logger is the only place
- * session material is ever handled.
+ * session material is ever handled. A Referer can hold the URL of what the
+ * caller looked up.
  */
-const REDACTED_HEADERS: string[] = [...DENIED_CLIENT_HEADERS, 'cookie', 'set-cookie']
+const REDACTED_HEADERS: string[] = [...DENIED_CLIENT_HEADERS, 'cookie', 'set-cookie', 'referer']
 
 /**
- * The two names above that the credential guard does not refuse, folded so they
- * compose with `isDeniedClientHeader`'s own folding.
+ * The three names above that the credential guard does not refuse, folded so
+ * they compose with `isDeniedClientHeader`'s own folding.
  */
 const EXTRA_REDACTED_HEADERS = new Set(
-  ['cookie', 'set-cookie'].map((name): string => normalizeQueryParamName(name)),
+  ['cookie', 'set-cookie', 'referer'].map((name): string => normalizeQueryParamName(name)),
 )
 
 /**
@@ -87,11 +88,17 @@ interface SerializedRequest {
 
 /**
  * Builds the pino `redact` paths that blank credential-bearing headers.
- * @returns One path per redacted header, on both the request and the response.
+ * @returns One path per redacted header, on both the request and the response,
+ *   and one for the response's `X-Log-Path`.
  */
 export function buildHeaderRedactPaths(): string[] {
   const names = [...new Set(REDACTED_HEADERS.map((name): string => name.toLowerCase()))]
-  return names.flatMap((name): string[] => [`req.headers["${name}"]`, `res.headers["${name}"]`])
+  return [
+    ...names.flatMap((name): string[] => [`req.headers["${name}"]`, `res.headers["${name}"]`]),
+    // The request URL again, but built without the secret masking `req.url`
+    // gets, because a client can see the header.
+    `res.headers["${LOG_PATH_HEADER.toLowerCase()}"]`,
+  ]
 }
 
 /**

@@ -1,5 +1,5 @@
 import { REDACTED } from '../credentials/redaction.js'
-import { redactUrlForLog } from './log-url.js'
+import { LOGGED_CUT, MAX_LOGGED_URL_LENGTH, redactUrlForLog } from './log-url.js'
 
 describe('redactUrlForLog', (): void => {
   it.each([
@@ -14,10 +14,9 @@ describe('redactUrlForLog', (): void => {
       '/v1/spotify/v1/artists/<id>/top-tracks',
     ],
     [
-      // Spelled like an endpoint word: only the allowlist tells them apart.
-      'an album name in lower case',
+      'an album search',
       '/v1/theaudiodb/api/v2/json/search/album/folklore',
-      '/v1/theaudiodb/api/v2/json/search/album/<id>',
+      '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
     ],
     ['a phish.in slug', '/v1/phishin/api/v2/songs/tweezer', '/v1/phishin/api/v2/songs/<id>'],
     [
@@ -70,6 +69,47 @@ describe('redactUrlForLog', (): void => {
 
   it('drops a fragment', (): void => {
     expect(redactUrlForLog('/v1/lrclib/api/get#folklore')).toBe('/v1/lrclib/api/get')
+  })
+
+  it('treats everything after a search word or a filter as what was looked up', (): void => {
+    // Each of these is also an endpoint word somewhere else.
+    expect(redactUrlForLog('/v1/theaudiodb/api/v2/json/search/album/Music')).toBe(
+      '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
+    )
+    expect(redactUrlForLog('/v1/phishin/api/v2/search/play')).toBe('/v1/phishin/api/v2/search/<id>')
+    expect(redactUrlForLog('/v1/radiobrowser/json/stations/bytag/music')).toBe(
+      '/v1/radiobrowser/json/stations/bytag/<id>',
+    )
+  })
+
+  it('keeps only the query parameter names it knows', (): void => {
+    expect(
+      redactUrlForLog(`/v1/applemusic/v1/catalog/nl/songs?filter%5Bisrc%5D=X&folklore=1&L=nl`),
+    ).toBe('/v1/applemusic/v1/catalog/<id>/songs?filter[isrc]=<v>&<v>&L=<v>')
+  })
+
+  it('drops the userinfo of an absolute URL', (): void => {
+    expect(redactUrlForLog('http://alice:CALLERSECRET@proxy.test/v1/lrclib/api/get')).toBe(
+      'http://proxy.test/v1/lrclib/api/get',
+    )
+    expect(redactUrlForLog('http://a@CALLERSECRET@proxy.test/v1/lrclib')).toBe(
+      'http://proxy.test/v1/lrclib',
+    )
+  })
+
+  it('cuts a long URL at a separator and marks the cut', (): void => {
+    for (const url of [
+      `/v1/lrclib/api/get?${'a=&'.repeat(2000)}`,
+      `/v1/lrclib/api/${'x/'.repeat(3000)}`,
+    ]) {
+      const logged = redactUrlForLog(url)
+
+      expect(logged.length).toBeLessThanOrEqual(MAX_LOGGED_URL_LENGTH)
+      expect(logged.startsWith('/v1/lrclib/api/')).toBe(true)
+      expect(logged.endsWith(LOGGED_CUT)).toBe(true)
+      // Cut between pieces: nothing before the mark is half a placeholder.
+      expect(['/', '&']).toContain(logged[logged.length - LOGGED_CUT.length - 1])
+    }
   })
 
   it('keeps the placeholder of a credential masked earlier', (): void => {

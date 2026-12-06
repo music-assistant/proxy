@@ -324,13 +324,53 @@ describe('UpstreamClient log lines', (): void => {
 
       expect(lines).toEqual([
         'Upstream fetch failed for musicbrainz https://mirror.example/ws/2/url?resource=<v>&inc=<v>: ' +
-          'fetch failed (logged at most once a minute per provider)',
+          'TypeError (logged at most once a minute per provider)',
         'Upstream fetch failed for spotify https://api.example.test/v1/albums/<id>?market=<v>: ' +
-          'fetch failed (logged at most once a minute per provider)',
+          'TypeError (logged at most once a minute per provider)',
       ])
       for (const value of ['NESTED777', 'open.spotify', 'artist-rels', '4aawyAB9vmqN3uQ7FjRGTy']) {
         expect([value, lines.join('\n').includes(value)]).toEqual([value, false])
       }
+    })
+
+    it('names a failed fetch in fixed words, never its message', async (): Promise<void> => {
+      // fetch can quote the URL, the request or the peer in its message.
+      const refused = Object.assign(new Error('connect ECONNREFUSED 192.0.2.7:443'), {
+        code: 'ECONNREFUSED',
+      })
+      const fetchFn = async (): Promise<Response> => {
+        throw Object.assign(
+          new TypeError('fetch failed for https://lrclib.net/api/get?track_name=folklore'),
+          { cause: refused },
+        )
+      }
+
+      await new UpstreamClient(fetchFn as unknown as typeof fetch)
+        .fetch(baseInput())
+        .catch((): void => {})
+
+      expect(lines).toEqual([
+        'Upstream fetch failed for lastfm https://example.test/<id>?api_key=<v>: ' +
+          'TypeError (ECONNREFUSED) (logged at most once a minute per provider)',
+      ])
+    })
+
+    it('calls a fetch its deadline aborted a timeout', async (): Promise<void> => {
+      const fetchFn = (_url: string, init?: RequestInit): Promise<Response> =>
+        new Promise((_resolve, reject): void => {
+          init?.signal?.addEventListener('abort', (): void =>
+            reject(new DOMException('This operation was aborted', 'AbortError')),
+          )
+        })
+
+      await new UpstreamClient(fetchFn as unknown as typeof fetch)
+        .fetch(baseInput({ timeoutMs: 5 }))
+        .catch((): void => {})
+
+      expect(lines).toEqual([
+        'Upstream fetch failed for lastfm https://example.test/<id>?api_key=<v>: ' +
+          'timeout (logged at most once a minute per provider)',
+      ])
     })
 
     it('logs one warning a minute per provider and kind', async (): Promise<void> => {
@@ -380,7 +420,7 @@ describe('UpstreamClient log lines', (): void => {
         'Upstream body too large for lastfm https://example.test/<id>?api_key=<v>: ' +
           'exceeded MAX_FETCH_BYTES (4096) (logged at most once a minute per provider)',
         'Upstream fetch failed for lastfm https://example.test/<id>?api_key=<v>: ' +
-          'fetch failed (logged at most once a minute per provider)',
+          'TypeError (logged at most once a minute per provider)',
       ])
     })
   })

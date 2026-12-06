@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { scrubText } from '../credentials/redaction.js'
 import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
+import { errorClass } from '../shared/limiter-errors.js'
 import { redactUrlForLog } from './log-url.js'
 import { UpstreamResponse } from './proxy.models.js'
 import {
@@ -94,11 +95,12 @@ export class UpstreamClient {
       if (error instanceof UpstreamException) {
         throw error
       }
-      // Scrubbed before it is logged, not only inside the exception: fetch
-      // quotes a header value it refuses ("... is an invalid header value"),
-      // and the headers here carry injected credentials.
+      // Scrubbed for the exception: fetch quotes a header value it refuses
+      // ("... is an invalid header value"), and the headers here carry injected
+      // credentials. The warning gets no message at all, since fetch may quote
+      // the URL too, only fixed words for what failed.
       const message = scrubText(error instanceof Error ? error.message : String(error))
-      this.warnOncePerMinute(input.provider, 'fetch failed', safeUrl, message)
+      this.warnOncePerMinute(input.provider, 'fetch failed', safeUrl, fetchFailure(error))
       throw new UpstreamException(safeUrl, undefined, `Upstream request failed: ${message}`)
     } finally {
       clearTimeout(timer)
@@ -283,4 +285,22 @@ export class UpstreamClient {
         '(logged at most once a minute per provider)',
     )
   }
+}
+
+/**
+ * Names a failed fetch in fixed words: `timeout` when the deadline aborted it,
+ * else its error class with the system error code of its cause, such as
+ * `TypeError (ECONNREFUSED)`.
+ * @param error - What the fetch threw.
+ * @returns The failure, never the error's message.
+ */
+function fetchFailure(error: unknown): string {
+  const kind = errorClass(error)
+  if (kind === 'AbortError') {
+    return 'timeout'
+  }
+  const code = (error as { cause?: { code?: unknown } } | null | undefined)?.cause?.code
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+    ? `${kind} (${code})`
+    : kind
 }

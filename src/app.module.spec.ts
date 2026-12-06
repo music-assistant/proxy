@@ -65,15 +65,15 @@ describe('scrubSerializedRequest', (): void => {
     })
 
     expect(JSON.stringify(serialized)).not.toContain(CALLER_PASSWORD)
-    expect(serialized.url).toBe(`/v1/qobuz/<id>/<id>?username=<v>&password=${REDACTED}`)
+    expect(serialized.url).toBe(`/v1/qobuz/<id>/<id>?<v>&password=${REDACTED}`)
   })
 
-  it('masks a configured app secret even where a parameter name holds it', (): void => {
+  it('drops a parameter name it does not know, such as a configured secret', (): void => {
     const serialized = scrubSerializedRequest({
       url: `/v1/lrclib/api/get?${APP_SECRET}=1&track_name=song%20${APP_SECRET}`,
     })
 
-    expect(serialized.url).toBe(`/v1/lrclib/api/get?${REDACTED}=<v>&track_name=<v>`)
+    expect(serialized.url).toBe('/v1/lrclib/api/get?<v>&track_name=<v>')
   })
 
   it('keeps the endpoint words and parameter names, and drops ids, search terms and values', (): void => {
@@ -84,7 +84,7 @@ describe('scrubSerializedRequest', (): void => {
       ],
       [
         '/v1/theaudiodb/api/v2/json/search/album/folklore',
-        '/v1/theaudiodb/api/v2/json/search/album/<id>',
+        '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
       ],
       [
         '/v1/lastfm/2.0/?method=artist.getInfo&artist=Cher&format=json',
@@ -148,6 +148,10 @@ describe('buildHeaderRedactPaths', (): void => {
 
     expect(paths).toContain('req.headers["cookie"]')
     expect(paths).toContain('res.headers["set-cookie"]')
+  })
+
+  it("covers the response's X-Log-Path, which repeats the request URL unmasked", (): void => {
+    expect(buildHeaderRedactPaths()).toContain('res.headers["x-log-path"]')
   })
 })
 
@@ -283,11 +287,43 @@ describe('pino request logging', (): void => {
     const entries = lines.map((line): LoggedRequest => JSON.parse(line) as LoggedRequest)
     expect(entries.map((entry): string => entry.req.url)).toEqual([
       '/v1/spotify/v1/albums/<id>?market=<v>',
-      '/v1/theaudiodb/api/v2/json/search/album/<id>',
+      '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
       '/v1/aggregate/album?artist=<v>&url=<v>',
     ])
     // Who sent it is still logged, as before: only what was looked up goes.
     expect(entries[0].req.remoteAddress).toBe('192.0.2.10')
+  })
+
+  it('writes no referer, which can hold the URL of an earlier lookup', (): void => {
+    const lines: string[] = []
+    const destination = {
+      /**
+       * Collects one serialized log line.
+       * @param message - The JSON line pino emitted.
+       * @returns Nothing.
+       */
+      write(message: string): void {
+        lines.push(message)
+      },
+    }
+    const logger = pinoHttp(
+      buildPinoHttpOptions({ autoLogging: true, level: 'info', name: 'app' }),
+      destination,
+    ).logger
+    const headers = {
+      referer: 'https://ma.example/v1/theaudiodb/api/v2/json/search/album/folklore?artist=Taylor',
+      'user-agent': 'MusicAssistant/2.0',
+    }
+
+    logger.info(
+      { req: { id: 1, method: 'GET', originalUrl: '/v1/lrclib/api/get', headers } },
+      'done',
+    )
+
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain('folklore')
+    expect(lines[0]).not.toContain('Taylor')
+    expect((JSON.parse(lines[0]) as LoggedRequest).req.headers.referer).toBe(REDACTED)
   })
 
   it('L1 (path key in request log): writes neither the URL nor the route params with the key', (): void => {
@@ -325,7 +361,7 @@ describe('pino request logging', (): void => {
     expect(lines).toHaveLength(1)
     expect(lines[0]).not.toContain(CALLER_SECRET)
     const entry = JSON.parse(lines[0]) as LoggedRequest & { req: { params?: unknown } }
-    expect(entry.req.url).toBe('/v1/theaudiodb/api/v1/json/<id>/<id>?s=<v>')
+    expect(entry.req.url).toBe('/v1/theaudiodb/api/v1/json/<id>/<id>?<v>')
     expect(entry.req.params).toBeUndefined()
     // The live request's params are not the logger's to change.
     expect(params.path).toContain(CALLER_SECRET)
@@ -404,6 +440,11 @@ describe('isRedactedLogHeader', (): void => {
     expect(isRedactedLogHeader('cookie')).toBe(true)
     expect(isRedactedLogHeader('set-cookie')).toBe(true)
     expect(isRedactedLogHeader('set_cookie')).toBe(true)
+  })
+
+  it('covers the referer, which can hold the URL of what the caller looked up', (): void => {
+    expect(isRedactedLogHeader('referer')).toBe(true)
+    expect(isRedactedLogHeader('Referer')).toBe(true)
   })
 
   it('R4 (header folding): leaves the headers a real client sends alone', (): void => {
@@ -510,23 +551,24 @@ describe('setLogPathHeader', (): void => {
   })
 
   it('depends on the request alone, never on our secrets', (): void => {
-    // A client without nginx in front sees the header, so masking a configured
-    // secret here would confirm a guess.
-    const headers: Record<string, string> = {}
+    // A client without nginx in front sees the header, so it must read the same
+    // for a configured secret as for any other guess.
+    const headerFor = (originalUrl: string): string => {
+      const headers: Record<string, string> = {}
+      setLogPathHeader(
+        { originalUrl } as unknown as Parameters<typeof setLogPathHeader>[0],
+        {
+          setHeader(name: string, value: string): void {
+            headers[name] = value
+          },
+        } as unknown as Parameters<typeof setLogPathHeader>[1],
+        (): void => {},
+      )
+      return headers['X-Log-Path']
+    }
 
-    setLogPathHeader(
-      { originalUrl: `/v1/lrclib/api/get?${APP_SECRET}=1` } as unknown as Parameters<
-        typeof setLogPathHeader
-      >[0],
-      {
-        setHeader(name: string, value: string): void {
-          headers[name] = value
-        },
-      } as unknown as Parameters<typeof setLogPathHeader>[1],
-      (): void => {},
-    )
-
-    expect(headers['X-Log-Path']).toBe(`/v1/lrclib/api/get?${APP_SECRET}=<v>`)
+    expect(headerFor(`/v1/lrclib/api/get?${APP_SECRET}=1`)).toBe('/v1/lrclib/api/get?<v>')
+    expect(headerFor('/v1/lrclib/api/get?notasecret99=1')).toBe('/v1/lrclib/api/get?<v>')
   })
 })
 
@@ -587,7 +629,20 @@ describe('x-log-path', (): void => {
 
     expect(response.status).toBe(404)
     expect(response.headers['x-log-path']).toBe(
-      '/v1/theaudiodb/api/v2/json/search/album/<id>?page=<v>',
+      '/v1/theaudiodb/api/v2/json/search/<id>/<id>?page=<v>',
     )
+  })
+
+  it('stays small for a request that would grow it past what nginx buffers', async (): Promise<void> => {
+    // Each empty pair grows to `<v>`: 6 kB of them was a 12 kB header, more
+    // than nginx's default 4 or 8 kB response header buffer, so nginx answered
+    // 502 instead of the app.
+    const response = await request(app.getHttpServer()).get(
+      `/v1/lrclib/api/get?${'a=&'.repeat(2000)}`,
+    )
+
+    expect(response.status).toBe(404)
+    expect(response.headers['x-log-path'].length).toBeLessThanOrEqual(512)
+    expect(response.headers['x-log-path']).toMatch(/^\/v1\/lrclib\/api\/get\?(?:<v>&)+<cut>$/)
   })
 })

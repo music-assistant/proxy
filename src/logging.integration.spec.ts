@@ -121,9 +121,15 @@ describe('request logging as the app wires it', (): void => {
       }
       expect(responses.map((res) => res.headers['x-log-path'])).toEqual([
         '/v1/lrclib/api/get?track_name=<v>&artist_name=<v>',
-        '/v1/theaudiodb/api/v2/json/search/album/<id>',
+        '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
         '/v1/lrclib/api/get?url=<v>',
       ])
+      // The line keeps `req.url`; the header's copy, built without its secret
+      // masking, is censored.
+      for (const line of logged) {
+        const entry = JSON.parse(line) as { res: { headers: Record<string, string> } }
+        expect(entry.res.headers['x-log-path']).toBe(REDACTED)
+      }
     })
   })
 
