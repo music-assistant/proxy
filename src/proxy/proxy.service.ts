@@ -28,6 +28,7 @@ import {
 } from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
+import { redactUrlForLog } from './log-url.js'
 import {
   buildOutboundHeaders,
   filterStoredResponseHeaders,
@@ -75,23 +76,6 @@ const CREDENTIALED_COOL_DOWN_STEPS_SEC = [5, 15, 30, 60, 120, MAX_COOL_DOWN_SEC]
  */
 const MAX_FLIGHT_ATTEMPTS = 3
 
-/** Characters of an upstream error body rendered into the debug log. */
-export const UPSTREAM_EXCERPT_CHARS = 300
-
-/**
- * Bytes of an upstream error body decoded before redaction runs.
- *
- * Redaction has to see a whole secret to mask it, so it runs on the decoded
- * prefix rather than on the excerpt; the cap is what keeps a multi-megabyte
- * error body from being stringified on the error path. For a secret to be cut in
- * half by the cap AND still show its prefix inside the rendered excerpt, its
- * encoding would have to be longer than the distance between them. The longest
- * is a minted token (MAX_TOKEN_LENGTH characters) with every character written
- * as a six-byte JSON `\\u00XX` escape, which the escaped matcher still masks only
- * when it sees all of it; the cap covers that plus the excerpt with room to
- * spare, and a spec holds it there.
- */
-export const UPSTREAM_DECODE_BYTES = 32 * 1024
 const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
 const DEFAULT_MAX_DOWNLOADING_BYTES = 536870912
@@ -202,8 +186,8 @@ interface GuardedRequest {
   /** Canonical upstream path, exactly as the cache key and the URL builder use it. */
   normPath: string
   /**
-   * Loggable variant of normPath: a credential segment the caller put in the
-   * path is masked, and so is every configured secret of ours.
+   * Loggable variant of normPath: only its endpoint words stay, and a credential
+   * segment the caller put in the path reads `REDACTED`.
    */
   safePath: string
   /** The inbound query with every credential-shaped parameter removed. */
@@ -658,14 +642,19 @@ export class ProxyService {
   }
 
   /**
-   * Renders a canonical path for a log line: the caller's credential segments
-   * masked first, then every configured secret of ours.
+   * Renders a canonical path for a log line: only its endpoint words stay (see
+   * `redactUrlForLog`), and a credential segment the caller put in it reads
+   * `REDACTED`.
    * @param normPath - The canonical path.
    * @param credentialPathPrefixes - The provider's declared credential prefixes.
-   * @returns The path with both kinds of credential material masked.
+   * @returns The path as a log line may show it.
    */
   private safePath(normPath: string, credentialPathPrefixes: string[]): string {
-    return this.secrets.redact(redactPathCredentials(normPath, credentialPathPrefixes))
+    // Words first: a configured secret is masked in what is left, so masking
+    // cannot remove the search word that marks what follows it as a value.
+    return this.secrets.redact(
+      redactUrlForLog(redactPathCredentials(normPath, credentialPathPrefixes)),
+    )
   }
 
   /**
@@ -866,7 +855,7 @@ export class ProxyService {
       this.metrics.upstreamAuthFailure(request.provider)
       this.logger.error(
         `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
-          `check the configured credential: ${this.upstreamErrorExcerpt(raw.body)}`,
+          'check the configured credential',
       )
       // The stale entry was fetched with a working key and says nothing about
       // the key's state now, so it is as safe to serve as the 502.
@@ -1046,7 +1035,8 @@ export class ProxyService {
   ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
     const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
-      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
+      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ` +
+        redactUrlForLog(upstreamUrl.safeUrl),
     )
     const minter = this.mintedBy(resolved)
     // The token this attempt carries: fetchUpstream reads the same current()
@@ -1140,14 +1130,8 @@ export class ProxyService {
 
     if (response.status < 200 || response.status > 299) {
       // Replacing the body is what keeps a caller from reading the state of the
-      // shared key, but it also blinds the operator: several upstreams answer
-      // both "your key is wrong" and "your request is wrong" with the same
-      // status, so without this line nobody can tell a revoked credential from
-      // a malformed query. The excerpt is redacted with the live secret values
-      // and truncated, and it only ever reaches the server's own debug log.
-      this.logger.debug(
-        `UPSTREAM ${provider} <- ${response.status}: ` + this.upstreamErrorExcerpt(response.body),
-      )
+      // shared key. It is not logged either: an upstream may quote the request
+      // in it, and the status the MISS line logs is what is left to go by.
       return {
         status: response.status,
         headers: { ...GENERIC_ERROR_HEADERS },
@@ -1172,29 +1156,6 @@ export class ProxyService {
     }
 
     return response
-  }
-
-  /**
-   * Renders an upstream error body as a short, secret-free excerpt for the
-   * server log. Never reaches a client.
-   * @param body - The raw upstream error body.
-   * @returns A redacted, single-line excerpt truncated to a fixed budget.
-   */
-  private upstreamErrorExcerpt(body: Buffer): string {
-    if (body.length === 0) {
-      return '(empty body)'
-    }
-
-    // Redact first, truncate second. The other order left a secret that
-    // straddled the excerpt boundary showing its first characters in the log,
-    // and this line is logged at ERROR level, so it survives a production
-    // logger configured to keep errors only.
-    const decoded = body.toString('utf8', 0, Math.min(body.length, UPSTREAM_DECODE_BYTES))
-    const collapsed = this.secrets.redact(decoded).replace(/\s+/g, ' ').trim()
-    const excerpt = collapsed.slice(0, UPSTREAM_EXCERPT_CHARS)
-    const truncated = excerpt.length < collapsed.length || body.length > UPSTREAM_DECODE_BYTES
-
-    return `${excerpt}${truncated ? '...' : ''}`
   }
 
   /**
@@ -1293,6 +1254,7 @@ export class ProxyService {
 
     try {
       return await this.upstream.fetch({
+        provider: request.provider,
         url,
         safeUrl,
         method: request.method,
