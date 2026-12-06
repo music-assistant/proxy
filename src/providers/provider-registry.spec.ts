@@ -482,7 +482,7 @@ describe('spotify and tidal', (): void => {
     const none = [...windows].filter(([, window]) => window === 0).map(([id]) => id)
     expect(none).toEqual(['radioparadise.live'])
     const others = [...windows].filter(([, window]) => window !== hour && window !== 0)
-    expect(others.length).toBe(18)
+    expect(others.length).toBe(20)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }
