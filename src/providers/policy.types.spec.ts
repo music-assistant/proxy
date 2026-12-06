@@ -149,6 +149,12 @@ describe('the shipped policy tables', (): void => {
     ['phishin', '/api/v2/shows/1997-11-22', '', 'phishin.default'],
     ['phishin', '/api/v2/shows/day_of_year/2026-12-05', '', 'phishin.default'],
     ['phishin', '/api/v2/tracks', 'per_page=46&sort=likes_count:desc', 'phishin.default'],
+    ['radioparadise', '/api/play', 'bitrate=4&chan=0&info=true', 'radioparadise.live'],
+    ['radioparadise', '/api/now_playing', 'chan=0', 'radioparadise.live'],
+    ['radioparadise', '/api/now_playing/', 'chan=0', 'radioparadise.live'],
+    // Only those two paths are live; a neighbour keeps the default row.
+    ['radioparadise', '/api/playlist', '', 'radioparadise.default'],
+    ['radioparadise', '/api/play/x', '', 'radioparadise.default'],
   ] as const)('resolves %s %s?%s to %s', (provider, path, query, expected): void => {
     expect(rowFor(provider, path, query)).toBe(expected)
   })
@@ -166,6 +172,11 @@ describe('the shipped policy tables', (): void => {
       PROVIDERS.phishin.policies.find((policy) => policy.id === id)
     expect([row('phishin.lists')?.ttlSec, row('phishin.lists')?.mode]).toEqual([HOUR, 'fixed'])
     expect(row('phishin.random')?.mode).toBe('floor')
+  })
+
+  it('keeps Radio Paradise live data for half a minute and never serves it stale', (): void => {
+    const live = PROVIDERS.radioparadise.policies.find((row) => row.id === 'radioparadise.live')
+    expect([live?.ttlSec, live?.mode, staleWindowOf(live as PolicyRow)]).toEqual([30, 'fixed', 0])
   })
 
   it('keeps AcoustID for 90 days, beyond the usual cap', (): void => {
