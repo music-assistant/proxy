@@ -291,7 +291,8 @@ again once the replica and the next sync have it.
 
 A client that is revoked can generate a new key and register again, subject to
 the per-address `/register` limits (`REGISTER_LIMIT_PER_HOUR`,
-`REGISTER_LIMIT_PER_DAY`). The new key starts at the 25% budget.
+`REGISTER_LIMIT_PER_DAY`). The new key starts at the 25% budget, or at the full budget when it registers
+before `BUDGET_RAMP_EXEMPT_UNTIL`.
 
 ---
 

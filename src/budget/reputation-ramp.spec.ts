@@ -49,6 +49,15 @@ describe('rampMultiplier', (): void => {
       expect(rampMultiplier(exemptUntilSec + 30, lateNowMs, exemptUntilSec)).toBe(4)
     })
 
+    it('keeps the exemption once the window has closed, for a key registered inside it', (): void => {
+      // An hour before the cutoff, read ten minutes after it: still a new key.
+      const createdAtSec = exemptUntilSec - 3600
+      const lateNowMs = (exemptUntilSec + 600) * 1000
+
+      expect(rampMultiplier(createdAtSec, lateNowMs)).toBe(4)
+      expect(rampMultiplier(createdAtSec, lateNowMs, exemptUntilSec)).toBe(1)
+    })
+
     it('ramps a key whose created_at is in the future', (): void => {
       expect(rampMultiplier(nowSec + 10, nowMs, exemptUntilSec)).toBe(4)
     })
