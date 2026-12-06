@@ -72,7 +72,10 @@ export class BudgetService {
   /** Refused clients and when their refusal ends, in epoch ms (rememberRefusal). */
   private readonly refusedUntil = new Map<string, number>()
 
-  /** End of the rollout window (BUDGET_RAMP_EXEMPT_UNTIL), in epoch seconds. */
+  /**
+   * End of the rollout window (BUDGET_RAMP_EXEMPT_UNTIL), in whole epoch seconds
+   * like the `created_at` claim it is compared with.
+   */
   private readonly rampExemptUntilSec: number | undefined
 
   /** The clock the ramp and the remembered refusals read; replaceable in specs. */
@@ -84,7 +87,7 @@ export class BudgetService {
     configService: ConfigService,
   ) {
     const exemptUntil = configService.get<string>('BUDGET_RAMP_EXEMPT_UNTIL')
-    this.rampExemptUntilSec = exemptUntil ? Date.parse(exemptUntil) / 1000 : undefined
+    this.rampExemptUntilSec = exemptUntil ? Math.floor(Date.parse(exemptUntil) / 1000) : undefined
   }
 
   /**

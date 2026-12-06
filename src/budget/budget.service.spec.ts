@@ -21,8 +21,8 @@ const SETTINGS: BudgetSettings = {
   blockSeconds: 600,
 }
 
-/** Configuration without the optional budget settings. */
-const NO_CONFIG = new ConfigService({})
+/** Configuration without a rollout window, whatever the environment holds. */
+const NO_CONFIG = new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: '' })
 
 const NOW_MS = 1_800_000_000_000
 const DAY = 86_400
@@ -103,6 +103,19 @@ describe('BudgetService', (): void => {
     await expect(
       service.charge(clientAged('fresh', 60), DEFAULT_MISS_COST, 'lrclib'),
     ).resolves.toBe(DEFAULT_MISS_COST)
+  })
+
+  it('ramps a key registered in the same second as a fractional BUDGET_RAMP_EXEMPT_UNTIL', async (): Promise<void> => {
+    const service = new BudgetService(
+      limiters,
+      metrics,
+      new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: new Date(NOW_MS + 500).toISOString() }),
+    )
+    service.now = (): number => NOW_MS + 600
+
+    await expect(service.charge(clientAged('fresh', 0), DEFAULT_MISS_COST, 'lrclib')).resolves.toBe(
+      4 * DEFAULT_MISS_COST,
+    )
   })
 
   it('lets a fresh key lead 7 misses in the sustained minute before spilling into burst', async (): Promise<void> => {

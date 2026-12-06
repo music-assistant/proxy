@@ -20,7 +20,8 @@ export type RampMultiplier = 1 | 2 | 4
  * this only guards against a token minted with a bad clock or no claim.)
  *
  * A key registered before `exemptUntilSec` skips the ramp: in the rollout weeks
- * every existing install registers a new key at once.
+ * every existing install registers a new key at once. A future `created_at`
+ * never does.
  * @param createdAtSec - When the key registered, in epoch seconds, or undefined.
  * @param nowMs - The current time in epoch milliseconds.
  * @param exemptUntilSec - End of the rollout window, in epoch seconds, if one is set.
@@ -35,10 +36,10 @@ export function rampMultiplier(
   if (createdAtSec === undefined || !Number.isFinite(createdAtSec)) {
     return 4
   }
-  if (exemptUntilSec !== undefined && createdAtSec < exemptUntilSec) {
+  const ageSec = nowMs / 1000 - createdAtSec
+  if (exemptUntilSec !== undefined && createdAtSec < exemptUntilSec && ageSec >= 0) {
     return 1
   }
-  const ageSec = nowMs / 1000 - createdAtSec
   if (ageSec < RAMP_QUARTER_UNTIL_SEC) {
     // A future created_at gives a negative age, which lands here too.
     return 4

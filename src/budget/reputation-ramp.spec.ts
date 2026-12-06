@@ -49,6 +49,10 @@ describe('rampMultiplier', (): void => {
       expect(rampMultiplier(exemptUntilSec + 30, lateNowMs, exemptUntilSec)).toBe(4)
     })
 
+    it('ramps a key whose created_at is in the future', (): void => {
+      expect(rampMultiplier(nowSec + 10, nowMs, exemptUntilSec)).toBe(4)
+    })
+
     it('still treats a missing created_at as brand new', (): void => {
       expect(rampMultiplier(undefined, nowMs, exemptUntilSec)).toBe(4)
     })
