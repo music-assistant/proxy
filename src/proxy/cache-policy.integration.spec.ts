@@ -18,6 +18,8 @@ const HOUR = 3_600
 const DAY = 86_400
 /** LRCLIB's default row: fresh for two weeks. */
 const LRCLIB_TTL = 14 * DAY
+/** What phish.in sends on every answer. */
+const PHISHIN_CC = 'max-age=0, private, must-revalidate'
 
 interface Reply {
   status: number
@@ -136,6 +138,31 @@ describe('cache policy through the proxy', (): void => {
 
       expect(res.headers['x-cache']).toBe('MISS')
       expect(res.headers['cache-control']).toBe('no-store')
+      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+    })
+
+    it('keeps a phish.in show list an hour despite its private', async (): Promise<void> => {
+      upstream.answer({
+        status: 200,
+        body: '{"shows":[]}',
+        headers: { 'cache-control': PHISHIN_CC },
+      })
+
+      const miss = await api().get('/v1/phishin/api/v2/shows?per_page=20&sort=date:desc')
+
+      expect(miss.headers['x-cache']).toBe('MISS')
+      expect(miss.headers['cache-control']).toBe(`private, max-age=${HOUR}`)
+    })
+
+    it('never stores the random show of phish.in', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"id":1}', headers: { 'cache-control': PHISHIN_CC } })
+
+      const first = await api().get('/v1/phishin/api/v2/shows/random')
+      const second = await api().get('/v1/phishin/api/v2/shows/random')
+
+      expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'MISS'])
+      expect(second.headers['cache-control']).toBe('no-store')
+      expect(upstream.calls).toBe(2)
       expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
     })
   })
@@ -591,6 +618,19 @@ describe('cache policy through the proxy', (): void => {
       // Search rows: fresh a day, kept one more hour as a fallback.
       expect(ttl).toBeGreaterThan(DAY + HOUR - 5)
       expect(ttl).toBeLessThanOrEqual(DAY + HOUR)
+    })
+
+    it('keeps Radio Paradise now-playing half a minute, with no stale window', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"v":1}', headers: { 'cache-control': 'no-cache' } })
+
+      const miss = await api().get('/v1/radioparadise/api/now_playing?chan=0')
+
+      expect(miss.headers['cache-control']).toBe('private, max-age=30')
+      const [key] = await redis.keys('mapx:v3:*')
+      // The hard expiry is the freshness itself: nothing is kept to serve stale.
+      const ttl = await redis.ttl(key)
+      expect(ttl).toBeGreaterThan(25)
+      expect(ttl).toBeLessThanOrEqual(30)
     })
 
     it('answers a HEAD from a stale entry like a hit, with its length', async (): Promise<void> => {

@@ -1177,6 +1177,30 @@ describe('Proxy integration', (): void => {
     }
   })
 
+  it.each([
+    '/v1/archive/download/gd1977-05-08/gd77-05-08d1t01.mp3',
+    '/v1/archive/serve/gd1977-05-08/gd77-05-08d1t01.flac',
+    '/v1/phishin/blob/v4wjm3bxxd7mntc7ccs4f9gh8ymg.mp3',
+  ])(
+    'P3b. refuses the audio file %s with the shared 404, without fetching it',
+    async (path): Promise<void> => {
+      upstream.on(
+        (u): boolean => u.hostname === 'archive.org' || u.hostname === 'phish.in',
+        (): MockReply => ({
+          status: 200,
+          body: Buffer.alloc(64),
+          headers: { 'content-type': 'audio/mpeg' },
+        }),
+      )
+
+      const res = await api().get(path)
+
+      expect(res.status).toBe(404)
+      expect(res.body.message).toBe('Unknown provider')
+      expect(upstream.calls.length).toBe(0)
+    },
+  )
+
   it('P4. does not cache an upstream 404 marked no-store', async (): Promise<void> => {
     // The error path returned a flat 60s and never looked at Cache-Control, so
     // a 404 the upstream explicitly forbids storing was held for the whole
@@ -1703,13 +1727,9 @@ describe('Proxy integration', (): void => {
   it.each([
     // `/V1` does not route at all (404); an encoded provider segment is a
     // malformed request URL (400). Pinned, so one cannot turn into the other.
-    ['a second marker in the query', '/V1/archive/x?/v1/archive/download/item/file.iso', 404],
-    ['a second marker in the path', '/V1/archive/x/v1/archive/download/item/file.iso', 404],
-    [
-      'an encoded provider and a second marker',
-      '/v1/arch%69ve/x?y=/v1/archive/download/item/f',
-      400,
-    ],
+    ['a second marker in the query', '/V1/archive/x?/v1/archive/metadata/item', 404],
+    ['a second marker in the path', '/V1/archive/x/v1/archive/metadata/item', 404],
+    ['an encoded provider and a second marker', '/v1/arch%69ve/x?y=/v1/archive/metadata/item', 400],
   ])(
     'M1 (unanchored marker): never takes the upstream path from %s',
     async (_label: string, target: string, status: number): Promise<void> => {

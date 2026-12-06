@@ -74,10 +74,10 @@ Two routes sit beside it and are not proxied: `POST /register` and `POST /token`
 | `fanarttv`      | https://webservice.fanart.tv       | 30d         | `api_key` query         | `/v3/`                      | HTTPS; Music Assistant itself calls this host over HTTP |
 | `lrclib`        | https://lrclib.net                 | 14d         | none                    | none                        |                                                        |
 | `tunein`        | https://opml.radiotime.com         | 1h          | none                    | none                        | OPML directory                                         |
-| `radioparadise` | https://api.radioparadise.com      | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
+| `radioparadise` | https://api.radioparadise.com      | 7d          | none                    | none                        | Upstream marks responses uncacheable; the rows override it (`fixed`). Now-playing (`/api/play`, `/api/now_playing`) is kept 30 s |
 | `itunes`        | https://itunes.apple.com           | 30d         | none                    | none                        | Anonymous search/lookup; unrelated to `applemusic`     |
-| `archive`       | https://archive.org                | 7d          | none                    | none                        | Large binaries; the row overrides the upstream's `no-store` (`fixed`) |
-| `phishin`       | https://phish.in                   | 7d          | none                    | none                        | Upstream marks responses uncacheable; the row overrides it (`fixed`) |
+| `archive`       | https://archive.org                | 7d          | none                    | `/advancedsearch.php`, `/metadata/` | Metadata only, never the files; the row overrides the upstream's `no-store` (`fixed`) |
+| `phishin`       | https://phish.in                   | 7d          | none                    | `/api/v2/`                  | Upstream marks responses uncacheable; the rows override it (`fixed`), but for the random show. Show lists and year counts are kept 1 h |
 | `radiobrowser`  | https://all.api.radio-browser.info | 1d          | none                    | `/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats`, `/json/tags` | `all.` is the round-robin entry host; never the click counter |
 | `applemusic`    | https://api.music.apple.com        | 24h         | `Authorization: Bearer` (static token) | `/v1/catalog/` | Per-path rows override the upstream's `private`; see TTL Policy |
 | `lastfm`        | https://ws.audioscrobbler.com      | 7d          | `api_key` query         | `/2.0/`                     |                                                        |
@@ -102,7 +102,7 @@ These follow M1, in roughly this order. Each will get a registry entry, a path a
 
 ### Path constraints
 
-Nine providers carry a path allowlist. Eight are the credentialed ones, because their host also serves surfaces a shared app-level credential must never be aimed at. The ninth, `radiobrowser`, is anonymous, but its host also counts clicks per caller address, and through the proxy every listener would count as the proxy's one address.
+Eleven providers carry a path allowlist. Eight are the credentialed ones, because their host also serves surfaces a shared app-level credential must never be aimed at. The other three are anonymous. The hosts of `archive` and `phishin` also serve audio files, and the proxy is for metadata: audio is never fetched or stored through it, for anyone in the fleet. The host of `radiobrowser` also counts clicks per caller address, and through the proxy every listener would count as the proxy's one address.
 
 - `theaudiodb` serves `/api/v2/` only. Everything else on `www.theaudiodb.com` is the web site, which the key has no business being attached to. v1 is outside the allowlist: its key-in-path shape is refused with a named `400` first, and every other v1 shape answers the shared `404`; see "TheAudioDB v1 is refused".
 - `fanarttv` serves `/v3/` only, which is the whole of the fanart.tv webservice API.
@@ -112,6 +112,8 @@ Nine providers carry a path allowlist. Eight are the credentialed ones, because 
 - `tidal` serves `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions`. `/v2/playlists` (the collection, `?filter[id]=`, and single playlists below it) is served too unless `TIDAL_PLAYLISTS_ENABLED` is `false`; the switch is on by default. Tidal staff have said playlists need a user token, while Tidal's OpenAPI document says an app token can read them; a live check on 2026-11-14 agreed with the document: an app token read public playlists and their item pages. If a deployment's app token cannot read them, switch them off: they are then not proxied at all, because a user token is never proxied. Search is `/v2/searchResults?filter[query]=...`, whose answer names an opaque result id, and the pages of that result are `/v2/searchResults/{id}/relationships/...`; the older `/v2/searchResults/{query}` shape answers `400` upstream.
 
 > **Spotify regression note.** MA's Spotify app is in Extended Quota Mode. If Spotify ever moves it back to Development Mode, three things break together: public-playlist caching (`/playlists/{id}/items` then works only for playlists the app owner owns or collaborates on), Spotify multi-get decomposition (the batch endpoints are removed in that mode) and 50-result search pages (search `limit` drops to 10).
+- `archive` serves `/advancedsearch.php` and `/metadata/` only: search and item metadata. Everything else on `archive.org` is the web site or the files themselves (`/download/`, `/serve/`).
+- `phishin` serves `/api/v2/` only, the JSON API. The recordings themselves are on the same host (`/blob/...mp3`).
 - `qobuz` serves `/api.json/0.2/`, minus an explicit deny list. Qobuz delivers mutations over `GET`, so the `GET`-only rule does not stop them: `favorite/create`, `favorite/delete`, `favorite/toggle`, `playlist/create`, `playlist/delete`, `playlist/deleteTracks`, `playlist/addTracks`, `playlist/update`, `playlist/subscribe`, `playlist/unsubscribe` and `user/logout` are denied for that reason. Each is listed by name: `playlist/deleteTracks` was once refused only because it happens to start with `playlist/delete`, and `playlist/addTracks`, which Music Assistant's own Qobuz client issues over `GET`, was not refused at all. `user/login` is denied because it carries a plaintext password in the query string, which must never reach a log line or a cache key. `track/getFileUrl` is denied because it is signed with the Qobuz app secret, is bound to a per-user token and a timestamp, and is never cacheable.
 - `radiobrowser` serves the directory Music Assistant reads: `/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats` and `/json/tags`. The click counter `/json/url/{uuid}` counts each caller's address once a day per station, so Music Assistant calls it directly, and the proxy refuses it.
 
@@ -275,7 +277,7 @@ For `floor` rows, the original rule still applies:
 
 ### Starting policy rows (M1)
 
-Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for everything else.
+Stale windows follow one rule: 1 hour for search and playlist rows, none for live data (Radio Paradise now-playing, which is wrong once it is past), 7 days for everything else.
 
 | Provider · resource | TTL | Mode | Cost | Negative | Stale |
 | --- | --- | --- | --- | --- | --- |
@@ -288,7 +290,10 @@ Stale windows follow one rule: 1 hour for search and playlist rows, 7 days for e
 | applemusic · catalog by id | 24 h | **fixed** | 2 | 1 h | 7 d |
 | applemusic · search | 6 h | **fixed** | 2 | 10 min | 1 h |
 | applemusic · `filter[isrc]` / `filter[upc]` on `songs`, `albums`, `music-videos` | 7 d | **fixed** | 2 | 10 min | 7 d |
+| radioparadise · now-playing `/api/play`, `/api/now_playing` | 30 s | **fixed** | 1 | provider error TTL | none |
 | phishin, archive, radioparadise · default | provider default | **fixed** | 1 | provider error TTL | 7 d |
+| phishin · show lists and year counts (`/api/v2/shows`, `/api/v2/years`) | 1 h | **fixed** | 1 | provider error TTL | 7 d |
+| phishin · random show `/api/v2/shows/random` | never stored: the upstream's `private` holds | floor | 1 | provider error TTL | 7 d |
 | lrclib, tunein, itunes, radiobrowser, qobuz · default | provider default | floor | 1 | provider error TTL | 7 d |
 | spotify · search with `isrc:`/`upc:` | 7 d | fixed | 2 | 10 min | 1 h |
 | spotify · search | 6 h | fixed | 2 | 10 min | 1 h |
@@ -330,7 +335,7 @@ That split is visible to the client, and it is meant to be. **A `HEAD` carries t
 
 ### Providers that used to never cache
 
-Four upstreams answer with `private`, `no-store` or `no-cache` on every response: `applemusic`, `phishin`, `archive` and `radioparadise`. Under the original rule the proxy was a pass-through for them: every request was a MISS and nothing was ever stored. Their rows are now `fixed`, so their responses are stored for the row's TTL. For `applemusic` this deliberately overrides an explicit `no-store`. The override is scoped to the rows listed above, and every other provider keeps `floor`.
+Four upstreams answer with `private`, `no-store` or `no-cache` on every response: `applemusic`, `phishin`, `archive` and `radioparadise`. Under the original rule the proxy was a pass-through for them: every request was a MISS and nothing was ever stored. Their rows are now `fixed`, so their responses are stored for the row's TTL. The one exception is phish.in's random show, a different show on every call, which keeps a `floor` row and so is never stored. For `applemusic` this deliberately overrides an explicit `no-store`. The override is scoped to the rows listed above, and every other provider keeps `floor`.
 
 Reversed on 2026-11-10 because the four providers had a permanent 0% hit rate, while their catalog responses do not depend on who asked: they are fetched with one app-level credential, or none, and are the same for every caller. The original rule read: "Honor the upstream `Cache-Control`/`Expires`; apply a per-provider floor when absent or too short; cap at a sane maximum", and on these four providers: "Overriding this would mean ignoring an upstream's explicit instruction not to share its response, which is exactly the decision a transparent proxy does not get to make on the fleet's behalf."
 
