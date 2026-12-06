@@ -89,12 +89,41 @@ describe('request logging as the app wires it', (): void => {
       expect(statuses).toEqual([200, 400, 400, 400, 200, 401])
       // One completion line per request, each naming its path.
       expect(lines).toHaveLength(6)
-      expect(lines[0]).toContain('/v1/lrclib/api/get?track=logged')
+      expect(lines[0]).toContain('/v1/lrclib/api/get?track=<v>')
       const everything = lines.join('\n')
       for (const secret of [token, ...callerSecrets, ...CONFIGURED_KEYS]) {
         expect([secret, everything.includes(secret)]).toEqual([secret, false])
       }
       expect(everything).toContain(REDACTED)
+    })
+
+    it('logs and hands nginx each request without its ids, search terms or values', async (): Promise<void> => {
+      const token = mintTestToken()
+      const server = app.getHttpServer() as Parameters<typeof request>[0]
+      const before = lines.length
+      const evidence = encodeURIComponent('https://example.com/a?access_token=NESTEDSECRET55')
+
+      const responses = [
+        await request(server)
+          .get('/v1/lrclib/api/get?track_name=folklore&artist_name=Taylor')
+          .set('Authorization', bearer(token)),
+        await request(server)
+          .get('/v1/theaudiodb/api/v2/json/search/album/folklore')
+          .set('Authorization', bearer(token)),
+        await request(server).get(`/v1/lrclib/api/get?url=${evidence}`),
+      ]
+
+      expect(responses.map((res) => res.status)).toEqual([200, 200, 401])
+      const logged = lines.slice(before)
+      expect(logged).toHaveLength(3)
+      for (const value of ['folklore', 'Taylor', 'NESTEDSECRET55']) {
+        expect([value, logged.join('\n').includes(value)]).toEqual([value, false])
+      }
+      expect(responses.map((res) => res.headers['x-log-path'])).toEqual([
+        '/v1/lrclib/api/get?track_name=<v>&artist_name=<v>',
+        '/v1/theaudiodb/api/v2/json/search/album/<id>',
+        '/v1/lrclib/api/get?url=<v>',
+      ])
     })
   })
 

@@ -14,6 +14,7 @@ type FetchInput = Parameters<UpstreamClient['fetch']>[0]
 
 function baseInput(overrides: Partial<FetchInput> = {}): FetchInput {
   return {
+    provider: 'lastfm',
     url: SECRET_URL,
     safeUrl: SAFE_URL,
     method: 'GET' as const,
@@ -281,6 +282,107 @@ describe('UpstreamClient log lines', (): void => {
         process.env.THEAUDIODB_API_KEY = previous
       }
     }
+  })
+
+  describe('upstream warnings', (): void => {
+    const lines: string[] = []
+    const original = Logger.prototype.warn
+
+    beforeEach((): void => {
+      lines.length = 0
+      Logger.prototype.warn = function (message: unknown): void {
+        lines.push(String(message))
+      }
+    })
+
+    afterEach((): void => {
+      Logger.prototype.warn = original
+    })
+
+    /**
+     * A client whose every fetch fails the way an unreachable upstream does.
+     * @returns The client.
+     */
+    function failingClient(): UpstreamClient {
+      const fetchFn = async (): Promise<Response> => {
+        throw new TypeError('fetch failed')
+      }
+      return new UpstreamClient(fetchFn as unknown as typeof fetch)
+    }
+
+    it('names the provider and the endpoint, and no id or query value', async (): Promise<void> => {
+      const evidence = encodeURIComponent('https://open.spotify.com/album/x?access_token=NESTED777')
+      const safeUrl = `https://mirror.example/ws/2/url?resource=${evidence}&inc=artist-rels`
+      const lookup = 'https://api.example.test/v1/albums/4aawyAB9vmqN3uQ7FjRGTy?market=NL'
+
+      await failingClient()
+        .fetch(baseInput({ provider: 'musicbrainz', url: safeUrl, safeUrl }))
+        .catch((): void => {})
+      await failingClient()
+        .fetch(baseInput({ provider: 'spotify', url: lookup, safeUrl: lookup }))
+        .catch((): void => {})
+
+      expect(lines).toEqual([
+        'Upstream fetch failed for musicbrainz https://mirror.example/ws/2/url?resource=<v>&inc=<v>: ' +
+          'fetch failed (logged at most once a minute per provider)',
+        'Upstream fetch failed for spotify https://api.example.test/v1/albums/<id>?market=<v>: ' +
+          'fetch failed (logged at most once a minute per provider)',
+      ])
+      for (const value of ['NESTED777', 'open.spotify', 'artist-rels', '4aawyAB9vmqN3uQ7FjRGTy']) {
+        expect([value, lines.join('\n').includes(value)]).toEqual([value, false])
+      }
+    })
+
+    it('logs one warning a minute per provider and kind', async (): Promise<void> => {
+      const client = failingClient()
+      let now = 1_000_000
+      client.now = (): number => now
+      const fail = async (overrides: Partial<FetchInput>): Promise<void> => {
+        await client.fetch(baseInput(overrides)).catch((): void => {})
+      }
+
+      await fail({ provider: 'lastfm' })
+      await fail({ provider: 'lastfm' })
+      now += 59_999
+      await fail({ provider: 'lastfm' })
+      expect(lines).toHaveLength(1)
+
+      // Another provider has a minute of its own.
+      await fail({ provider: 'fanarttv' })
+      expect(lines).toHaveLength(2)
+
+      now += 1
+      await fail({ provider: 'lastfm' })
+      expect(lines).toHaveLength(3)
+      expect(lines.map((line): string => line.split(' ')[4])).toEqual([
+        'lastfm',
+        'fanarttv',
+        'lastfm',
+      ])
+    })
+
+    it('gives each kind of warning a minute of its own', async (): Promise<void> => {
+      let calls = 0
+      const fetchFn = async (): Promise<Response> => {
+        calls += 1
+        if (calls % 2 === 0) {
+          throw new TypeError('fetch failed')
+        }
+        return new Response(Buffer.alloc(8192, 0x61))
+      }
+      const client = new UpstreamClient(fetchFn as unknown as typeof fetch)
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        await client.fetch(baseInput({ maxFetchBytes: 4096 })).catch((): void => {})
+      }
+
+      expect(lines).toEqual([
+        'Upstream body too large for lastfm https://example.test/<id>?api_key=<v>: ' +
+          'exceeded MAX_FETCH_BYTES (4096) (logged at most once a minute per provider)',
+        'Upstream fetch failed for lastfm https://example.test/<id>?api_key=<v>: ' +
+          'fetch failed (logged at most once a minute per provider)',
+      ])
+    })
   })
 })
 

@@ -15,13 +15,10 @@ import { AppleMusicTokenService } from './credentials/apple-music-token.service.
 import {
   DENIED_CLIENT_HEADERS,
   isDeniedClientHeader,
-  isDeniedQueryParam,
   normalizeQueryParamName,
 } from './credentials/credential-names.js'
 import { REDACTED, scrubText } from './credentials/redaction.js'
-import { isProviderKey, PROVIDERS } from './providers/provider-registry.js'
-import { canonicalizePath } from './proxy/cache-key.service.js'
-import { findPathCredentials, redactPathCredentials } from './proxy/credential-guard.js'
+import { redactUrlForLog } from './proxy/log-url.js'
 import { RedisModule } from './redis/redis.module.js'
 import { RedisCacheService } from './redis/redis-cache.service.js'
 import { StateRedisService } from './redis/state-redis.service.js'
@@ -74,13 +71,6 @@ export function isRedactedLogHeader(name: string): boolean {
 }
 
 /**
- * Deepest query structure the scrubber walks before it redacts wholesale.
- * Express's parser nests five levels by default, so anything past this is
- * malformed or hostile rather than a request worth logging accurately.
- */
-const MAX_QUERY_DEPTH = 6
-
-/**
  * The fields of pino's serialized request that can carry credential material.
  *
  * pino-http hands a custom `serializers.req` the OUTPUT of the standard
@@ -96,60 +86,6 @@ interface SerializedRequest {
 }
 
 /**
- * A proxied request URL split around its provider segment. The scheme and host
- * are optional because an absolute-form request target arrives with them.
- */
-const PROXIED_URL =
-  /^(?<head>(?:[a-z][a-z0-9+.-]*:\/\/[^/?#]*)?\/v1\/)(?<provider>[^/?#]+)\/(?<rest>[^?#]*)(?<tail>.*)$/is
-
-/**
- * Masks a credential the CALLER put in the path, for a provider that declares
- * one (`credentialPathPrefixes`: today TheAudioDB v1, `/api/v1/json/<key>/`).
- *
- * `scrubText` only knows deny-listed query names and our own configured values,
- * so the caller's key in that segment went into the request log verbatim. The
- * guard's own refusal line already masks it; this is the request log's half.
- *
- * Deliberately lenient about which provider it is: the provider segment is
- * lower-cased and decoded here even though routing would answer an odd spelling
- * with a 404, because a request that is refused is still logged. Masking too
- * much in a log costs nothing; masking too little is the leak.
- * @param url - The raw request URL as logged.
- * @returns The URL with any declared credential segment replaced by `REDACTED`.
- */
-export function redactLoggedPathCredentials(url: string): string {
-  const groups = PROXIED_URL.exec(url)?.groups
-  if (groups === undefined) {
-    return url
-  }
-
-  let provider: string
-  try {
-    provider = decodeURIComponent(groups.provider).toLowerCase()
-  } catch {
-    return url
-  }
-  if (!isProviderKey(provider)) {
-    return url
-  }
-
-  const prefixes = PROVIDERS[provider].credentialPathPrefixes ?? []
-  if (prefixes.length === 0) {
-    return url
-  }
-
-  // The guard matches on the canonical path, so look there first; a path that
-  // will not canonicalize is still logged, so fall back to the raw spelling.
-  const canonical = canonicalizePath(groups.rest)
-  const path = canonical.ok ? canonical.path : groups.rest
-  if (findPathCredentials(path, prefixes).length === 0) {
-    return url
-  }
-
-  return `${groups.head}${groups.provider}/${redactPathCredentials(path, prefixes)}${groups.tail}`
-}
-
-/**
  * Builds the pino `redact` paths that blank credential-bearing headers.
  * @returns One path per redacted header, on both the request and the response.
  */
@@ -159,69 +95,26 @@ export function buildHeaderRedactPaths(): string[] {
 }
 
 /**
- * Rebuilds a parsed query object with every credential value removed.
+ * Removes what a caller looked up, and any credential, from a serialized request.
  *
- * The parameter NAME survives: it describes the shape of the request, which is
- * what a Music Assistant developer needs to see to fix a misconfigured client.
- * The value belongs to the caller and is never ours to record.
- * @param query - The parsed query object.
- * @param depth - Current nesting depth.
- * @returns A new object; the input is left untouched.
- */
-function scrubQueryObject(query: Record<string, unknown>, depth: number): Record<string, unknown> {
-  const scrubbed: Record<string, unknown> = {}
-  for (const [name, value] of Object.entries(query)) {
-    scrubbed[name] = isDeniedQueryParam(name) ? REDACTED : scrubQueryValue(value, depth)
-  }
-  return scrubbed
-}
-
-/**
- * Scrubs one query value, which may be a string, an array or a nested object.
- * @param value - The parsed query value.
- * @param depth - Current nesting depth.
- * @returns The scrubbed value.
- */
-function scrubQueryValue(value: unknown, depth: number): unknown {
-  if (typeof value === 'string') {
-    return scrubText(value)
-  }
-  if (depth >= MAX_QUERY_DEPTH) {
-    return REDACTED
-  }
-  if (Array.isArray(value)) {
-    return value.map((item): unknown => scrubQueryValue(item, depth + 1))
-  }
-  if (typeof value === 'object' && value !== null) {
-    return scrubQueryObject(value as Record<string, unknown>, depth + 1)
-  }
-  return value
-}
-
-/**
- * Removes credential material from a serialized request's URL and query string.
- *
- * The credential guard refuses a caller-supplied credential with a 400 that
- * names the offending parameter and never echoes its value. The request logger
- * runs before that exception is thrown, so without this it writes the value the
- * guard exists to protect.
+ * The URL keeps only the endpoint words of its path and the names of its query
+ * parameters (`redactUrlForLog`): the shape of the request, never its ids, search
+ * terms or values. A credential parameter's value reads `REDACTED`. The request
+ * logger runs before the credential guard refuses a caller's credential, so the
+ * log line must not hold it either.
  * @param req - The request as produced by pino-http's standard serializer.
- * @returns The same object, with its URL and query rewritten.
+ * @returns The same object, with its URL rewritten and its query and params dropped.
  */
 export function scrubSerializedRequest(req: SerializedRequest): SerializedRequest {
   if (typeof req.url === 'string') {
-    req.url = scrubText(redactLoggedPathCredentials(req.url))
+    req.url = scrubText(redactUrlForLog(req.url))
   }
-  // The route params repeat the path (`params.path`, `params.splat`) and nothing
-  // here knows how to scrub them. The URL above already says everything they do,
-  // so they are dropped from the log line rather than scrubbed. Deleting the
-  // property on this per-line copy leaves the live request's params untouched.
+  // The parsed query and the route params (`params.path`, `params.splat`) repeat
+  // the URL, values included, so they are dropped from the log line rather than
+  // scrubbed. Deleting the properties on this per-line copy leaves the live
+  // request's query and params untouched.
+  delete req.query
   delete req.params
-  if (typeof req.query === 'string') {
-    req.query = scrubText(req.query)
-  } else if (typeof req.query === 'object' && req.query !== null) {
-    req.query = scrubQueryObject(req.query as Record<string, unknown>, 0)
-  }
   if (typeof req.headers === 'object' && req.headers !== null) {
     req.headers = scrubHeaderObject(req.headers as Record<string, unknown>)
   }
@@ -469,6 +362,29 @@ export function defaultNoStore(_req: Request, res: Response, next: NextFunction)
 }
 
 /**
+ * The response header that hands nginx the request URL as its access log may
+ * show it. nginx logs it and strips it from the answer
+ * (docs/deploy/nginx.reference.conf).
+ */
+export const LOG_PATH_HEADER = 'X-Log-Path'
+
+/**
+ * Sets `X-Log-Path` to the request URL as a log line may show it
+ * (`redactUrlForLog`). Set before guards and handlers run, so a refused request
+ * carries it too.
+ * @param req - The inbound request.
+ * @param res - The outbound response.
+ * @param next - The next middleware in the chain.
+ * @returns Nothing.
+ */
+export function setLogPathHeader(req: Request, res: Response, next: NextFunction): void {
+  // Built from the request alone: without nginx in front a client sees this
+  // header, and masking our secrets in it would confirm a guessed one.
+  res.setHeader(LOG_PATH_HEADER, redactUrlForLog(req.originalUrl))
+  next()
+}
+
+/**
  * Registers the middleware that runs for every request the app serves.
  *
  * Separate from `AppModule.configure` so a spec can mount the identical wiring -
@@ -481,7 +397,7 @@ export function applyGlobalMiddleware(consumer: MiddlewareConsumer): void {
   // `*path` rather than `*`: Nest 11 matches routes with path-to-regexp v8,
   // where a bare wildcard is no longer a valid pattern and must be named.
   consumer
-    .apply(removePoweredByHeader, defaultNoStore)
+    .apply(removePoweredByHeader, defaultNoStore, setLogPathHeader)
     .forRoutes({ path: '*path', method: RequestMethod.ALL })
 }
 

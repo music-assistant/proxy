@@ -28,6 +28,7 @@ import {
 } from './cache-key.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
+import { redactUrlForLog } from './log-url.js'
 import {
   buildOutboundHeaders,
   filterStoredResponseHeaders,
@@ -184,8 +185,8 @@ interface GuardedRequest {
   /** Canonical upstream path, exactly as the cache key and the URL builder use it. */
   normPath: string
   /**
-   * Loggable variant of normPath: a credential segment the caller put in the
-   * path is masked, and so is every configured secret of ours.
+   * Loggable variant of normPath: only its endpoint words stay, and a credential
+   * segment the caller put in the path reads `REDACTED`.
    */
   safePath: string
   /** The inbound query with every credential-shaped parameter removed. */
@@ -637,14 +638,17 @@ export class ProxyService {
   }
 
   /**
-   * Renders a canonical path for a log line: the caller's credential segments
-   * masked first, then every configured secret of ours.
+   * Renders a canonical path for a log line: only its endpoint words stay (see
+   * `redactUrlForLog`), and a credential segment the caller put in it reads
+   * `REDACTED`.
    * @param normPath - The canonical path.
    * @param credentialPathPrefixes - The provider's declared credential prefixes.
-   * @returns The path with both kinds of credential material masked.
+   * @returns The path as a log line may show it.
    */
   private safePath(normPath: string, credentialPathPrefixes: string[]): string {
-    return this.secrets.redact(redactPathCredentials(normPath, credentialPathPrefixes))
+    return redactUrlForLog(
+      this.secrets.redact(redactPathCredentials(normPath, credentialPathPrefixes)),
+    )
   }
 
   /**
@@ -1013,7 +1017,8 @@ export class ProxyService {
   ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
     const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
-      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
+      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ` +
+        redactUrlForLog(upstreamUrl.safeUrl),
     )
     const minter = this.mintedBy(resolved)
     // The token this attempt carries: fetchUpstream reads the same current()
@@ -1260,6 +1265,7 @@ export class ProxyService {
 
     try {
       return await this.upstream.fetch({
+        provider: request.provider,
         url,
         safeUrl,
         method: request.method,

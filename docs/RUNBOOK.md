@@ -37,6 +37,19 @@ port):
   plain text; `debug` and `verbose` are off, and requests are not logged.
   `LOG_LEVEL` changes none of this: it sets the level of the request log,
   which only a development process writes.
+  - No log line holds what a client looked up: a URL keeps only the words
+    that name an endpoint, with every other path segment as `<id>` and every
+    query value as `<v>` (`/v1/spotify/v1/albums/<id>?market=<v>`). nginx's
+    access log shows the same, from the app's `X-Log-Path` header; a request
+    nginx answers itself shows only `/v1/<provider>/`. A segment that is a
+    real endpoint word but shows as `<id>` is missing from the list in
+    `src/proxy/log-url.ts`.
+  - An upstream that cannot be reached or answers badly logs `Upstream fetch
+    failed for <provider> <url>: <cause> (logged at most once a minute per
+    provider)`, or `Upstream redirect refused`, `Upstream body too large` or
+    `Upstream body dropped` in the same shape. Each is logged at most once a
+    minute per provider; `/metrics` `providers.<name>.upstreamError` counts
+    every failure.
 
 Commands below never put a password on the command line, where `ps` and the
 shell history would keep it: `valkey-cli --askpass` prompts for it, and
