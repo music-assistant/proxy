@@ -721,6 +721,51 @@ describe('cache policy through the proxy', (): void => {
     })
   })
 
+  describe('no-data answers', (): void => {
+    const unknownArtist = '/v1/fanarttv/v3/music/00000000-0000-0000-0000-000000000000'
+
+    it("keeps fanart.tv's {} for the row's negative TTL, with no stale window", async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{}\n' })
+
+      const miss = await api().get(unknownArtist)
+      const hit = await api().get(unknownArtist)
+
+      expect(miss.status).toBe(200)
+      expect(miss.headers['cache-control']).toBe(`private, max-age=${DAY}`)
+      expect(hit.headers['x-cache']).toBe('HIT')
+      expect(hit.text).toBe('{}\n')
+      const [key] = await redis.keys('mapx:v3:*')
+      // Fresh for a day, and nothing kept past that to serve stale.
+      const ttl = await redis.ttl(key)
+      expect(ttl).toBeGreaterThan(DAY - 5)
+      expect(ttl).toBeLessThanOrEqual(DAY)
+    })
+
+    it("keeps TheAudioDB's No data found a week, not 30 days", async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"Message":"No data found"}' })
+
+      const res = await api().get('/v1/theaudiodb/api/v2/json/lookup/artist_mb/00000000')
+
+      expect(res.headers['cache-control']).toBe(`private, max-age=${7 * DAY}`)
+    })
+
+    it('keeps an answer with data for the row TTL', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{"name":"Coldplay","artistthumb":[]}' })
+
+      const res = await api().get(unknownArtist)
+
+      expect(res.headers['cache-control']).toBe(`private, max-age=${30 * DAY}`)
+    })
+
+    it('leaves {} alone on a provider that declares no such body', async (): Promise<void> => {
+      upstream.answer({ status: 200, body: '{}' })
+
+      const res = await api().get(lrclib())
+
+      expect(res.headers['cache-control']).toBe(`private, max-age=${LRCLIB_TTL}`)
+    })
+  })
+
   describe('miss cost', (): void => {
     let seq = 0
     const spender = (): string => `cache-policy-cost-${(seq += 1)}`
