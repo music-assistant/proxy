@@ -2,6 +2,7 @@ import { BadGatewayException, Injectable, Logger, NotFoundException } from '@nes
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
 import { BudgetService } from '../budget/budget.service.js'
+import { FleetCapService, type FleetTicket, UNCAPPED_TICKET } from '../budget/fleet-cap.js'
 import type { MinterKey } from '../credentials/credential.types.js'
 import { MinterRegistry } from '../minting/minter.registry.js'
 import { NoUpstreamTokenError } from '../minting/no-upstream-token.error.js'
@@ -9,7 +10,7 @@ import { runtimeSecretValues } from '../credentials/redaction.js'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
-import { ProviderDefinition, ResolvedProvider } from '../providers/provider.types.js'
+import { ProviderDefinition, ProviderKey, ResolvedProvider } from '../providers/provider.types.js'
 import {
   injectedCredentialNames,
   isPathAllowed,
@@ -129,7 +130,7 @@ const GENERIC_ERROR_HEADERS: Record<string, string> = {
  * or the difference is the oracle. Refusals decided BEFORE resolution are free
  * to say more, and do.
  */
-const REFUSED_MESSAGE = 'Unknown provider'
+export const REFUSED_MESSAGE = 'Unknown provider'
 
 /** An upstream URL paired with a secret-free variant safe to log or persist. */
 interface UpstreamUrl {
@@ -158,12 +159,49 @@ interface Negotiation {
   variant?: string
 }
 
+/** Why a miss this request led was not fetched. */
+export type MissRefusal = { by: 'budget'; retryAfterSec: number } | { by: 'fleet' }
+
+/** How the proxy's own endpoints use the cache for one internal request. */
+export type InternalMode = 'normal' | 'cache-only' | 'refresh'
+
+/** One request of an internal provider, made for one of the proxy's own endpoints. */
+export interface InternalRequest {
+  provider: ProviderKey
+  /** The provider's own path, as a client would spell it after `/v1/<provider>/`. */
+  path: string
+  /** The query, as a client would spell it. */
+  query: string
+  /** The caller; charged for each miss it leads. */
+  client: ProxyClient
+  /**
+   * `cache-only`: a fresh or stale entry is served, and a miss is neither
+   * fetched nor charged. `refresh`: a fresh entry is fetched again and kept as
+   * the fallback.
+   */
+  mode: InternalMode
+  /** Background work, which the fleet cap admits only within its background share. */
+  background: boolean
+  /** Told once a miss this request leads is charged, with the points and the miss cost. */
+  onPaid?: (points: number, missCost: number) => void
+  /** Told when the caller's budget or the fleet cap refused a miss this request led. */
+  onRefused?: (refusal: MissRefusal) => void
+}
+
 /** How a miss this request leads is paid for. */
 interface Payment {
   /** Already paid for by an upstream call made on this request's behalf. */
   prepaid?: boolean
-  /** Told once this request's charge has gone through. */
-  onPaid?: () => void
+  /** Told once this request's charge has gone through, with the points charged. */
+  onPaid?: (points: number) => void
+  /** Answer from the cache only; a miss is neither fetched nor charged. */
+  cacheOnly?: boolean
+  /** Treat a fresh entry as stale: fetch it again, keeping it as the fallback. */
+  refresh?: boolean
+  /** The miss is background work, for the fleet cap's background share. */
+  background?: boolean
+  /** Told when this caller's budget or the fleet cap refused the miss it led. */
+  onRefused?: (refusal: MissRefusal) => void
   /**
    * True when no upstream call can be made for this request (its provider has
    * no minted token right now). Nothing will be fetched, so nothing is charged.
@@ -227,6 +265,7 @@ export class ProxyService {
     private readonly config: ConfigService,
     private readonly budget: BudgetService,
     private readonly minters: MinterRegistry,
+    private readonly fleetCap: FleetCapService,
   ) {}
 
   /**
@@ -265,9 +304,13 @@ export class ProxyService {
     // says which names this provider would inject and where it spells a key in
     // a path, and says nothing about whether this deployment holds that key.
     // Every check driven off it is therefore free to answer distinctly.
-    const definition: ProviderDefinition | undefined = isProviderKey(input.provider)
+    const registered: ProviderDefinition | undefined = isProviderKey(input.provider)
       ? PROVIDERS[input.provider]
       : undefined
+    // An internal provider is served to the proxy's own endpoints only. Here it
+    // is refused exactly like a key that names nothing, so its answers are the
+    // same bytes and the same counters.
+    const definition = registered?.internal === true ? undefined : registered
     // Bucket every pre-resolution counter under a bounded label, never the raw
     // client string: counting by that would let callers grow the map without
     // bound.
@@ -317,9 +360,13 @@ export class ProxyService {
     // unconfigured. Both cases - and the two refusals below - answer 404 with
     // the same body so an outsider cannot probe which providers hold a working
     // key.
-    const resolved = this.providerConfig.get(input.provider)
+    const resolved = definition === undefined ? undefined : this.providerConfig.get(input.provider)
     if (!resolved) {
-      this.metrics.rejected(this.providerConfig.rejectionReason(input.provider) ?? 'unknown')
+      this.metrics.rejected(
+        definition === undefined
+          ? 'unknown'
+          : (this.providerConfig.rejectionReason(input.provider) ?? 'unknown'),
+      )
       throw new NotFoundException(REFUSED_MESSAGE)
     }
 
@@ -363,6 +410,61 @@ export class ProxyService {
       return this.servePlaylistPage(resolved, request, negotiation, keyedTtlSec)
     }
     return this.serveCached(resolved, request, negotiation)
+  }
+
+  /**
+   * Fetches one request of an internal provider for one of the proxy's own
+   * endpoints, through the path a client's request takes: the same canonical
+   * path, query and key, the policy row, single flight with the leader paying,
+   * the fleet cap and stale-if-error. No client header is sent, so the entry is
+   * the one a plain request without `Accept` would have.
+   * @param input - The request, the caller and how it may use the cache.
+   * @returns The result. A miss that was not fetched (cache-only, or refused by
+   *   the caller's budget or the fleet cap with no stale copy) is the 503
+   *   "not served" answer.
+   * @throws NotFoundException when the provider does not resolve or the path is
+   *   outside its allowlist: a bug in the caller, never a client's doing.
+   */
+  async fetchInternal(input: InternalRequest): Promise<ProxyResult> {
+    const resolved = this.providerConfig.get(input.provider)
+    const canonicalPath = canonicalizePath(input.path)
+    if (!resolved || !canonicalPath.ok || !isPathAllowed(resolved, canonicalPath.path)) {
+      throw new NotFoundException(REFUSED_MESSAGE)
+    }
+    const normPath = canonicalPath.path
+    const injectedNames = injectedCredentialNames(resolved)
+    const query = canonicalQueryOrder(stripCredentialParams(input.query, injectedNames.query))
+    const request: GuardedRequest = {
+      provider: input.provider,
+      client: input.client,
+      method: 'GET',
+      headers: {},
+      normPath,
+      safePath: this.safePath(normPath, resolved.credentialPathPrefixes ?? []),
+      query,
+      policy: resolvePolicy(resolved.policies, normPath, query),
+    }
+    try {
+      return await this.serveCached(
+        resolved,
+        request,
+        { ignoreParams: injectedNames.query },
+        {
+          cacheOnly: input.mode === 'cache-only',
+          refresh: input.mode === 'refresh',
+          background: input.background,
+          onPaid: (points: number): void => input.onPaid?.(points, request.policy.missCost),
+          onRefused: input.onRefused,
+        },
+      )
+    } catch (error) {
+      // Already reported through onRefused; the caller only needs to know that
+      // nothing was fetched.
+      if (error instanceof BudgetExhaustedException) {
+        return this.notServed(request, 'budget')
+      }
+      throw error
+    }
   }
 
   /**
@@ -506,7 +608,7 @@ export class ProxyService {
     })
 
     const cached = await this.redis.get(key)
-    if (cached !== null && cached.freshUntil > this.nowSec()) {
+    if (cached !== null && cached.freshUntil > this.nowSec() && payment.refresh !== true) {
       this.metrics.cacheHit(request.provider)
       this.logger.debug(
         `HIT    ${request.provider} ${request.method} ${request.safePath} (${cached.body.length}b)`,
@@ -516,8 +618,13 @@ export class ProxyService {
     // Past freshUntil but still stored: the key's hard expiry is TTL + the
     // row's stale window, so whatever is still here is a stale fallback. The
     // request goes on as a miss and keeps it, to answer with if the upstream
-    // fails or the caller cannot pay.
+    // fails or the caller cannot pay. A refresh keeps a fresh entry the same way.
     const stale = cached ?? undefined
+    if (payment.cacheOnly === true) {
+      return stale !== undefined
+        ? this.serveStale(stale, request, 'cache-only')
+        : this.notServed(request, 'cache-only')
+    }
     if (stale !== undefined && this.coolingDown(request.provider)) {
       // The upstream asked us to back off; a stale answer costs it nothing.
       return this.serveStale(stale, request, 'cool-down')
@@ -533,7 +640,7 @@ export class ProxyService {
       flightKey,
       request,
       onJoin,
-      () => this.loadMiss(resolved, request, key, canon, stale),
+      () => this.loadMiss(resolved, request, key, canon, stale, payment.refresh === true),
       stale,
       { ...payment, unreachable: (): boolean => this.lacksToken(resolved) },
     )
@@ -594,9 +701,30 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
+          // Before the charge, so a miss the fleet cap refuses costs the caller
+          // nothing, and a budget refusal hands the point back.
+          const ticket: FleetTicket | undefined = this.fleetCap.caps(request.provider)
+            ? await this.admitToFleet(request, payment.background === true)
+            : UNCAPPED_TICKET
+          if (ticket === undefined) {
+            payment.onRefused?.({ by: 'fleet' })
+            return stale !== undefined
+              ? this.serveStale(stale, request, 'fleet cap')
+              : this.notServed(request, 'fleet cap')
+          }
           if (payment.prepaid !== true && payment.unreachable?.() !== true) {
-            await this.budget.charge(request.client, request.policy.missCost, request.provider)
-            payment.onPaid?.()
+            let points: number
+            try {
+              points = await this.budget.charge(
+                request.client,
+                request.policy.missCost,
+                request.provider,
+              )
+            } catch (error) {
+              await ticket.release()
+              throw error
+            }
+            payment.onPaid?.(points)
           }
           return load()
         },
@@ -611,6 +739,7 @@ export class ProxyService {
           throw error
         }
         if (led) {
+          payment.onRefused?.({ by: 'budget', retryAfterSec: error.retryAfterSec })
           // This caller cannot pay. A stale answer costs no upstream call, so
           // it is a better answer than the 429 when there is one.
           if (stale !== undefined) {
@@ -626,7 +755,42 @@ export class ProxyService {
     if (stale !== undefined) {
       return this.serveStale(stale, request, 'flights refused')
     }
-    // Returned, not thrown, so it carries X-Cache like every other answer.
+    return this.notServed(request, 'flights refused')
+  }
+
+  /**
+   * Takes a fleet cap point for a miss of a capped provider. While the
+   * provider cools down after a 429, no miss is admitted at all.
+   * @param request - The guarded request.
+   * @param background - Whether the miss is background work.
+   * @returns The ticket, or undefined when the miss is refused.
+   */
+  private async admitToFleet(
+    request: GuardedRequest,
+    background: boolean,
+  ): Promise<FleetTicket | undefined> {
+    const ticket = this.coolingDown(request.provider)
+      ? undefined
+      : await this.fleetCap.admit(request.provider, background)
+    if (ticket === undefined) {
+      this.metrics.fleetRefused(request.provider, background ? 'background' : 'interactive')
+    }
+    return ticket
+  }
+
+  /**
+   * The answer to a request that led no fetch and has no stale copy: every
+   * flight it joined had a refused leader, or a miss of the proxy's own
+   * endpoints was not fetched (cache-only, budget, fleet cap). Returned, not
+   * thrown, so it carries X-Cache like every other answer.
+   * @param request - The guarded request.
+   * @param reason - Why, for the debug log.
+   * @returns The 503 MISS; never cached.
+   */
+  private notServed(request: GuardedRequest, reason: string): ProxyResult {
+    this.logger.debug(
+      `NOFETCH ${request.provider} ${request.method} ${request.safePath} (${reason})`,
+    )
     return {
       status: 503,
       headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(NOT_SERVED_RETRY_AFTER_SEC) },
@@ -754,6 +918,7 @@ export class ProxyService {
    * @param key - The Redis cache key for this request.
    * @param canon - The canonical request string this key was hashed from.
    * @param stale - A stale fallback for this key, served if the upstream fails.
+   * @param refresh - Fetch even when the entry is fresh by now.
    * @returns The freshly loaded MISS response.
    */
   private async loadMiss(
@@ -761,14 +926,15 @@ export class ProxyService {
     request: GuardedRequest,
     key: string,
     canon: string,
-    stale?: CachedEntry,
+    stale: CachedEntry | undefined,
+    refresh: boolean,
   ): Promise<ProxyResult> {
     // Every minted token this miss sends stays matched in its escaped spellings
     // until the response has been sanitized and stored (SecretValueSet.hold),
     // however many rotations happen meanwhile.
     const holds: Array<() => void> = []
     try {
-      return await this.loadMissHolding(resolved, request, key, canon, holds, stale)
+      return await this.loadMissHolding(resolved, request, key, canon, holds, stale, refresh)
     } finally {
       for (const release of holds) {
         release()
@@ -785,6 +951,7 @@ export class ProxyService {
    * @param canon - The canonical request string this key was hashed from.
    * @param holds - Receives a release for each minted token sent.
    * @param stale - A stale fallback for this key, served if the upstream fails.
+   * @param refresh - Fetch even when the entry is fresh by now.
    * @returns The freshly loaded MISS response.
    */
   private async loadMissHolding(
@@ -794,9 +961,11 @@ export class ProxyService {
     canon: string,
     holds: Array<() => void>,
     stale: CachedEntry | undefined,
+    refresh: boolean,
   ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
-    const recheckHit = await this.redis.get(key)
+    // A refresh fetches regardless: the entry it would find is the one it replaces.
+    const recheckHit = refresh ? null : await this.redis.get(key)
     if (recheckHit !== null && recheckHit.freshUntil > this.nowSec()) {
       // Counted as the hit it is. This request ran the loader rather than
       // joining one - `coalesced` belongs to the callers that awaited someone

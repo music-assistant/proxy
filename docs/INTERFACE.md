@@ -10,6 +10,7 @@ All examples use `https://proxy.example` as the public base URL. In a deployment
 - [1. Register a key: `POST /register`](#1-register-a-key-post-register)
 - [2. Get a token: `POST /token`](#2-get-a-token-post-token)
 - [3. Call a provider: `GET /v1/<provider>/...`](#3-call-a-provider-get-v1provider)
+- [4. Look an item up: `GET /v1/aggregate/{kind}`](#4-look-an-item-up-get-v1aggregatekind)
 - [Status codes](#status-codes)
 - [Cache headers](#cache-headers)
 - [Budget](#budget)
@@ -195,9 +196,146 @@ When MA rewrites a direct URL to the proxy, it must drop the provider's key para
 
 **HEAD** is supported. A `HEAD` answered from the cache carries the stored `Content-Length` and validators (the provider's `ETag` and `Last-Modified` when it sent them, otherwise a generated `ETag`). A `HEAD` miss is sent upstream as a `HEAD`; it relays the provider's own `ETag` and `Last-Modified` when present, but carries no `Content-Length` and no generated `ETag`, since the proxy never saw the body.
 
+## 4. Look an item up: `GET /v1/aggregate/{kind}`
+
+The proxy runs Music Assistant's own MusicBrainz lookup order for one item against the OHF mirror, through its cache, and returns the **mirror's answers unchanged, each under the exact request MA would have made**. MA serves those answers in place of its mirror requests, so its resolution runs unchanged; anything the answer lacks, MA asks the mirror for itself. v1 asks no streaming service. The contract both sides build from is note 14 of the integration work; this section states it.
+
+### Request
+
+```
+GET /v1/aggregate/{kind}?{query}
+Authorization: Bearer <proxy access token>
+Accept: application/json
+```
+
+- `kind` is `artist`, `album` or `track`. Any other value gets the shared `404`.
+- The proxy token is checked as on `/v1/<provider>/...`. No other header is read.
+- Query values are percent-encoded as usual. A repeated parameter is repeated (`url=a&url=b`), and **the order of repeated values is the lookup order**.
+
+| Name | Kinds | Count | Value | Validation and normalization |
+| --- | --- | --- | --- | --- |
+| `mbid` | all | 0–1 | The item's own MusicBrainz id: artist, release or recording | UUID in any letter case, lowercased |
+| `rgid` | album | 0–1 | The album's release group id | UUID, lowercased |
+| `url` | all | 0–3 | Public URL of the item on a streaming service | `http`/`https`, at most 512 characters, used **verbatim** as the mirror's `resource` |
+| `barcode` | album | 0–3 | Barcode as MA stores it (normally GTIN-14) | 8–15 digits, used verbatim |
+| `isrc` | track | 0–3 | ISRC | Uppercased, then `^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$` |
+| `services` | all | 0–1 | Comma-separated `domain[:market]` | At most 10 entries. Domain `^[a-z_]{2,32}$`, market `^[A-Za-z]{2}$` (accepted and ignored in v1). A domain the proxy does not classify gets no entry |
+| `priority` | all | 0–1 | `low` | Marks background work for the fleet cap |
+| `refresh` | all | 0–1 | `1` | A user's forced refresh |
+
+- At least one of `mbid`, `rgid`, `url`, `barcode`, `isrc` must be present.
+- The proxy answers `400` to an unknown parameter, a parameter its kind does not take, too many values, an empty or invalid value, or no evidence. The body names the parameter, never its value.
+- A duplicate value is dropped after its first use.
+- For an **artist**, a given `mbid` wins outright: `url` is then not looked up.
+- MA sends each value exactly as its own resolution would use it. That is what makes the request keys below match.
+
+**`refresh=1`.** Every piece of the plan is fetched from the mirror again, even a fresh one; the cached entry stays the fallback if the fetch fails. The fetches are charged as misses and the caps still apply. At most once per item per hour per client: the item is the kind and its normalized evidence. A refresh within the hour, or while the proxy's state store is down, is answered as a normal request. That is not an error. MA sends it on a forced refresh (`BYPASS_CACHE`).
+
+### Answer
+
+`200`, `Content-Type: application/json`, `Cache-Control: no-store`.
+
+```json
+{
+  "version": 1,
+  "kind": "album",
+  "complete": true,
+  "retry_after": null,
+  "musicbrainz": {
+    "id": "7a3c5e7f-9b1d-4f3a-8c5e-7f9b1d3f5a04",
+    "via": "mbid",
+    "responses": {
+      "release/7a3c…?inc=artist-credits+aliases+labels+release-groups+recordings+isrcs+url-rels+genres":
+        {"status": 200, "body": {"id": "7a3c…", "title": "Synthetic Songs", "…": "the mirror's JSON"}},
+      "release?inc=url-rels+media+release-groups&limit=100&release-group=1e5b…":
+        {"status": 200, "body": {"release-count": 3, "releases": ["…"]}}
+    }
+  },
+  "services": {
+    "spotify": {"status": "linked", "id": "6i6folBtxKV28WX3msQ4FE",
+                "url": "https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE",
+                "via": "release_group", "release": "2c4e6a8b-0d2f-4a6c-9e0a-2c4e6a8b0d05"},
+    "tidal": {"status": "not_linked"}
+  }
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `version` | int | Always `1`. Fields may be added within version 1; both sides ignore fields they do not know |
+| `kind` | string | The path's kind |
+| `complete` | bool | `true` when every piece the plan needed was answered; `false` when one was deferred |
+| `retry_after` | int \| null | Seconds this client's budget asked to wait, when it refused a piece; else `null` |
+| `musicbrainz.id` | string \| null | The entity the evidence points at (artist, release or recording id, lowercase); `null` when none |
+| `musicbrainz.via` | string \| null | `mbid`, `url`, `barcode` or `isrc`; `null` exactly when `id` is `null`. With `barcode` or `isrc`, the entity still needs MA's own checks: it is the first candidate in MA's own order |
+| `musicbrainz.responses` | object | Request key → `{"status": 200 \| 400 \| 404, "body": object \| null}`. `body` is the mirror's JSON exactly when `status` is `200`, else `null` |
+| `services` | object | Domain → link summary, one entry per classified domain named in `services` |
+
+- **Evidence that finds nothing** is `complete: true` with `musicbrainz.id: null`. MA's steps that need library data still run: the release group with the library's track count, and the name searches.
+- `responses` holds **only** pieces the plan requested and the mirror answered (fresh, from the cache or stale). A deferred piece is absent, and so are a `429`, a `5xx` and a timeout.
+- `body` is the mirror's JSON value, not re-shaped: the same keys and values.
+- `complete` is `false` when anything was deferred. `musicbrainz.id` is then `null` when the deferral cut off the step that would have named the entity.
+
+**Request keys.** A response is keyed by the request MA's `MusicBrainzAPIClient._request` would send, in one canonical text form: `path + "?" + "&".join(f"{name}={value}" for name, value in sorted(params))`. `path` is the endpoint before any `?`, without `/ws/2/`. `params` are the endpoint's inline query pairs (split on `&`, then on the first `=`) plus the keyword parameters, **without `fmt`**; values are verbatim (no percent-encoding or decoding, `+` stays `+`), sorted by name, then value. A key that does not match costs MA one direct mirror request, never a wrong answer.
+
+| Piece | Key |
+| --- | --- |
+| Artist | `artist/{id}?inc=aliases+tags+genres+url-rels` |
+| Release | `release/{id}?inc=artist-credits+aliases+labels+release-groups+recordings+isrcs+url-rels+genres` |
+| Recording | `recording/{id}?inc=artists+releases+isrcs+url-rels+genres` |
+| URL lookup | `url?inc={artist\|release\|recording}-rels&resource={url}` |
+| Barcode search | `release?limit=100&query={forms}` |
+| ISRC lookup | `isrc/{isrc}?inc=isrcs+artist-credits+url-rels` |
+| Release group listing | `release?inc=url-rels+media+release-groups&limit=100&release-group={rgid}` |
+
+Barcode forms: for a barcode `B` as sent, with `P` = `B` without leading zeros, the set {`B`} ∪ {`P` zero-padded to `L` digits, for `L` in 8, 12, 13, 14, 15 with `len(P) ≤ L`}, sorted as text and joined as `barcode:{v} OR barcode:{v}…`. `00602547924094` → `barcode:000602547924094 OR barcode:00602547924094 OR barcode:0602547924094 OR barcode:602547924094`.
+
+**The plan.** Steps run in order, and a step that finds nothing falls through to the next. "Exactly one" means the current relations (`ended` is not `true`) of a URL lookup name exactly one entity of the kind. The entity's id is taken from the body, because the mirror answers a merged id with the entity it was merged into.
+
+- **Artist:** `mbid`: the artist, done whatever it answers. Otherwise each `url` in order: the URL lookup; on the first with exactly one artist, the artist. Done.
+- **Album:** `mbid`: the release, `200` makes it the entity. Otherwise each `url`: the URL lookup; on the first with exactly one release, the release. Otherwise each `barcode`: the search; the first answer with releases, none beyond the page (`count` ≤ releases listed), supplies the candidates, ranked official first, then a `Digital Media` medium, then country `XW` or `XE`, then the earliest `date` (missing sorts as `9999`), ties in the mirror's order; the release of the first two is fetched, and the first that answers `200` is the entity. A truncated or empty answer moves to the next barcode. Finally **one page of 100 of the entity's release group** (its `release-group.id`, else `rgid`), never a second page: a group with more than 100 releases shows `release-count` > 100, and MA's edition rule abstains.
+- **Track:** `mbid`: the recording. Otherwise each `url`: the URL lookup; on the first with exactly one recording, the recording. Otherwise each `isrc`: the lookup; on the first that names any recording, the details of its first two, in the mirror's order; the first that answers `200` is the entity. A later ISRC, or a recording beyond the first two, is MA's own request.
+
+At most 4 mirror requests for an artist, 11 for an album and 10 for a track (an `mbid` the mirror does not know falls through to the next step). Nothing outside the plan is requested: no search by name, no browse but the one group page, no artist discography.
+
+**`services`.** For each named domain the proxy classifies (`spotify`, `tidal`, `deezer`, `apple_music`, `qobuz`, `ytmusic`):
+
+| Status | When | Fields |
+| --- | --- | --- |
+| `evidence` | MA sent a `url` of this service for this kind | `id` from that URL |
+| `linked` | The entity's current links name exactly one item of this service. For albums, failing that, the release group's single official digital edition does | `id`, `url` (the link as MusicBrainz stores it), `via`: `artist`, `release`, `recording` or `release_group`; with `release_group` also `release` (the edition's id) |
+| `ambiguous` | The links name more than one item of this service | `ids`, sorted |
+| `not_linked` | The plan is complete and nothing links this service | — |
+| `deferred` | A piece needed to decide was not fetched | — |
+
+The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. Without an entity, every service is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them; Qobuz is classified for albums and artists only.
+
+### Caps, deadline and cost
+
+- Each piece goes through the proxy's normal path as a request of the caller: the same cache entry, single flight and stale-if-error as any request. A hit, a joined fetch and a stale answer cost nothing; a miss costs 1 point times the [ramp](#budget), charged to the client that leads it. The aggregate itself costs nothing.
+- **Per aggregate:** at most 12 points of miss cost before the ramp (`AGGREGATE_MAX_POINTS`). Every v1 plan fits. Past the cap, the rest of the plan is answered from the cache only.
+- **Budget refused:** that piece is the stale copy, or deferred. `retry_after` becomes the largest `Retry-After` of the refusals, and the rest of the plan is answered from the cache only. There is no `429` for the budget on this route.
+- **Fleet cap:** the deployment sends the mirror at most 100 misses a minute, 70 of them for `priority=low` (both configurable). A refused piece is the stale copy, or deferred; `retry_after` stays `null`.
+- **The mirror's `429`:** the proxy cools down as for any provider and sends the mirror nothing meanwhile; pieces are their stale copy, or deferred. A `5xx`, a timeout or the proxy's `502` defers that piece.
+- **Deadline:** 5 seconds from arrival (`AGGREGATE_DEADLINE_MS`). At the deadline the proxy answers with what it has; pieces still in flight are deferred but finish and are stored, so the next caller gets a hit.
+- After the first deferral the rest of the plan is answered from the cache only: every hit is still used, every miss is deferred.
+
+### Errors
+
+| Status | When | Body | What MA does |
+| --- | --- | --- | --- |
+| `200` | An answer, also an incomplete one or one that finds nothing | As above | Use it |
+| `400` | The query was refused | Names the parameter | Today's code. Aggregates stop until a restart, with one warning: it is a bug on one side |
+| `400` naming `authorization`, or `401` | The token | As on `/v1/**` | New token, one more try. Refused again: today's code, and it counts towards the proxy's breaker |
+| `404` shared `Unknown provider` | This deployment does not serve aggregates, or `kind` is unknown | The shared refusal | Today's code. Aggregates stop for an hour |
+| `429` | Not sent by the aggregate: budget refusals are per piece (`retry_after`). Only an edge limiter in front sends it | — | Today's code. Wait `Retry-After` as for a budget refusal |
+| `5xx`, no connection, timeout | The proxy, or what stands in front of it, fails | — | Today's code. It counts towards the proxy's breaker |
+
+MA always has today's code to fall back on; no status leaves an item unresolved.
+
 ## Status codes
 
-On `/v1/**`:
+On `/v1/<provider>/...` (the aggregate's answers are [listed with it](#errors)):
 
 | Status | When | Body | What MA should do |
 | --- | --- | --- | --- |
@@ -285,7 +423,7 @@ The proxy holds only app-level credentials. Anything that needs a user, or that 
 - **Private or user-owned playlists.** A private Spotify playlist answers `404` to the proxy's app token (cached for an hour), so fall back to a direct call with the user's token.
 - **Playback and streams:** Spotify player endpoints, stream URLs, Qobuz `track/getFileUrl`, any audio download.
 - **Writes of any kind:** follow, favourite, playlist edits, scrobbling.
-- **Anything needing a user token or signature,** and any provider or path not in the table above (MusicBrainz: OHF runs its own mirror).
+- **Anything needing a user token or signature,** and any provider or path not in the table above. MusicBrainz is reached only through the [aggregate](#4-look-an-item-up-get-v1aggregatekind): `/v1/musicbrainz/...` answers the shared `404`, and every other MusicBrainz request (name searches, discography, the release group open) stays a direct call to the OHF mirror.
 
 Never send the user's token to the proxy as a fallback. It answers `400`, and the token would have crossed a service that has no use for it.
 

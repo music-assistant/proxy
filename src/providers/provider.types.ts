@@ -19,6 +19,7 @@ export type ProviderKey =
   | 'qobuz'
   | 'spotify'
   | 'tidal'
+  | 'musicbrainz'
 
 /**
  * How one shared secret is attached to an outbound upstream request.
@@ -90,6 +91,11 @@ export interface ProviderDefinition {
    * position can tell a credential from an id, so only a provider declares one.
    */
   credentialPathPrefixes?: string[]
+  /**
+   * Served only to the proxy's own composed endpoints (the aggregate), never on
+   * `/v1/<provider>/...`, where it answers the shared 404 like an unknown key.
+   */
+  internal?: boolean
 }
 
 /**

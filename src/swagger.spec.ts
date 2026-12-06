@@ -87,14 +87,21 @@ describe('OpenAPI document', (): void => {
   it('puts the proxy route behind the bearer scheme', (): void => {
     const proxyPaths = Object.keys(document.paths).filter((path) => path.startsWith('/v1/'))
 
-    expect(proxyPaths).toEqual(['/v1/{provider}/{path}'])
+    expect(proxyPaths).toEqual(['/v1/aggregate/{kind}', '/v1/{provider}/{path}'])
     for (const method of ['get', 'head']) {
-      const op = operation(proxyPaths[0] as string, method)
+      const op = operation('/v1/{provider}/{path}', method)
       expect(op.security).toEqual([{ [PROXY_TOKEN_SCHEME]: [] }])
       expect(Object.keys(op.responses)).toEqual(
         expect.arrayContaining(['200', '400', '401', '404', '429', '502']),
       )
     }
+  })
+
+  it('puts the aggregate route behind the bearer scheme', (): void => {
+    const op = operation('/v1/aggregate/{kind}', 'get')
+
+    expect(op.security).toEqual([{ [PROXY_TOKEN_SCHEME]: [] }])
+    expect(Object.keys(op.responses)).toEqual(expect.arrayContaining(['200', '400', '401', '404']))
   })
 
   it('leaves the operational endpoints public', (): void => {

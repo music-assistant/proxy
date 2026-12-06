@@ -29,6 +29,11 @@ port):
     through because no limiter gave a verdict at all; both should stay at 0,
     log: `Budget limiter unavailable (<error class>); miss not charged`,
     `Address limiter unavailable (<error class>); request not limited`)
+  - `fleet.refused.musicbrainz.background` / `.interactive` (mirror misses the
+    fleet cap refused, cool-downs included), `fleet.insurance` and
+    `fleet.unavailable`; see "MusicBrainz fleet cap"
+  - `aggregate.total.<kind>.complete` / `.incomplete` and
+    `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
   - `credentials.appleMusicTokenDaysToExpiry`
   - per-provider counters under `providers.<name>`, summed under `totals`
@@ -393,6 +398,13 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   unreachable), the request is let through: `Budget limiter unavailable; miss
   not charged` or `Address limiter unavailable; request not limited`. These
   limits are abuse control, not access control.
+- **The MusicBrainz fleet cap** falls back to an in-memory limiter per worker
+  too, each allowing the cap divided by `WORKERS_PER_NODE`, rounded up. Unlike
+  the budget it fails **closed**: with no verdict at all, the miss is refused
+  (`Fleet cap unavailable (<error class>); miss refused`) and the aggregate
+  answers from the cache, because the cap protects the mirror.
+- **`refresh=1` aggregates** are answered as normal requests: the
+  once-an-hour mark cannot be set.
 - **Assertion replay check** is skipped while the store is unreachable
   (`Assertion replay check skipped: state store unavailable (...)`, once per
   worker). An assertion lives at most five minutes, so the exposure is small.
@@ -412,6 +424,50 @@ registration queue.
 - Heartbeat `stateRedis: down`; `budget.insurance` climbing.
 - Nothing to replay when it returns. The limiters resume from what the store
   held; with AOF the store keeps its data across a restart.
+
+---
+
+## MusicBrainz fleet cap
+
+The aggregate (`GET /v1/aggregate/{kind}`) is the only way to the MusicBrainz
+mirror, and every one of its misses leaves from the proxy's address, which the
+mirror rate-limits like a single client. The fleet cap keeps the whole
+deployment below that:
+
+- `MUSICBRAINZ_FLEET_MISSES_PER_MINUTE` (default 100): mirror misses per
+  minute, all workers and nodes together (fixed 60-second windows on the state
+  Valkey, `fleet:musicbrainz`).
+- `MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE` (default 70): how many of them
+  background lookups (`priority=low`, Music Assistant's link runs) may take
+  (`fleet:musicbrainz:background`). The rest stays free for a user who is
+  waiting.
+- `WORKERS_PER_NODE` (default 4): set it to the node's real worker count, so
+  the per-worker fallback during a state Valkey outage adds up to the cap.
+- `AGGREGATE_MAX_POINTS` (12) and `AGGREGATE_DEADLINE_MS` (5000) bound one
+  aggregate; leave them unless the contract with Music Assistant changes.
+- `MUSICBRAINZ_BASE_URL`: the mirror, when it is not the OHF one.
+
+The defaults sit below the mirror's 120 requests a minute per address. When
+the mirror's allowance for the proxy's address is raised, raise the cap with
+it, keeping about a third of headroom (an allowance of 1,800 a minute carries a
+cap of 1,200), and keep the background share well below the cap. Restart the
+workers one at a time to apply it.
+
+### What you will see
+
+- A refused miss costs nobody anything: the aggregate answers with the cached
+  or stale copy, or leaves the piece out (`complete: false`), and Music
+  Assistant asks the mirror itself from its own address. A cap set too low
+  costs speed, never correctness.
+- `fleet.refused.musicbrainz.background` climbing is expected while many
+  installs link new libraries. `.interactive` climbing means users wait on
+  the mirror: raise the cap, or lower the background share.
+- When the mirror answers `429`, the proxy cools down (up to 300 s, as long as
+  its `Retry-After` asks) and sends it nothing meanwhile; those refusals are
+  counted under `fleet.refused` too. Repeated `429`s mean the cap is above what
+  the mirror allows: lower it.
+- `fleet.insurance` climbing: the state Valkey is unreachable, and each worker
+  enforces its share of the cap on its own (see "State Valkey outage").
 
 ---
 

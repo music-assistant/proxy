@@ -44,6 +44,9 @@ export const TIDAL_PLAYLIST_ROW: PolicyRow = {
   staleWindowSec: HOUR,
 }
 
+/** The OHF MusicBrainz mirror, unless MUSICBRAINZ_BASE_URL names another. */
+export const MUSICBRAINZ_DEFAULT_BASE_URL = 'https://musicbrainz-mirror.music-assistant.io'
+
 /**
  * Static registry of supported upstream providers.
  *
@@ -396,6 +399,28 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       '/v2/searchResults',
       '/v2/searchSuggestions',
     ],
+  },
+  musicbrainz: {
+    key: 'musicbrainz',
+    // The OHF mirror; MUSICBRAINZ_BASE_URL points a deployment elsewhere.
+    baseUrl: MUSICBRAINZ_DEFAULT_BASE_URL,
+    // One row: ids are stable, an editor's change should reach the fleet within
+    // a week, and an unknown URL, ISRC or id is asked again the next day.
+    policies: [
+      {
+        id: 'musicbrainz.default',
+        ttlSec: 7 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: DAY,
+        missCost: 1,
+        staleWindowSec: 7 * DAY,
+      },
+    ],
+    errorTtlSec: 60,
+    allowedPathPrefixes: ['/ws/2/'],
+    // Only the aggregate reaches the mirror: a public route would cache Music
+    // Assistant's name searches, whose queries hold library names, fleet-wide.
+    internal: true,
   },
 }
 

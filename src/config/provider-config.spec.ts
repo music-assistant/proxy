@@ -302,6 +302,28 @@ describe('ProviderConfigService', (): void => {
     })
   })
 
+  describe('MUSICBRAINZ_BASE_URL', (): void => {
+    it('points the mirror at the configured base URL', (): void => {
+      const resolved = makeService({ MUSICBRAINZ_BASE_URL: 'http://mirror.internal:5000' }).get(
+        'musicbrainz',
+      )
+      expect(resolved).toEqual({ ...PROVIDERS.musicbrainz, baseUrl: 'http://mirror.internal:5000' })
+    })
+
+    it.each([[{}], [{ MUSICBRAINZ_BASE_URL: '' }]])(
+      'keeps the OHF mirror with %j',
+      (env: Record<string, string>): void => {
+        expect(makeService(env).get('musicbrainz')).toBe(PROVIDERS.musicbrainz)
+      },
+    )
+
+    it('touches no other provider', (): void => {
+      expect(makeService({ MUSICBRAINZ_BASE_URL: 'http://mirror.internal' }).get('lrclib')).toBe(
+        PROVIDERS.lrclib,
+      )
+    })
+  })
+
   describe('rejectionReason', (): void => {
     it('reports unknown for an unregistered key', (): void => {
       expect(makeService().rejectionReason('evil')).toBe('unknown')

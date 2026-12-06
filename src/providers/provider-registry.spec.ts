@@ -32,6 +32,7 @@ const UNION_KEYS: Record<ProviderKey, true> = {
   qobuz: true,
   spotify: true,
   tidal: true,
+  musicbrainz: true,
 }
 
 describe('PROVIDERS', (): void => {
@@ -67,15 +68,41 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.fanarttv.allowedPathPrefixes).toEqual(['/v3/'])
   })
 
-  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained', (): void => {
+  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except the internal MusicBrainz mirror', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
-    // requests for nothing in return.
+    // requests for nothing in return. The mirror is reached only by paths the
+    // aggregate builds, and its allowlist bounds those to the web service.
+    const scoped: Partial<Record<ProviderKey, string[]>> = {
+      musicbrainz: ['/ws/2/'],
+    }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
         continue
       }
-      expect(definition.allowedPathPrefixes).toBeUndefined()
+      expect([definition.key, definition.allowedPathPrefixes]).toEqual([
+        definition.key,
+        scoped[definition.key],
+      ])
     }
+  })
+
+  it('serves MusicBrainz to the aggregate only: anonymous, internal, one fixed row', (): void => {
+    const mirror = PROVIDERS.musicbrainz
+    expect(mirror.baseUrl).toBe('https://musicbrainz-mirror.music-assistant.io')
+    expect(mirror.credentials).toBeUndefined()
+    expect(mirror.internal).toBe(true)
+    expect(mirror.errorTtlSec).toBe(60)
+    expect(mirror.policies).toEqual([
+      {
+        id: 'musicbrainz.default',
+        ttlSec: 7 * 86_400,
+        mode: 'fixed',
+        negativeTtlSec: 86_400,
+        missCost: 1,
+        staleWindowSec: 7 * 86_400,
+      },
+    ])
+    expect(Object.values(PROVIDERS).filter((definition) => definition.internal)).toEqual([mirror])
   })
 })
 
@@ -86,7 +113,7 @@ describe('isProviderKey', (): void => {
   })
 
   it('rejects an unregistered provider', (): void => {
-    expect(isProviderKey('musicbrainz')).toBe(false)
+    expect(isProviderKey('coverartarchive')).toBe(false)
   })
 
   it('rejects prototype-chain properties', (): void => {
@@ -423,7 +450,7 @@ describe('spotify and tidal', (): void => {
       'tidal.search',
     ])
     const others = [...windows].filter(([, window]) => window !== hour)
-    expect(others.length).toBe(18)
+    expect(others.length).toBe(19)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }

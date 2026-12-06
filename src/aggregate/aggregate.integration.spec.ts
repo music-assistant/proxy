@@ -1,0 +1,775 @@
+import { type INestApplication } from '@nestjs/common'
+import type RedisMock from 'ioredis-mock'
+import request from 'supertest'
+import { createTestApp } from '../../test/app-factory.js'
+import { bearer, mintTestToken } from '../../test/auth-helper.js'
+import { FakeMirror, loadFixture } from '../../test/fake-mirror.js'
+import { setupTestEnv } from '../../test/setup-env.js'
+import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
+import { BudgetService } from '../budget/budget.service.js'
+import {
+  buildMemoryFleetLimiters,
+  FleetCapService,
+  type FleetLimiterTable,
+} from '../budget/fleet-cap.js'
+import { MetricsService } from '../metrics/metrics.service.js'
+import { CacheKeyService, canonicalQueryOrder } from '../proxy/cache-key.service.js'
+import { ProxyService } from '../proxy/proxy.service.js'
+import { AggregateService } from './aggregate.service.js'
+import {
+  artistRequest,
+  barcodeRequest,
+  isrcRequest,
+  recordingRequest,
+  releaseGroupRequest,
+  releaseRequest,
+  urlRequest,
+} from './musicbrainz-requests.js'
+
+setupTestEnv()
+
+const DAY = 86_400
+
+/**
+ * A synthetic MusicBrainz id.
+ * @param n - Tells ids apart.
+ * @returns The id.
+ */
+const mbid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+
+/**
+ * A URL relation as an entity's `url-rels` list it.
+ * @param resource - The URL.
+ * @param ended - Whether the relation ended.
+ * @returns The relation.
+ */
+const link = (resource: string, ended = false): Record<string, unknown> => ({
+  type: 'free streaming',
+  'target-type': 'url',
+  ended,
+  url: { id: mbid(9000), resource },
+})
+
+/**
+ * A release's details.
+ * @param id - The release id.
+ * @param options - Its group and links.
+ * @returns The body.
+ */
+const release = (
+  id: string,
+  options: { group?: string; links?: string[] } = {},
+): Record<string, unknown> => ({
+  id,
+  title: 'Synthetic',
+  ...(options.group === undefined ? {} : { 'release-group': { id: options.group } }),
+  relations: (options.links ?? []).map((url) => link(url)),
+})
+
+/**
+ * A URL lookup's answer linking entities.
+ * @param entity - artist, release or recording.
+ * @param ids - The linked ids.
+ * @returns The body.
+ */
+const linked = (entity: string, ...ids: string[]): Record<string, unknown> => ({
+  id: mbid(8000),
+  resource: 'https://example.invalid',
+  relations: ids.map((id) => ({ ended: false, 'target-type': entity, [entity]: { id } })),
+})
+
+/** A 200 reply. */
+const ok = (body: unknown): { status: number; body: unknown } => ({ status: 200, body })
+/** A 404 reply. */
+const notFound = { status: 404, body: { error: 'Not Found' } }
+
+describe('GET /v1/aggregate/{kind}', (): void => {
+  let app: INestApplication
+  let redis: InstanceType<typeof RedisMock>
+  let stateRedis: InstanceType<typeof RedisMock>
+  let proxy: ProxyService
+  let aggregates: AggregateService
+  let budget: BudgetService
+  let fleetCap: FleetCapService
+  let metrics: MetricsService
+  const mirror = new FakeMirror()
+  let clientSeq = 0
+  let clock = Date.now()
+
+  beforeAll(async (): Promise<void> => {
+    ;({ app, redis, stateRedis } = await createTestApp({ upstreamFetch: mirror.fetch }))
+    proxy = app.get(ProxyService)
+    aggregates = app.get(AggregateService)
+    budget = app.get(BudgetService)
+    fleetCap = app.get(FleetCapService)
+    metrics = app.get(MetricsService)
+    proxy.now = (): number => clock
+  })
+
+  afterAll(async (): Promise<void> => {
+    if (app) await app.close()
+  })
+
+  beforeEach(async (): Promise<void> => {
+    await redis.flushall()
+    await stateRedis.flushall()
+    clock = Date.now()
+    ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    setFleetCap(100, 70)
+    aggregates.maxPoints = 12
+    aggregates.deadlineMs = 5000
+    mirror.answer({})
+    mirror.clearSeen()
+  })
+
+  afterEach((): void => {
+    for (const restore of restores.splice(0).reverse()) {
+      restore()
+    }
+  })
+
+  /** Undoes each replace() after the test. */
+  const restores: Array<() => void> = []
+
+  /**
+   * Replaces a method for the rest of the test.
+   * @param target - The object.
+   * @param name - The method's name.
+   * @param value - The replacement.
+   */
+  const replace = <T extends object, K extends keyof T>(target: T, name: K, value: T[K]): void => {
+    const original = target[name]
+    target[name] = value
+    restores.push((): void => {
+      target[name] = original
+    })
+  }
+
+  /**
+   * Makes the budget refuse misses with a wait.
+   * @param retryAfterSec - The wait.
+   * @param times - How many misses it refuses; every one by default.
+   */
+  const refuseBudget = (retryAfterSec: number, times = Infinity): void => {
+    const charge = budget.charge.bind(budget)
+    let refused = 0
+    replace(budget, 'charge', async (...args: Parameters<BudgetService['charge']>) => {
+      if (refused < times) {
+        refused += 1
+        throw new BudgetExhaustedException(retryAfterSec)
+      }
+      return charge(...args)
+    })
+  }
+
+  /**
+   * Replaces the fleet cap's limiters with fresh ones of the given size.
+   * @param perMinute - Misses per minute.
+   * @param backgroundPerMinute - The background share.
+   */
+  const setFleetCap = (perMinute: number, backgroundPerMinute: number): void => {
+    ;(fleetCap as unknown as { limiters: FleetLimiterTable }).limiters = buildMemoryFleetLimiters({
+      musicbrainz: { perMinute, backgroundPerMinute },
+    })
+  }
+
+  /** A token of a client of its own, so no spec spends another's budget. */
+  const newToken = (): string => mintTestToken({ clientId: `aggregate-${(clientSeq += 1)}` })
+
+  /**
+   * Requests an aggregate.
+   * @param path - The path and query.
+   * @param token - The proxy token; a new client's by default.
+   * @returns The request.
+   */
+  const get = (path: string, token: string = newToken()): request.Test =>
+    request(app.getHttpServer() as Parameters<typeof request>[0])
+      .get(path)
+      .set('Authorization', bearer(token))
+
+  /**
+   * Waits until the fake mirror has answered and the proxy stored the answer.
+   * @param keyCount - How many cache entries to wait for.
+   */
+  const storedEntries = async (keyCount: number): Promise<void> => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if ((await redis.keys('mapx:*')).length >= keyCount) {
+        return
+      }
+      await new Promise((resolve): void => void setTimeout(resolve, 10))
+    }
+    throw new Error('the entry was never stored')
+  }
+
+  const snapshot = (): {
+    aggregate: { total: Record<string, { complete: number; incomplete: number }> }
+    fleet: { refused: Record<string, { background: number; interactive: number }> }
+  } => metrics.snapshot() as ReturnType<typeof snapshot>
+
+  describe('the shared fixtures of note 14', (): void => {
+    for (const name of [
+      'artist-by-url',
+      'album-release-group',
+      'album-ambiguous',
+      'track-by-isrc',
+      'track-nothing-found',
+    ]) {
+      it(`answers ${name} as Music Assistant expects it`, async (): Promise<void> => {
+        const fixture = loadFixture(name)
+        mirror.answer(fixture.answer.musicbrainz.responses)
+
+        const res = await get(`${fixture.request.path}?${fixture.request.query}`)
+
+        expect(res.status).toBe(200)
+        expect(res.headers['content-type']).toMatch(/^application\/json/)
+        expect(res.headers['cache-control']).toBe('no-store')
+        expect(res.body).toEqual(fixture.answer)
+        expect(Object.keys(res.body)).toEqual(Object.keys(fixture.answer))
+        expect(Object.keys(res.body.musicbrainz.responses)).toEqual(
+          Object.keys(fixture.answer.musicbrainz.responses),
+        )
+        // Nothing outside the plan, and each piece once.
+        expect(mirror.unexpected).toEqual([])
+        for (const key of Object.keys(fixture.answer.musicbrainz.responses)) {
+          expect([key, mirror.calls(key)]).toEqual([key, 1])
+        }
+      })
+    }
+
+    it('answers album-deferred: hits kept, the refused listing deferred with the budget wait', async (): Promise<void> => {
+      const fixture = loadFixture('album-deferred')
+      const path = `${fixture.request.path}?${fixture.request.query}`
+      const listing = releaseGroupRequest('1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03').key
+      // The URL lookup and the release are cached by an earlier lookup whose
+      // listing failed.
+      mirror.answer({ ...fixture.answer.musicbrainz.responses, [listing]: { status: 503 } })
+      await get(path).expect(200)
+      mirror.clearSeen()
+      refuseBudget(37)
+
+      const res = await get(path)
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual(fixture.answer)
+      expect(mirror.seen).toEqual([])
+    })
+  })
+
+  describe('the plan', (): void => {
+    it('looks an artist up by its id alone: a URL sent beside it is not looked up', async (): Promise<void> => {
+      const id = mbid(1)
+      mirror.answer({ [artistRequest(id).key]: ok({ id, name: 'A' }) })
+
+      const res = await get(
+        `/v1/aggregate/artist?mbid=${id.toUpperCase()}&url=https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d`,
+      )
+
+      expect(res.body.musicbrainz).toMatchObject({ id, via: 'mbid' })
+      expect(mirror.seen.map((seen) => seen.key)).toHaveLength(1)
+      expect(mirror.unexpected).toEqual([])
+    })
+
+    it('stops an artist at its id even when the id is unknown', async (): Promise<void> => {
+      const id = mbid(2)
+      mirror.answer({ [artistRequest(id).key]: notFound })
+
+      const res = await get(`/v1/aggregate/artist?mbid=${id}`)
+
+      expect(res.body).toMatchObject({
+        complete: true,
+        musicbrainz: {
+          id: null,
+          via: null,
+          responses: { [artistRequest(id).key]: { status: 404, body: null } },
+        },
+      })
+    })
+
+    it('skips a URL that links several artists and takes the next that links one', async (): Promise<void> => {
+      const first = 'https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d'
+      const second = 'https://www.deezer.com/artist/27'
+      const id = mbid(3)
+      mirror.answer({
+        [urlRequest(first, 'artist').key]: ok(linked('artist', mbid(4), mbid(5))),
+        [urlRequest(second, 'artist').key]: ok(linked('artist', id)),
+        [artistRequest(id).key]: ok({ id, name: 'A' }),
+      })
+
+      const res = await get(`/v1/aggregate/artist?url=${first}&url=${second}`)
+
+      expect(res.body.musicbrainz).toMatchObject({ id, via: 'url' })
+      expect(mirror.unexpected).toEqual([])
+    })
+
+    it('takes the entity id from the body, which names the entity a merged id went into', async (): Promise<void> => {
+      const merged = mbid(6)
+      const target = mbid(7)
+      mirror.answer({ [recordingRequest(merged).key]: ok({ id: target, title: 'T' }) })
+
+      const res = await get(`/v1/aggregate/track?mbid=${merged}`)
+
+      expect(res.body.musicbrainz).toMatchObject({ id: target, via: 'mbid' })
+    })
+
+    it("ranks a barcode's releases as Music Assistant does and fetches the first two", async (): Promise<void> => {
+      const barcode = '00602547924094'
+      const [cd, digital, bootleg] = [mbid(10), mbid(11), mbid(12)]
+      const group = mbid(13)
+      mirror.answer({
+        [barcodeRequest(barcode).key]: ok({
+          count: 3,
+          releases: [
+            { id: cd, status: 'Official', country: 'GB', date: '2001', media: [{ format: 'CD' }] },
+            { id: bootleg, status: 'Bootleg', country: 'XW', media: [{ format: 'Digital Media' }] },
+            {
+              id: digital,
+              status: 'Official',
+              country: 'XW',
+              date: '2002',
+              media: [{ format: 'Digital Media' }],
+            },
+          ],
+        }),
+        [releaseRequest(digital).key]: notFound,
+        [releaseRequest(cd).key]: ok(release(cd, { group })),
+        [releaseGroupRequest(group).key]: ok({ 'release-count': 0, releases: [] }),
+      })
+
+      const res = await get(`/v1/aggregate/album?barcode=${barcode}`)
+
+      expect(res.body.musicbrainz).toMatchObject({ id: cd, via: 'barcode' })
+      expect(mirror.seen.map((seen) => seen.key)).toEqual(
+        [
+          barcodeRequest(barcode).key,
+          releaseRequest(digital).key,
+          releaseRequest(cd).key,
+          releaseGroupRequest(group).key,
+        ].map((key) => key.replace(/ /g, '+')),
+      )
+      expect(mirror.unexpected).toEqual([])
+    })
+
+    it('moves to the next barcode when an answer is truncated', async (): Promise<void> => {
+      const [first, second] = ['00602547924094', '00731454820526']
+      const id = mbid(20)
+      mirror.answer({
+        [barcodeRequest(first).key]: ok({
+          count: 101,
+          releases: [{ id: mbid(21), status: 'Official' }],
+        }),
+        [barcodeRequest(second).key]: ok({ count: 1, releases: [{ id, status: 'Official' }] }),
+        [releaseRequest(id).key]: ok(release(id)),
+      })
+
+      const res = await get(`/v1/aggregate/album?barcode=${first}&barcode=${second}`)
+
+      expect(res.body.musicbrainz).toMatchObject({ id, via: 'barcode' })
+      expect(mirror.unexpected).toEqual([])
+    })
+
+    it('looks the release group up by rgid when nothing names a release', async (): Promise<void> => {
+      const group = mbid(30)
+      const edition = mbid(31)
+      mirror.answer({
+        [releaseGroupRequest(group).key]: ok({
+          'release-count': 1,
+          releases: [
+            {
+              id: edition,
+              status: 'Official',
+              media: [{ format: 'Digital Media' }],
+              relations: [link('https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE')],
+            },
+          ],
+        }),
+      })
+
+      const res = await get(`/v1/aggregate/album?rgid=${group}&services=spotify`)
+
+      expect(res.body).toMatchObject({
+        complete: true,
+        musicbrainz: { id: null, via: null },
+        services: { spotify: { status: 'not_linked' } },
+      })
+      expect(Object.keys(res.body.musicbrainz.responses)).toEqual([releaseGroupRequest(group).key])
+    })
+
+    it('fetches the first two recordings of the first ISRC that names any, and stops there', async (): Promise<void> => {
+      const [empty, named, later] = ['GBAYE1900001', 'GBAYE1900002', 'GBAYE1900003']
+      const [a, b, c] = [mbid(40), mbid(41), mbid(42)]
+      mirror.answer({
+        [isrcRequest(empty).key]: notFound,
+        [isrcRequest(named).key]: ok({
+          isrc: named,
+          recordings: [{ id: a }, { id: b }, { id: c }],
+        }),
+        [recordingRequest(a).key]: notFound,
+        [recordingRequest(b).key]: ok({ id: b, title: 'B' }),
+      })
+
+      const res = await get(
+        `/v1/aggregate/track?isrc=${empty}&isrc=${named.toLowerCase()}&isrc=${later}`,
+      )
+
+      expect(res.body.musicbrainz).toMatchObject({ id: b, via: 'isrc' })
+      expect(mirror.unexpected).toEqual([])
+      expect(mirror.calls(isrcRequest(later).key)).toBe(0)
+    })
+
+    it('sends each piece as Music Assistant does, under the key a plain request would have', async (): Promise<void> => {
+      const id = mbid(50)
+      mirror.answer({ [artistRequest(id).key]: ok({ id }) })
+
+      await get(`/v1/aggregate/artist?mbid=${id}`).expect(200)
+
+      const [seen] = mirror.seen
+      expect(seen.url.pathname).toBe(`/ws/2/artist/${id}`)
+      expect(seen.url.search).toBe('?fmt=json&inc=aliases+tags+genres+url-rels')
+      expect(Object.keys(seen.headers).map((name) => name.toLowerCase())).not.toContain('accept')
+      const { key } = app.get(CacheKeyService).build({
+        provider: 'musicbrainz',
+        method: 'GET',
+        path: `ws/2/artist/${id}`,
+        query: canonicalQueryOrder('inc=aliases+tags+genres+url-rels&fmt=json'),
+        ignoreParams: [],
+      })
+      expect(await redis.exists(key)).toBe(1)
+    })
+  })
+
+  describe('albums and their release group', (): void => {
+    it('carries one page of the release group, and a group past the page links nothing', async (): Promise<void> => {
+      const id = mbid(60)
+      const group = mbid(61)
+      const edition = {
+        id: mbid(62),
+        status: 'Official',
+        media: [{ format: 'Digital Media' }],
+        relations: [link('https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE')],
+      }
+      mirror.answer({
+        [releaseRequest(id).key]: ok(release(id, { group })),
+        [releaseGroupRequest(group).key]: ok({ 'release-count': 150, releases: [edition] }),
+      })
+
+      const res = await get(`/v1/aggregate/album?mbid=${id}&services=spotify`)
+
+      expect(res.body.complete).toBe(true)
+      expect(res.body.musicbrainz.responses[releaseGroupRequest(group).key]).toEqual(
+        ok({ 'release-count': 150, releases: [edition] }),
+      )
+      expect(res.body.services).toEqual({ spotify: { status: 'not_linked' } })
+      // No second page.
+      expect(mirror.unexpected).toEqual([])
+      expect(mirror.seen).toHaveLength(2)
+    })
+
+    it("lists the group of the release's own body, not the rgid sent", async (): Promise<void> => {
+      const id = mbid(63)
+      const group = mbid(64)
+      mirror.answer({
+        [releaseRequest(id).key]: ok(release(id, { group })),
+        [releaseGroupRequest(group).key]: ok({ 'release-count': 0, releases: [] }),
+      })
+
+      await get(`/v1/aggregate/album?mbid=${id}&rgid=${mbid(65)}`).expect(200)
+
+      expect(mirror.unexpected).toEqual([])
+    })
+  })
+
+  describe('deferred pieces', (): void => {
+    it('answers complete: false when a piece fails, and walks the rest from the cache only', async (): Promise<void> => {
+      const id = mbid(70)
+      const url = 'https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE'
+      mirror.answer({ [releaseRequest(id).key]: { status: 503 } })
+
+      const res = await get(`/v1/aggregate/album?mbid=${id}&url=${url}&services=spotify,tidal`)
+
+      expect(res.body).toEqual({
+        version: 1,
+        kind: 'album',
+        complete: false,
+        retry_after: null,
+        musicbrainz: { id: null, via: null, responses: {} },
+        services: {
+          spotify: { status: 'evidence', id: '6i6folBtxKV28WX3msQ4FE' },
+          tidal: { status: 'deferred' },
+        },
+      })
+      // The URL lookup was a miss after the deferral, so it was not fetched.
+      expect(mirror.seen).toHaveLength(1)
+    })
+
+    it('still uses a cached answer after a deferral, without naming an entity', async (): Promise<void> => {
+      const id = mbid(71)
+      const url = 'https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE'
+      const found = mbid(72)
+      mirror.answer({
+        [urlRequest(url, 'release').key]: ok(linked('release', found)),
+        [releaseRequest(found).key]: ok(release(found)),
+      })
+      await get(`/v1/aggregate/album?url=${url}`).expect(200)
+      mirror.also({ [releaseRequest(id).key]: { status: 503 } })
+
+      const res = await get(`/v1/aggregate/album?mbid=${id}&url=${url}`)
+
+      expect(res.body.complete).toBe(false)
+      expect(res.body.musicbrainz.id).toBeNull()
+      expect(Object.keys(res.body.musicbrainz.responses)).toEqual([
+        urlRequest(url, 'release').key,
+        releaseRequest(found).key,
+      ])
+    })
+
+    it('defers a piece the mirror rate-limits, and admits no miss while it cools down', async (): Promise<void> => {
+      const [a, b] = [mbid(80), mbid(81)]
+      mirror.answer({
+        [recordingRequest(a).key]: { status: 429, headers: { 'retry-after': '30' } },
+        [recordingRequest(b).key]: ok({ id: b }),
+      })
+
+      const first = await get(`/v1/aggregate/track?mbid=${a}`)
+      const second = await get(`/v1/aggregate/track?mbid=${b}`)
+
+      expect(first.body.complete).toBe(false)
+      expect(second.body).toMatchObject({
+        complete: false,
+        musicbrainz: { id: null, responses: {} },
+      })
+      expect(mirror.calls(recordingRequest(b).key)).toBe(0)
+      expect(snapshot().fleet.refused.musicbrainz.interactive).toBeGreaterThan(0)
+    })
+
+    it('serves a stale copy while the mirror cools down', async (): Promise<void> => {
+      const [a, b] = [mbid(82), mbid(83)]
+      mirror.answer({ [recordingRequest(b).key]: ok({ id: b, title: 'old' }) })
+      await get(`/v1/aggregate/track?mbid=${b}`).expect(200)
+      clock += 8 * DAY
+      mirror.answer({
+        [recordingRequest(a).key]: { status: 429, headers: { 'retry-after': '30' } },
+      })
+      await get(`/v1/aggregate/track?mbid=${a}`).expect(200)
+
+      const res = await get(`/v1/aggregate/track?mbid=${b}`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id: b, via: 'mbid' } })
+      expect(mirror.calls(recordingRequest(b).key)).toBe(1)
+    })
+  })
+
+  describe('the fleet cap', (): void => {
+    it('keeps part of the cap for users: background work stops at its share', async (): Promise<void> => {
+      setFleetCap(3, 2)
+      const ids = [mbid(90), mbid(91), mbid(92), mbid(93)]
+      mirror.answer(Object.fromEntries(ids.map((id) => [recordingRequest(id).key, ok({ id })])))
+      const before = snapshot().fleet.refused.musicbrainz?.background ?? 0
+
+      const background = []
+      for (const id of ids.slice(0, 3)) {
+        background.push((await get(`/v1/aggregate/track?mbid=${id}&priority=low`)).body)
+      }
+      const user = (await get(`/v1/aggregate/track?mbid=${ids[2]}`)).body
+      const overCap = (await get(`/v1/aggregate/track?mbid=${ids[3]}`)).body
+
+      expect(background.map((answer) => answer.complete)).toEqual([true, true, false])
+      expect(background[2].retry_after).toBeNull()
+      expect(user).toMatchObject({ complete: true, musicbrainz: { id: ids[2] } })
+      expect(overCap.complete).toBe(false)
+      expect(snapshot().fleet.refused.musicbrainz.background).toBe(before + 1)
+    })
+
+    it('hands the point back when the budget refuses the miss', async (): Promise<void> => {
+      setFleetCap(1, 1)
+      const id = mbid(94)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      refuseBudget(12, 1)
+
+      const refused = await get(`/v1/aggregate/track?mbid=${id}`)
+      const next = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(refused.body).toMatchObject({ complete: false, retry_after: 12 })
+      expect(next.body).toMatchObject({ complete: true, retry_after: null })
+    })
+  })
+
+  describe('the per-aggregate cap', (): void => {
+    it('reads 12 points from the configuration, which the largest plan fits', async (): Promise<void> => {
+      expect(aggregates.maxPoints).toBe(12)
+      // The longest album walk: every step falls through to the next.
+      const urls = [
+        'https://www.deezer.com/album/1',
+        'https://www.deezer.com/album/2',
+        'https://www.deezer.com/album/3',
+      ]
+      const barcodes = ['00602547924094', '00731454820526', '00888072000000']
+      const [found, a, b, group] = [mbid(101), mbid(102), mbid(103), mbid(104)]
+      mirror.answer({
+        [releaseRequest(mbid(100)).key]: notFound,
+        [urlRequest(urls[0], 'release').key]: notFound,
+        [urlRequest(urls[1], 'release').key]: notFound,
+        [urlRequest(urls[2], 'release').key]: ok(linked('release', found)),
+        [releaseRequest(found).key]: notFound,
+        [barcodeRequest(barcodes[0]).key]: ok({ count: 0, releases: [] }),
+        [barcodeRequest(barcodes[1]).key]: notFound,
+        [barcodeRequest(barcodes[2]).key]: ok({ count: 2, releases: [{ id: a }, { id: b }] }),
+        [releaseRequest(a).key]: notFound,
+        [releaseRequest(b).key]: notFound,
+        [releaseGroupRequest(group).key]: ok({ 'release-count': 0, releases: [] }),
+      })
+
+      const res = await get(
+        `/v1/aggregate/album?mbid=${mbid(100)}&rgid=${group}` +
+          urls.map((url) => `&url=${url}`).join('') +
+          barcodes.map((barcode) => `&barcode=${barcode}`).join(''),
+      )
+
+      expect(res.body.complete).toBe(true)
+      expect(Object.keys(res.body.musicbrainz.responses)).toHaveLength(11)
+      expect(mirror.unexpected).toEqual([])
+    })
+
+    it('walks the rest of the plan from the cache only once the cap is spent', async (): Promise<void> => {
+      aggregates.maxPoints = 2
+      const urls = ['https://www.deezer.com/album/1', 'https://www.deezer.com/album/2']
+      mirror.answer({
+        [releaseRequest(mbid(110)).key]: notFound,
+        [urlRequest(urls[0], 'release').key]: notFound,
+        [urlRequest(urls[1], 'release').key]: notFound,
+      })
+
+      const res = await get(`/v1/aggregate/album?mbid=${mbid(110)}&url=${urls[0]}&url=${urls[1]}`)
+
+      expect(res.body.complete).toBe(false)
+      expect(res.body.retry_after).toBeNull()
+      expect(mirror.seen).toHaveLength(2)
+    })
+  })
+
+  describe('the deadline', (): void => {
+    it('reads 5 seconds from the configuration', (): void => {
+      expect(aggregates.deadlineMs).toBe(5000)
+    })
+
+    it('answers with what it has at the deadline, and the piece in flight is stored for the next caller', async (): Promise<void> => {
+      aggregates.deadlineMs = 100
+      const id = mbid(120)
+      mirror.answer({ [recordingRequest(id).key]: { ...ok({ id }), delayMs: 400 } })
+
+      const started = Date.now()
+      const late = await get(`/v1/aggregate/track?mbid=${id}`)
+      const tookMs = Date.now() - started
+      await storedEntries(1)
+      const next = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(late.body).toMatchObject({ complete: false, musicbrainz: { id: null, responses: {} } })
+      expect(tookMs).toBeLessThan(400)
+      expect(next.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+  })
+
+  describe('refresh=1', (): void => {
+    const id = mbid(130)
+    const path = `/v1/aggregate/track?mbid=${id}`
+
+    it('fetches every piece again, once an hour per client and item', async (): Promise<void> => {
+      const token = newToken()
+      mirror.answer({ [recordingRequest(id).key]: ok({ id, title: 'old' }) })
+      await get(path, token).expect(200)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id, title: 'new' }) })
+
+      const cached = await get(path, token)
+      const refreshed = await get(`${path}&refresh=1`, token)
+      const again = await get(`${path}&refresh=1&priority=low`, token)
+      const otherClient = await get(`${path}&refresh=1`)
+
+      const titleOf = (res: request.Response): string =>
+        res.body.musicbrainz.responses[recordingRequest(id).key].body.title
+      expect(titleOf(cached)).toBe('old')
+      expect(titleOf(refreshed)).toBe('new')
+      expect(titleOf(again)).toBe('new')
+      expect(mirror.calls(recordingRequest(id).key)).toBe(3)
+      expect(otherClient.body.complete).toBe(true)
+    })
+
+    it('keeps the cached answer when the refresh fails', async (): Promise<void> => {
+      mirror.answer({ [recordingRequest(id).key]: ok({ id, title: 'old' }) })
+      await get(path).expect(200)
+      mirror.answer({ [recordingRequest(id).key]: { status: 503 } })
+
+      const res = await get(`${path}&refresh=1`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(2)
+    })
+
+    it('is a normal request while the state store cannot answer', async (): Promise<void> => {
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(path).expect(200)
+      replace(stateRedis, 'set', (async (): Promise<never> => {
+        throw new Error('connection refused')
+      }) as unknown as typeof stateRedis.set)
+
+      const res = await get(`${path}&refresh=1`)
+
+      expect(res.body.complete).toBe(true)
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+  })
+
+  describe('refusals', (): void => {
+    it('answers the shared 404 for /v1/musicbrainz/..., byte for byte as for an unknown provider', async (): Promise<void> => {
+      const unknown = await get('/v1/nonexistent/ws/2/artist/x')
+      const mirrorRoute = await get(`/v1/musicbrainz/ws/2/artist/${mbid(140)}?inc=aliases`)
+      const head = await request(app.getHttpServer() as Parameters<typeof request>[0])
+        .head(`/v1/musicbrainz/ws/2/artist/${mbid(140)}`)
+        .set('Authorization', bearer(newToken()))
+
+      expect(mirrorRoute.status).toBe(404)
+      expect(mirrorRoute.text).toBe(unknown.text)
+      expect(head.status).toBe(404)
+      expect(mirror.seen).toEqual([])
+    })
+
+    it('answers the shared 404 for another kind', async (): Promise<void> => {
+      const unknown = await get('/v1/nonexistent/x')
+
+      for (const path of [
+        `/v1/aggregate/label?mbid=${mbid(141)}`,
+        `/v1/aggregate/Album?mbid=${mbid(141)}`,
+        `/v1/aggregate/album/x?mbid=${mbid(141)}`,
+      ]) {
+        const res = await get(path)
+        expect([path, res.status, res.text]).toEqual([path, 404, unknown.text])
+      }
+    })
+
+    it('answers 400 naming the parameter, never its value', async (): Promise<void> => {
+      const res = await get('/v1/aggregate/track?isrc=NOT-AN-ISRC-AT-ALL')
+
+      expect(res.status).toBe(400)
+      expect(res.body.message).toContain("'isrc'")
+      expect(res.text).not.toContain('NOT-AN-ISRC')
+      expect(mirror.seen).toEqual([])
+    })
+
+    it('needs the proxy token', async (): Promise<void> => {
+      const res = await request(app.getHttpServer() as Parameters<typeof request>[0]).get(
+        `/v1/aggregate/artist?mbid=${mbid(142)}`,
+      )
+
+      expect(res.status).toBe(401)
+    })
+  })
+
+  it('counts aggregates by kind and completeness', async (): Promise<void> => {
+    const id = mbid(150)
+    mirror.answer({ [artistRequest(id).key]: ok({ id }) })
+    const before = snapshot().aggregate.total.artist?.complete ?? 0
+
+    await get(`/v1/aggregate/artist?mbid=${id}`).expect(200)
+
+    expect(snapshot().aggregate.total.artist.complete).toBe(before + 1)
+  })
+})

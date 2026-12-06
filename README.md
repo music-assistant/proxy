@@ -41,6 +41,7 @@ Routes:
 | --- | --- | --- |
 | `POST /register` | public | Register a client key (RFC 7591) |
 | `POST /token` | public | Exchange a signed assertion for a proxy token |
+| `GET /v1/aggregate/{artist\|album\|track}?<evidence>` | proxy token | One item's MusicBrainz answers, in Music Assistant's lookup order ([INTERFACE.md](docs/INTERFACE.md#4-look-an-item-up-get-v1aggregatekind)) |
 | `GET`/`HEAD /v1/<provider>/<upstream-path>?<query>` | proxy token | The proxy |
 | `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, `/__exception__`, `/metrics` | public | Operations; nginx denies them on the public edge |
 | `/api` | public | Swagger UI, in development or with `SWAGGER_ENABLED=true` |
@@ -49,7 +50,7 @@ Every route is behind the token guard unless it is marked public; there is no sw
 
 ## Provider Allowlist (v1)
 
-> MusicBrainz is intentionally **excluded** - OHF runs its own dedicated mirror.
+> MusicBrainz is not on this route. The OHF mirror is the internal provider `musicbrainz` (`/ws/2/` only, 7 days fresh, miss cost 1): only `GET /v1/aggregate/{kind}` reaches it, and `/v1/musicbrainz/...` answers `404` like an unknown provider. The aggregate's misses are capped for the whole deployment (100 a minute, 70 of them for background work, by default).
 
 | Provider key   | Upstream base URL                   | Default TTL | Miss cost | Injected key            |
 | -------------- | ----------------------------------- | ----------- | --------- | ----------------------- |
@@ -148,6 +149,7 @@ All configuration is provided via environment variables. [`.env.example`](.env.e
 - **Stores:** `REDIS_URL` (cache), `STATE_REDIS_URL` (state, a separate `noeviction` instance), `DATABASE_URL`, `DATABASE_REPLICA_URL`, `MIGRATE_DATABASE_URL` (read only by `dist/migrate.js`).
 - **Authentication:** `AUTH_ISSUER`, `AUTH_SIGNING_JWK` (required), `AUTH_VERIFICATION_JWKS` (rotation), `AUTH_TOKEN_TTL_SECONDS`, `IP_HASH_SALT` (required), `TRUST_PROXY`, and the per-address limits `REGISTER_LIMIT_PER_HOUR`, `REGISTER_LIMIT_PER_DAY`, `REGISTER_BLOCK_SECONDS`, `TOKEN_LIMIT_PER_HOUR`.
 - **Budget:** `BUDGET_POINTS_PER_MINUTE`, `BUDGET_BURST_POINTS`, `BUDGET_BURST_WINDOW_SECONDS`, `BUDGET_BLOCK_SECONDS`.
+- **Aggregate and MusicBrainz:** `AGGREGATE_MAX_POINTS` (12), `AGGREGATE_DEADLINE_MS` (5000), `MUSICBRAINZ_BASE_URL` (the OHF mirror when unset), the fleet cap `MUSICBRAINZ_FLEET_MISSES_PER_MINUTE` (100) and `MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE` (70), and `WORKERS_PER_NODE` (4), which divides the cap per worker while the state Valkey is down.
 - **Outbound:** User-Agent, timeout, download and storage caps.
 - **Provider credentials,** in three groups: six injected into upstream requests, four used only to mint the proxy's own Spotify and Tidal app tokens, and seven held but never sent anywhere. All are optional; leaving an injected or minting one unset takes that provider out of service (`404`). `TIDAL_PLAYLISTS_ENABLED=false` removes Tidal playlists. The Tidal minting pair may be the same client as MA's device-login pair.
 - **TTL overrides:** `TTL_FLOOR_<KEY>` sets a provider's default policy row.

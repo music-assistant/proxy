@@ -157,6 +157,7 @@ export function withDefaultTtl(policies: PolicyTable, ttlSec: number): PolicyTab
  * - applies TTL_FLOOR_<UPPER> to the TTL of the default (last) policy row only,
  *   so one variable cannot flatten the per-path rows
  * - adds Tidal's playlist path and row while TIDAL_PLAYLISTS_ENABLED is on
+ * - points MusicBrainz at MUSICBRAINZ_BASE_URL when it is set
  * - fails closed when a declared credential has no configured secret
  *
  * The resolved provider carries no secret values. The proxy reads them from
@@ -167,6 +168,8 @@ export function withDefaultTtl(policies: PolicyTable, ttlSec: number): PolicyTab
 export class ProviderConfigService {
   /** Tidal with its playlist surface, built once on first use. */
   private tidalWithPlaylists: ProviderDefinition | undefined
+  /** MusicBrainz on the configured base URL, built once on first use. */
+  private musicbrainz: ProviderDefinition | undefined
 
   constructor(
     private readonly configService: ConfigService,
@@ -194,14 +197,7 @@ export class ProviderConfigService {
       return undefined
     }
 
-    // Tidal playlists are on the allowlist unless the deployment switches them
-    // off (the schema defaults the switch to on); off, the path is refused like
-    // any other.
-    const definition =
-      key === 'tidal' && this.configService.get<string>('TIDAL_PLAYLISTS_ENABLED') === 'true'
-        ? (this.tidalWithPlaylists ??= withTidalPlaylists(PROVIDERS.tidal))
-        : PROVIDERS[key]
-
+    const definition = this.definitionOf(key)
     const ttlOverride = this.configService.get<string>(`TTL_FLOOR_${key.toUpperCase()}`)
     if (ttlOverride === undefined || ttlOverride === '') {
       return definition
@@ -237,5 +233,27 @@ export class ProviderConfigService {
    */
   private hasAllCredentials(key: ProviderKey): boolean {
     return credentialsConfigured(PROVIDERS[key].credentials, (name) => this.secrets.has(name))
+  }
+
+  /**
+   * The registry entry with the deployment's switches applied: Tidal's playlist
+   * surface and the MusicBrainz mirror's base URL.
+   * @param key - The provider key.
+   * @returns The definition, before any TTL override.
+   */
+  private definitionOf(key: ProviderKey): ProviderDefinition {
+    // Tidal playlists are on the allowlist unless the deployment switches them
+    // off (the schema defaults the switch to on); off, the path is refused like
+    // any other.
+    if (key === 'tidal' && this.configService.get<string>('TIDAL_PLAYLISTS_ENABLED') === 'true') {
+      return (this.tidalWithPlaylists ??= withTidalPlaylists(PROVIDERS.tidal))
+    }
+    if (key === 'musicbrainz') {
+      const baseUrl = this.configService.get<string>('MUSICBRAINZ_BASE_URL')
+      if (baseUrl !== undefined && baseUrl !== '') {
+        return (this.musicbrainz ??= { ...PROVIDERS.musicbrainz, baseUrl })
+      }
+    }
+    return PROVIDERS[key]
   }
 }

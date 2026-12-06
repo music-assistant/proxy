@@ -1,8 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
-import type { RateLimiterRes } from 'rate-limiter-flexible'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
-import { errorClass, isProgrammingError } from '../shared/limiter-errors.js'
+import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-errors.js'
 import { BudgetExhaustedException } from './budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
@@ -12,22 +11,6 @@ import { rampMultiplier } from './reputation-ramp.js'
  * kept as the reference value for the budget specs.
  */
 export const DEFAULT_MISS_COST = 2
-
-/**
- * Reads a limiter rejection as a "limit reached" answer (a RateLimiterRes,
- * which carries `msBeforeNext`) rather than an error. Duck-typed: the class
- * can come from another module instance, where `instanceof` fails.
- * @param value - A rejection.
- * @returns True for a limit-reached answer, false for an error.
- */
-function isLimiterRes(value: unknown): value is RateLimiterRes {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !(value instanceof Error) &&
-    typeof (value as { msBeforeNext?: unknown }).msBeforeNext === 'number'
-  )
-}
 
 /**
  * How far the sustained window may end before the burst block without being

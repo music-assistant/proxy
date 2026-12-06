@@ -13,6 +13,11 @@ import {
   buildMemoryBudgetLimiters,
   readBudgetSettings,
 } from '../src/budget/budget-limiters.js'
+import {
+  buildMemoryFleetLimiters,
+  FLEET_LIMITERS,
+  readFleetCapSettings,
+} from '../src/budget/fleet-cap.js'
 import { InMemoryRegistrationsRepository } from '../src/db/in-memory-registrations.repository.js'
 import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
@@ -116,6 +121,12 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
       .useFactory({
         factory: (configService: ConfigService) =>
           buildMemoryBudgetLimiters(readBudgetSettings(configService)),
+        inject: [ConfigService],
+      })
+      .overrideProvider(FLEET_LIMITERS)
+      .useFactory({
+        factory: (configService: ConfigService) =>
+          buildMemoryFleetLimiters(readFleetCapSettings(configService)),
         inject: [ConfigService],
       }),
   ).compile()
