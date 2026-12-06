@@ -37,13 +37,13 @@ More: the full design in [docs/DESIGN.md](docs/DESIGN.md) and the C4 model in [d
 
 Routes:
 
-| Route | Auth | Purpose |
-| --- | --- | --- |
-| `POST /register` | public | Register a client key (RFC 7591) |
-| `POST /token` | public | Exchange a signed assertion for a proxy token |
-| `GET`/`HEAD /v1/<provider>/<upstream-path>?<query>` | proxy token | The proxy |
-| `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, `/__exception__`, `/metrics` | public | Operations; nginx denies them on the public edge |
-| `/api` | public | Swagger UI, in development or with `SWAGGER_ENABLED=true` |
+| Route                                                                              | Auth        | Purpose                                                   |
+| ---------------------------------------------------------------------------------- | ----------- | --------------------------------------------------------- |
+| `POST /register`                                                                   | public      | Register a client key (RFC 7591)                          |
+| `POST /token`                                                                      | public      | Exchange a signed assertion for a proxy token             |
+| `GET`/`HEAD /v1/<provider>/<upstream-path>?<query>`                                | proxy token | The proxy                                                 |
+| `/__heartbeat__`, `/__lbheartbeat__`, `/__version__`, `/__exception__`, `/metrics` | public      | Operations; nginx denies them on the public edge          |
+| `/api`                                                                             | public      | Swagger UI, in development or with `SWAGGER_ENABLED=true` |
 
 Every route is behind the token guard unless it is marked public; there is no switch that turns it off. `/__version__` reports the version from `package.json` and the commit from `GIT_COMMIT`; stamp that variable at build or deploy time or it reports `dev`. Default port: `3002`.
 
@@ -51,25 +51,25 @@ Every route is behind the token guard unless it is marked public; there is no sw
 
 > MusicBrainz is intentionally **excluded** - OHF runs its own dedicated mirror.
 
-| Provider key   | Upstream base URL                   | Default TTL | Miss cost | Injected key            |
-| -------------- | ----------------------------------- | ----------- | --------- | ----------------------- |
-| `theaudiodb`   | https://www.theaudiodb.com          | 30d         | 3         | `X-API-KEY` header      |
-| `fanarttv`     | https://webservice.fanart.tv        | 30d         | 1         | `api_key` query         |
-| `lrclib`       | https://lrclib.net                  | 14d         | 1         | none                    |
-| `tunein`       | https://opml.radiotime.com          | 1h          | 1         | none                    |
-| `radioparadise`| https://api.radioparadise.com       | 7d          | 1         | none                    |
-| `itunes`       | https://itunes.apple.com            | 30d         | 1         | none                    |
-| `archive`      | https://archive.org                 | 7d          | 1         | none                    |
-| `phishin`      | https://phish.in                    | 7d          | 1         | none                    |
-| `radiobrowser` | https://all.api.radio-browser.info  | 1d          | 1         | none                    |
-| `applemusic`   | https://api.music.apple.com         | 24h         | 2         | `Authorization: Bearer` |
-| `lastfm`       | https://ws.audioscrobbler.com       | 7d          | 5         | `api_key` query         |
-| `acoustid`     | https://api.acoustid.org            | 90d         | 5         | `client` query          |
-| `qobuz`        | https://www.qobuz.com               | 30d         | 1         | `X-App-Id` header       |
-| `spotify`      | https://api.spotify.com             | 6h          | 2         | minted app token        |
-| `tidal`        | https://openapi.tidal.com           | 24h         | 2         | minted app token        |
+| Provider key    | Upstream base URL                  | Default TTL | Miss cost | Injected key            |
+| --------------- | ---------------------------------- | ----------- | --------- | ----------------------- |
+| `theaudiodb`    | https://www.theaudiodb.com         | 30d         | 3         | `X-API-KEY` header      |
+| `fanarttv`      | https://webservice.fanart.tv       | 30d         | 1         | `api_key` query         |
+| `lrclib`        | https://lrclib.net                 | 14d         | 1         | none                    |
+| `tunein`        | https://opml.radiotime.com         | 1h          | 1         | none                    |
+| `radioparadise` | https://api.radioparadise.com      | 7d          | 1         | none                    |
+| `itunes`        | https://itunes.apple.com           | 30d         | 1         | none                    |
+| `archive`       | https://archive.org                | 7d          | 1         | none                    |
+| `phishin`       | https://phish.in                   | 7d          | 1         | none                    |
+| `radiobrowser`  | https://all.api.radio-browser.info | 1d          | 1         | none                    |
+| `applemusic`    | https://api.music.apple.com        | 24h         | 2         | `Authorization: Bearer` |
+| `lastfm`        | https://ws.audioscrobbler.com      | 7d          | 5         | `api_key` query         |
+| `acoustid`      | https://api.acoustid.org           | 90d         | 5         | `client` query          |
+| `qobuz`         | https://www.qobuz.com              | 30d         | 1         | `X-App-Id` header       |
+| `spotify`       | https://api.spotify.com            | 6h          | 2         | minted app token        |
+| `tidal`         | https://openapi.tidal.com          | 24h         | 2         | minted app token        |
 
-"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, item details, playlists) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
+"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, item details, playlists, Radio Paradise now-playing at 30 seconds) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
 
 Injected keys are shared **app-level** keys, never per-user credentials. Eight of the fifteen providers are credentialed; the other seven are anonymous. `spotify` and `tidal` carry a bearer token the proxy mints for itself with the OAuth client-credentials grant (`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`, `TIDAL_APP_CLIENT_ID`/`TIDAL_APP_CLIENT_SECRET`), never a user's token. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
 
@@ -82,16 +82,20 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 - `acoustid`: `/v2/lookup` only
 - `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
 - `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
-- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; plus `/v2/playlists/` unless `TIDAL_PLAYLISTS_ENABLED=false` (a live check on 2026-11-14 showed that an app token reads public playlists and their items)
+- `tidal`: `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults` and `/v2/searchSuggestions` only; plus `/v2/playlists` (the collection and single playlists) unless `TIDAL_PLAYLISTS_ENABLED=false` (a live check on 2026-11-14 showed that an app token reads public playlists and their items)
+
+The anonymous `radiobrowser` provider is limited too: it serves the directory (`/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats` and `/json/tags`) only, never the click counter `/json/url/`, which counts each caller's address once a day.
+
+Two anonymous providers are limited too, because their hosts also serve audio files and the proxy never fetches or stores audio: `archive` serves `/advancedsearch.php` and `/metadata/` only, and `phishin` serves `/api/v2/` only.
 
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
 ### Operational caveats
 
 - **`qobuz` does not currently work.** Catalog reads answer `401 "User authentication is required"` upstream: the `X-App-Id` app credential is not enough, and Qobuz wants a per-user token the proxy does not hold. Because upstream `401`s from a credentialed provider are never relayed, every `qobuz` request comes back as a proxy-owned `502`. Do not route traffic to it.
-- **Six providers override the upstream's cache directives.** `applemusic`, `phishin`, `archive` and `radioparadise` send `private`, `no-store` or `no-cache` on every response, and `spotify` and `tidal` answer one app token identically for every caller. Their policy rows are `fixed`, so their responses are stored for the row's TTL anyway (Apple Music catalog: 24 hours; search: 6 hours). Every other provider still honours the upstream's directives. See "TTL Policy" in [docs/DESIGN.md](docs/DESIGN.md).
+- **Six providers override the upstream's cache directives.** `applemusic`, `phishin`, `archive` and `radioparadise` send `private`, `no-store` or `no-cache` on every response, and `spotify` and `tidal` answer one app token identically for every caller. Their policy rows are `fixed`, so their responses are stored for the row's TTL anyway (Apple Music catalog: 24 hours; search: 6 hours; Radio Paradise now-playing: 30 seconds). Every other provider still honours the upstream's directives. See "TTL Policy" in [docs/DESIGN.md](docs/DESIGN.md).
 - **`TTL_FLOOR_<KEY>` sets a provider's default policy row only.** Remove `TTL_FLOOR_APPLEMUSIC` and `TTL_FLOOR_ACOUSTID` from an existing `.env`: the old 30-day values would override Apple Music's 24-hour and AcoustID's 90-day default rows.
-- **Expired entries are served on upstream failure.** An entry past its freshness is kept for its row's stale window (7 days, 1 hour for search rows) and answered with `X-Cache: STALE` when the upstream fails, rate-limits, or the caller's budget is exhausted. The proxy sends its own `Cache-Control` and `Age`, never the upstream's.
+- **Expired entries are served on upstream failure.** An entry past its freshness is kept for its row's stale window (7 days, 1 hour for search rows, none for Radio Paradise now-playing) and answered with `X-Cache: STALE` when the upstream fails, rate-limits, or the caller's budget is exhausted. The proxy sends its own `Cache-Control` and `Age`, never the upstream's.
 - **The Apple Music token expires and is not renewed.** `APPLE_MUSIC_TOKEN` is a developer JWT valid for at most six months. The proxy warns at boot inside its last 30 days and logs an error once it has expired, `/metrics` reports `credentials.appleMusicTokenDaysToExpiry`, and `__heartbeat__` reports `appleMusicToken`. Mint a new one before it runs out: after that every `applemusic` miss is a `502`.
 - **TheAudioDB v1 is not usable through the proxy.** v1 spells the API key as a path segment (`/api/v1/json/<key>/...`), and the proxy refuses any caller-supplied credential, including that one, with a `400`. It has its own TheAudioDB key and sends it as the v2 `X-API-KEY` header, so use `/api/v2/` endpoints. See "TheAudioDB v1 is refused" in [docs/DESIGN.md](docs/DESIGN.md).
 - **`Range` requests are never cached.** Anonymous providers forward them straight through, uncached; the eight credentialed providers refuse them with the same `404` as an unknown provider, so the refusal does not reveal which keys this deployment holds. Look for the `bypassRefused` counter in `/metrics` rather than for a distinct status.
@@ -163,7 +167,7 @@ Error reporting is off unless `SENTRY_DSN` is set. It can be set in `.env`.
 - All configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key. Minted tokens are never stored.
 - A request that carries credential material of its own is refused with `400`: a provider or user bearer token, a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
 - An unknown provider, an unconfigured one and a path outside an allowlist all answer the same `404`, byte for byte.
-- For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and `Retry-After` is dropped from `429`, so callers cannot use the proxy to probe the state of a shared key.
+- For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and the `Retry-After` of a `429` is rounded up to the next of 5, 15, 30, 60, 120 or 300 seconds (enough to back off by, too coarse to read the shared key's quota from), so callers cannot use the proxy to probe the state of a shared key.
 - Upstream downloads are hard-capped by `MAX_FETCH_BYTES` (default 100 MiB) each and by `MAX_DOWNLOADING_BYTES` (default 512 MiB) for all downloads in progress in one worker; `MAX_CACHEABLE_BYTES` separately caps what gets stored.
 - Redirects are followed by the proxy itself: injected credentials are not sent past the provider's own origin, and a redirect to an internal address or from `https` to `http` is refused.
 - Run the cache Valkey with a memory bound and eviction (`maxmemory` + `allkeys-lfu`, see `docker-compose.yml`), since cache keys derive from client-controlled URLs. Run the state Valkey with `noeviction`: evicting a budget or a replay id would quietly lift a limit.
@@ -175,14 +179,14 @@ Procedures for a Postgres or state Valkey outage, revoking a client, rotating th
 
 Run `mise run` to see all tasks. The ones used most:
 
-| Task | What it does |
-| --- | --- |
-| `mise setup` | Install tools and dependencies, create `.env` |
-| `mise dev` | Run the app in watch mode |
-| `mise migrate` | Build, then apply pending database migrations (`node dist/migrate.js`) |
-| `mise test` | Default test suite (no external services) |
-| `mise run test:real` | Specs against real Postgres and Valkey (start them with compose first) |
-| `mise ci` | Lint, typecheck, test, build. CI runs the same, plus a dependency audit and the real-services suite (`mise run test:real`) |
+| Task                 | What it does                                                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `mise setup`         | Install tools and dependencies, create `.env`                                                                              |
+| `mise dev`           | Run the app in watch mode                                                                                                  |
+| `mise migrate`       | Build, then apply pending database migrations (`node dist/migrate.js`)                                                     |
+| `mise test`          | Default test suite (no external services)                                                                                  |
+| `mise run test:real` | Specs against real Postgres and Valkey (start them with compose first)                                                     |
+| `mise ci`            | Lint, typecheck, test, build. CI runs the same, plus a dependency audit and the real-services suite (`mise run test:real`) |
 
 ## Contributing
 

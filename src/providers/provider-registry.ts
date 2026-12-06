@@ -36,13 +36,19 @@ const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|image
  */
 const APPLE_WITHOUT_VIEWS = (q: URLSearchParams): boolean => !q.has('views')
 
-/** The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on. */
-export const TIDAL_PLAYLIST_PREFIX = '/v2/playlists/'
+/**
+ * The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on:
+ * the collection (`/v2/playlists?filter[id]=`) and everything below it, matched
+ * at a segment boundary like the other Tidal prefixes.
+ */
+export const TIDAL_PLAYLIST_PREFIX = '/v2/playlists'
 
 /** The policy row for Tidal playlists, added with the prefix above. */
 export const TIDAL_PLAYLIST_ROW: PolicyRow = {
   id: 'tidal.playlist',
-  match: { pathPrefix: TIDAL_PLAYLIST_PREFIX },
+  // A pattern rather than the prefix: a row's prefix is a plain prefix and
+  // would also match `/v2/playlistsX`.
+  match: { pathPattern: /^\/v2\/playlists(?:\/|$)/i },
   ttlSec: HOUR,
   mode: 'fixed',
   negativeTtlSec: 10 * MINUTE,
@@ -88,6 +94,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       },
     ],
     errorTtlSec: 60,
+    // An unknown id answers 200 with this body.
+    noDataBodies: ['{"Message":"No data found"}'],
     credentials: [{ kind: 'header', name: 'X-API-KEY', secret: 'theaudiodb_api_key' }],
     // v2 only: it is the surface the injected header is for. v1 spells the key
     // in the path, so no caller can use it through the proxy (see
@@ -116,6 +124,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       },
     ],
     errorTtlSec: 60,
+    // An unknown artist or album answers 200 with an empty object.
+    noDataBodies: ['{}'],
     credentials: [{ kind: 'query', name: 'api_key', secret: 'fanarttv_api_key' }],
     // v3 is the whole of the fanart.tv webservice API.
     allowedPathPrefixes: ['/v3/'],
@@ -135,7 +145,22 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
   radioparadise: {
     key: 'radioparadise',
     baseUrl: 'https://api.radioparadise.com',
-    policies: [{ id: 'radioparadise.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
+    policies: [
+      // What is on air now: the song changes every few minutes and the block
+      // (`/api/play`) every half hour or so. Music Assistant polls it every 10
+      // seconds during playback, so half a minute keeps it current while the
+      // fleet shares one fetch per channel. A past answer is wrong rather than
+      // old, so it is never served stale.
+      {
+        id: 'radioparadise.live',
+        match: { pathPattern: /^\/api\/(?:play|now_playing)\/?$/i },
+        ttlSec: 30,
+        mode: 'fixed',
+        missCost: 1,
+        staleWindowSec: 0,
+      },
+      { id: 'radioparadise.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 },
+    ],
     errorTtlSec: 60,
   },
   itunes: {
@@ -149,12 +174,42 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://archive.org',
     policies: [{ id: 'archive.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
     errorTtlSec: 60,
+    // Search and item metadata only. The rest of the host is the web site and
+    // the files themselves (`/download/`, `/serve/`): audio is never fetched or
+    // stored through this proxy.
+    allowedPathPrefixes: ['/advancedsearch.php', '/metadata/'],
+    // The search is one script: nothing below it is served.
+    deniedPathPrefixes: ['/advancedsearch.php/'],
   },
   phishin: {
     key: 'phishin',
     baseUrl: 'https://phish.in',
-    policies: [{ id: 'phishin.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 }],
+    policies: [
+      // The show lists (recent shows, a year's shows) and the per-year counts
+      // grow with every show uploaded, often the day after it was played.
+      // Music Assistant keeps them a day itself, so an hour adds little to that.
+      {
+        id: 'phishin.lists',
+        match: { pathPattern: /^\/api\/v2\/(?:shows|years)\/?$/i },
+        ttlSec: HOUR,
+        mode: 'fixed',
+        missCost: 1,
+      },
+      // A different show on every call. A floor row honours phish.in's own
+      // `private`, so it is never stored; the floor only counts if that goes.
+      {
+        id: 'phishin.random',
+        match: { pathPattern: /^\/api\/v2\/shows\/random\/?$/i },
+        ttlSec: 1,
+        mode: 'floor',
+        missCost: 1,
+      },
+      { id: 'phishin.default', ttlSec: 7 * DAY, mode: 'fixed', missCost: 1 },
+    ],
     errorTtlSec: 60,
+    // The v2 API only. The host also serves the show recordings themselves,
+    // and audio is never fetched or stored through this proxy.
+    allowedPathPrefixes: ['/api/v2/'],
   },
   radiobrowser: {
     key: 'radiobrowser',
@@ -162,6 +217,16 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://all.api.radio-browser.info',
     policies: [{ id: 'radiobrowser.default', ttlSec: DAY, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
+    // The directory only. The click counter (`/json/url/{uuid}`) counts each
+    // caller's address once a day, so through the proxy every listener would
+    // count as the proxy's one address.
+    allowedPathPrefixes: [
+      '/json/countrycodes',
+      '/json/languages',
+      '/json/stations',
+      '/json/stats',
+      '/json/tags',
+    ],
   },
   applemusic: {
     key: 'applemusic',

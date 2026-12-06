@@ -209,7 +209,7 @@ On `/v1/**`:
 | `401` + `WWW-Authenticate: Bearer error="invalid_token"` | The proxy token is expired, badly signed or unknown | | `POST /token` once and retry. If `/token` answers `invalid_client` "not registered", `POST /register` first. |
 | `404` `{"statusCode":404,"message":"Unknown provider",...}` | Unknown provider, provider not configured on this deployment, path not on the provider's allowlist, or `Range` to a credentialed provider | Always the same bytes | Treat as "not available through the proxy". Call the provider directly if MA can. |
 | `429` + `Retry-After` | This client's [budget](#budget) is exhausted | `{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}` | Wait `Retry-After` seconds. Hits are still served while waiting, and a cached stale copy is returned instead of a `429` when there is one. |
-| `429` from upstream | The provider rate-limited the proxy and no stale copy was held | As other upstream errors; for a credentialed provider `Retry-After` is dropped too | Back off |
+| `429` from upstream | The provider rate-limited the proxy and no stale copy was held, or the provider is still cooling down after such a `429` (then the proxy answers without asking it, and does not charge) | As other upstream errors; `{"error":"Upstream request failed"}` during a cool-down. For a credentialed provider `Retry-After` is the proxy's cool-down: the upstream's wait rounded up to 5, 15, 30, 60, 120 or 300 seconds, or 10 seconds when it named none. A cool-down answer carries the time left | Back off; wait `Retry-After` seconds when it is there |
 | `502` | Timeout, network error, oversized answer, or the proxy's own credential for that provider failed (upstream `401`/`403`, no valid minted token) | Always the same bytes: `{"error":"Upstream request failed"}` | Retry later. Not the client's fault. |
 | `503` + `Retry-After: 1` | Rare: every fetch this request waited on was started by a client whose budget was refused | `{"error":"Not served; retry"}` | Retry after `Retry-After` |
 
@@ -219,12 +219,12 @@ A request served from the cache never fails because the provider is down: see `S
 
 | Header | Value |
 | --- | --- |
-| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now. `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |
+| `X-Cache` | `HIT`: from the cache. `MISS`: fetched now, or a `429` answered without a fetch while the provider cools down (also for a `Range` request). `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |
 | `Cache-Control` | Stored answers: `private, max-age=<seconds the entry is fresh in total>`. Everything else: `no-store`. Never the provider's own header. |
 | `Age` | On `HIT` and `STALE`: seconds since the entry was stored. On a `STALE` answer it is larger than `max-age`. Also on a Spotify playlist page `MISS` whose freshness is vouched for by an older cached snapshot. |
 | `Vary` | `Accept, Accept-Language` on stored answers |
 
-A client cache may reuse a stored answer while `Age` is below `max-age`. Freshness per provider is listed in the [README](../README.md#provider-allowlist-v1) and in "TTL Policy" in [DESIGN.md](DESIGN.md). Not-found answers (`404`/`410`) are cached too, for between a minute and a week depending on the endpoint (an hour for most catalog lookups, 10 minutes for searches). Other errors are not stored.
+A client cache may reuse a stored answer while `Age` is below `max-age`. Freshness per provider is listed in the [README](../README.md#provider-allowlist-v1) and in "TTL Policy" in [DESIGN.md](DESIGN.md). Not-found answers (`404`/`410`) are cached too, for between a minute and a week depending on the endpoint (an hour for most catalog lookups, 10 minutes for searches). So are the `200` answers fanart.tv (`{}`) and TheAudioDB (`{"Message":"No data found"}`) give when they have nothing: a day on fanart.tv and a week for a TheAudioDB lookup. Other errors are not stored.
 
 Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 30 minutes, so a changed playlist shows up within 30 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=1800`.
 
@@ -238,6 +238,7 @@ Each client has a budget of points. What is charged is **leading a provider fetc
 | Joined another request's in-flight fetch | 0 |
 | `STALE` served without a fetch: this client's budget is exhausted, or the provider is cooling down after a `429` | 0 |
 | No fetch could be made: the proxy holds no token for the provider right now (answered `502`, or `STALE`) | 0 |
+| No fetch was made: the provider is cooling down after a `429` and no stale copy is held (answered `429`) | 0 |
 | Led a fetch: `MISS`, `BYPASS`, and also a `STALE` served because that fetch failed | The provider's miss cost (see [Providers and paths](#providers-and-paths)) × the ramp multiplier |
 
 Two less obvious cases are charged too: a Spotify playlist page whose snapshot lookup this request led (the lookup is the fetch; the page itself may then be a `HIT`), and, rarely, a request whose entry another worker stored while it was being charged (answered `HIT`, not refunded).
@@ -263,15 +264,15 @@ The provider key is the first path segment after `/v1/`. Only the listed paths a
 | `tunein` | https://opml.radiotime.com | all | 1 |
 | `radioparadise` | https://api.radioparadise.com | all | 1 |
 | `itunes` | https://itunes.apple.com | all | 1 |
-| `archive` | https://archive.org | all | 1 |
-| `phishin` | https://phish.in | all | 1 |
-| `radiobrowser` | https://all.api.radio-browser.info | all | 1 |
+| `archive` | https://archive.org | `/advancedsearch.php`, `/metadata/` (no files: `/download/` and `/serve/` are audio) | 1 |
+| `phishin` | https://phish.in | `/api/v2/` (no recordings) | 1 |
+| `radiobrowser` | https://all.api.radio-browser.info | `/json/countrycodes`, `/json/languages`, `/json/stations`, `/json/stats`, `/json/tags` (not the click counter `/json/url/`) | 1 |
 | `applemusic` | https://api.music.apple.com | `/v1/catalog/` | 2 |
 | `lastfm` | https://ws.audioscrobbler.com | `/2.0/` | 5 |
 | `acoustid` | https://api.acoustid.org | `/v2/lookup` | 5 |
 | `qobuz` | https://www.qobuz.com | `/api.json/0.2/` minus login, logout, `track/getFileUrl` and the favorite/playlist mutations. **Not usable today:** Qobuz requires a user token. | 1 |
 | `spotify` | https://api.spotify.com | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/{id}` and its `/tracks`, `/items`, `/images` | 2 |
-| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists/` unless the deployment switches it off | 2 |
+| `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists` unless the deployment switches it off | 2 |
 
 A prefix without a trailing slash matches at a path-segment boundary: `/v1/albums` serves `/v1/albums` and `/v1/albums/...`, not `/v1/albumsX`.
 
