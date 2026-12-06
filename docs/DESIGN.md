@@ -86,7 +86,7 @@ Two routes sit beside it and are not proxied: `POST /register` and `POST /token`
 | `spotify`       | https://api.spotify.com            | 6h          | `Authorization: Bearer` (minted app token) | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/{id}` and its `/tracks`, `/items`, `/images` | Catalog, search and public playlists only; see below |
 | `tidal`         | https://openapi.tidal.com          | 24h         | `Authorization: Bearer` (minted app token) | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions` | Playlists unless `TIDAL_PLAYLISTS_ENABLED=false`; see below |
 
-"Default TTL" is the TTL of the provider's last, catch-all policy row, which `TTL_FLOOR_<KEY>` overrides. Per-path rows (search, lookups by code, playlists) are listed under "TTL Policy".
+"Default TTL" is the TTL of the provider's last, catch-all policy row, which `TTL_FLOOR_<KEY>` overrides. Per-path rows (search, lookups by code, item details, playlists) are listed under "TTL Policy".
 
 All injected credentials are shared **app-level** credentials, never per-user ones. Eight of the fifteen providers are credentialed (`theaudiodb`, `fanarttv`, `applemusic`, `lastfm`, `acoustid`, `qobuz`, `spotify`, `tidal`); the other seven are anonymous. Six of them inject a static secret. `spotify` and `tidal` inject a bearer token that the proxy mints for itself through the OAuth client-credentials grant; see "Secret Custody". The set of names the proxy injects is also the set it refuses from clients: both come from the same `credentials` declaration in the registry, so they cannot drift apart. `Authorization` is always refused from clients, whatever the provider. The proxy's own token arrives in that header, but the guard consumes it before the refusals run (see "Authentication").
 
@@ -287,7 +287,10 @@ Stale windows follow one rule: 1 hour for search and playlist rows, none for liv
 | acoustid · lookup | 90 d | floor | 5 | 7 d | 7 d |
 | lastfm · artist info / similar | 7 d | floor | 5 | 24 h | 7 d |
 | lastfm · lists (`chart.*`, `geo.*`, `tag.getTop*`, `user.*`; the last `method` decides) | 24 h | floor | 5 | 6 h | 7 d |
-| applemusic · catalog by id | 24 h | **fixed** | 2 | 1 h | 7 d |
+| applemusic · album and its tracks, song (`albums[/{id}[/tracks]]`, `songs[/{id}]`, without `views`) | 30 d | **fixed** | 2 | 1 h | 7 d |
+| applemusic · artist (`artists[/{id}]`, without `views`) | 14 d | **fixed** | 2 | 1 h | 7 d |
+| applemusic · playlist and its tracks | 1 h | **fixed** | 2 | 1 h | 1 h |
+| applemusic · catalog (default: an artist's albums and top songs, `views`, stations) | 24 h | **fixed** | 2 | 1 h | 7 d |
 | applemusic · search | 6 h | **fixed** | 2 | 10 min | 1 h |
 | applemusic · `filter[isrc]` / `filter[upc]` on `songs`, `albums`, `music-videos` | 7 d | **fixed** | 2 | 10 min | 7 d |
 | radioparadise · now-playing `/api/play`, `/api/now_playing` | 30 s | **fixed** | 1 | provider error TTL | none |
@@ -297,19 +300,25 @@ Stale windows follow one rule: 1 hour for search and playlist rows, none for liv
 | lrclib, tunein, itunes, radiobrowser, qobuz · default | provider default | floor | 1 | provider error TTL | 7 d |
 | spotify · search with `isrc:`/`upc:` | 7 d | fixed | 2 | 10 min | 1 h |
 | spotify · search | 6 h | fixed | 2 | 10 min | 1 h |
-| spotify · playlist head `/v1/playlists/{id}` | 10 min | fixed | 2 | 1 h | 1 h |
-| spotify · playlist page `/v1/playlists/{id}/(tracks\|items)` | 24 h, keyed by `snapshot_id` (10 min without it) | fixed | 2 | 1 h | 1 h |
-| spotify · catalog (default) | 6 h | fixed | 2 | 1 h | 7 d |
+| spotify · playlist head `/v1/playlists/{id}` | 30 min | fixed | 2 | 1 h | 1 h |
+| spotify · playlist page `/v1/playlists/{id}/(tracks\|items)` | 24 h, keyed by `snapshot_id` (30 min without it) | fixed | 2 | 1 h | 1 h |
+| spotify · album and its tracks, track (`/v1/albums[/{id}[/tracks]]`, `/v1/tracks[/{id}]`) | 30 d | fixed | 2 | 1 h | 7 d |
+| spotify · artist `/v1/artists[/{id}]` | 14 d | fixed | 2 | 1 h | 7 d |
+| spotify · catalog (default: an artist's albums and top tracks) | 6 h | fixed | 2 | 1 h | 7 d |
 | tidal · search | 6 h | fixed | 2 | 10 min | 1 h |
 | tidal · `filter[isrc]` / `filter[barcodeId]` | 7 d | fixed | 2 | 10 min | 7 d |
+| tidal · album and its items, track (`/v2/albums/{id}[/relationships/items]`, `/v2/tracks/{id}`) | 30 d | fixed | 2 | 1 h | 7 d |
+| tidal · artist `/v2/artists/{id}` | 14 d | fixed | 2 | 1 h | 7 d |
 | tidal · playlist (unless `TIDAL_PLAYLISTS_ENABLED=false`) | 1 h | fixed | 2 | 10 min | 1 h |
-| tidal · catalog (default) | 24 h | fixed | 2 | 1 h | 7 d |
+| tidal · catalog (default: an artist's albums and tracks, similar items, filtered collections) | 24 h | fixed | 2 | 1 h | 7 d |
 
-**Spotify playlist pages.** A page is keyed by the playlist's current `snapshot_id`, so it can be kept for 24 hours and still change the moment the playlist does. The proxy reads the snapshot from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`, served through the cache like any request: its own entry under the playlist-head row (10 minutes, a negative entry for an hour), single-flighted. The snapshot is appended to the page's canonical string; the upstream URL is unchanged. A lookup `404` or `410` (a private or deleted playlist) is the page's answer too, and the page is never fetched.
+**Item details.** An album's details and track listing and a track do not change once published, and an artist's profile hardly does, so the streaming catalogs keep them 30 and 14 days; Music Assistant itself keeps these items 30 days. What changes with a new release (an artist's release list and top tracks) and similar-item lists keep the provider's default, and free-text search keeps 6 hours. Public playlists are kept 30 minutes on Spotify, where the head alone decides how soon a changed playlist shows (see below), and an hour on Tidal and Apple Music, where a playlist and its pages share one row.
 
-This is the first place the proxy parses a payload. It reads only `snapshot_id` from a body of at most 1 KiB, requires a JSON object whose `snapshot_id` is 1 to 128 characters of `[A-Za-z0-9+/=_-]` (no separator can reach the canonical string), and falls back to the unkeyed 10-minute page when a `2xx` lookup carries anything else. Any other lookup answer is the page's answer: a failure (`429`, `5xx`, the proxy-owned `502`, a budget refusal) is returned as it is rather than repeated by a second upstream call for the page, which would also ignore a cool-down the lookup may just have started. A stale lookup (its upstream failing or cooling down) still picks the page, so an outage does not turn into page fetches, but a cached page it picks is answered `STALE`.
+**Spotify playlist pages.** A page is keyed by the playlist's current `snapshot_id`, so it can be kept for 24 hours and still change the moment the playlist does. The proxy reads the snapshot from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`, served through the cache like any request: its own entry under the playlist-head row (30 minutes, a negative entry for an hour), single-flighted. The snapshot is appended to the page's canonical string; the upstream URL is unchanged. A lookup `404` or `410` (a private or deleted playlist) is the page's answer too, and the page is never fetched.
 
-The client is given the snapshot's lifetime, not the page's: `Cache-Control: private, max-age=600`, with `Age` counted from when the lookup was fetched, as for a revalidated response. Otherwise Music Assistant would keep a 24-hour page past the next playlist change. A stored negative page keeps its own lifetime.
+This is the first place the proxy parses a payload. It reads only `snapshot_id` from a body of at most 1 KiB, requires a JSON object whose `snapshot_id` is 1 to 128 characters of `[A-Za-z0-9+/=_-]` (no separator can reach the canonical string), and falls back to the unkeyed 30-minute page when a `2xx` lookup carries anything else. Any other lookup answer is the page's answer: a failure (`429`, `5xx`, the proxy-owned `502`, a budget refusal) is returned as it is rather than repeated by a second upstream call for the page, which would also ignore a cool-down the lookup may just have started. A stale lookup (its upstream failing or cooling down) still picks the page, so an outage does not turn into page fetches, but a cached page it picks is answered `STALE`.
+
+The client is given the snapshot's lifetime, not the page's: `Cache-Control: private, max-age=1800`, with `Age` counted from when the lookup was fetched, as for a revalidated response. Otherwise Music Assistant would keep a 24-hour page past the next playlist change. A stored negative page keeps its own lifetime.
 
 Two limits are accepted. The page payload carries no snapshot, so a page Spotify serves from a lagging replica just after the lookup saw a newer snapshot is stored under the newer key, and kept until the playlist next changes. And a lookup is a cache operation of its own, counted as a hit, miss or stale like any other, so a playlist page request can count twice in `/metrics`.
 
@@ -593,7 +602,7 @@ The two answers are the shape of the remedy in each case: move the check earlier
 
 ### Open questions
 
-- **Spotify's and Tidal's terms allow only "temporary caching".** The 7-day stale window on their catalog rows may exceed that. The window is a per-row column, so the change is one line once OHF has read both terms in full.
+- **Spotify's and Tidal's terms allow only "temporary caching".** The 30-day album and track rows, the 14-day artist rows and the 7-day stale window on their catalog rows may exceed that. TTL and window are per-row columns, so each change is one line once OHF has read both terms in full.
 - **Tidal's quota for one shared app is unknown.** No official number exists. One user report (May 2025, before a July 2025 limiter change) saw throttling at 400–600 requests per hour per API client. If the real limit is near that, Tidal through the proxy depends almost entirely on cache hits. The live check on 2026-11-14 sent 700 requests in about three minutes without a `429` and saw no rate-limit headers, so the limit is still unknown. Raise the `tidal.*` miss cost if throttling shows up.
 - **Tidal public playlists may need a user token.** Tidal staff have said so; Tidal's OpenAPI document says an app token can read them, and a live check on 2026-11-14 agreed with the document. `TIDAL_PLAYLISTS_ENABLED` is therefore on by default; if a deployment's app token cannot read them, switch it off and Tidal playlists are not proxied.
 - **Tidal's app-token lifetime** is unknown; the minter reads `expires_in` from each response and hard-codes nothing.

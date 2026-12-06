@@ -95,7 +95,8 @@ describe('cache policy through the proxy', (): void => {
 
   const api = (): ReturnType<typeof authedRequest> => authedRequest(app)
   const lrclib = (): string => `/v1/lrclib/api/get?track=${(pathSeq += 1)}`
-  const apple = (): string => `/v1/applemusic/v1/catalog/us/albums/${(pathSeq += 1)}`
+  // An artist's albums: Apple's 24-hour default row.
+  const apple = (): string => `/v1/applemusic/v1/catalog/us/artists/${(pathSeq += 1)}/albums`
   const advance = (seconds: number): void => {
     clock += seconds * 1000
   }
