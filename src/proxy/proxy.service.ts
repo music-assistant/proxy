@@ -60,6 +60,14 @@ const MAX_COOL_DOWN_SEC = 300
 const DEFAULT_COOL_DOWN_SEC = 10
 
 /**
+ * The waits a credentialed provider's Retry-After is rounded up to, so the
+ * cool-down it starts and the wait relayed to the caller say how long to back
+ * off without reading out our key's quota. Small enough steps that a short
+ * refusal (Spotify asks 6 to 14 seconds) is not held for a minute.
+ */
+const CREDENTIALED_COOL_DOWN_STEPS_SEC = [5, 15, 30, 60, 120, MAX_COOL_DOWN_SEC]
+
+/**
  * How many flights a caller may join in turn whose leaders were refused by the
  * budget before it gives up. Each refused flight ends after one state-store
  * round trip and the retry runs before any new request can claim the slot, so
@@ -530,7 +538,7 @@ export class ProxyService {
       // without one the request is not sent at all.
       return stale !== undefined
         ? this.serveStale(stale, request, 'cool-down')
-        : this.coolDownRefusal(resolved, request)
+        : this.coolDownRefusal(request)
     }
 
     // HEAD gets its own coalescing slot even though it shares the cache key: a
@@ -732,7 +740,7 @@ export class ProxyService {
     }
 
     if (this.coolingDown(request.provider)) {
-      return this.coolDownRefusal(resolved, request)
+      return this.coolDownRefusal(request)
     }
     // Every bypass reaches the upstream, so every one is charged, before the fetch.
     await this.budget.charge(request.client, request.policy.missCost, request.provider)
@@ -973,12 +981,16 @@ export class ProxyService {
         // The upstream's own Retry-After is not relayed on this path either.
         return this.serveStale(stale, request, `upstream ${status}`)
       }
-      const retryAfter = upstreamResponse.headers['retry-after']
-      // Retry-After on a credentialed provider is a shared-quota oracle: it
-      // reports how close OUR key is to its limit, so it is suppressed there
-      // and kept only for anonymous providers.
-      if (status === 429 && retryAfter !== undefined && !this.hasCredentials(resolved)) {
-        returnedHeaders['retry-after'] = retryAfter
+      if (status === 429) {
+        // Retry-After on a credentialed provider is a shared-quota oracle: it
+        // reports how close OUR key is to its limit, so the caller gets the
+        // rounded cool-down this 429 started instead.
+        const retryAfter = this.hasCredentials(resolved)
+          ? this.coolDownLeftSec(request.provider)
+          : upstreamResponse.headers['retry-after']
+        if (retryAfter !== undefined) {
+          returnedHeaders['retry-after'] = String(retryAfter)
+        }
       }
     }
 
@@ -1503,24 +1515,33 @@ export class ProxyService {
   }
 
   /**
+   * Whole seconds left in a provider's cool-down, rounded up.
+   * @param provider - The provider key.
+   * @returns The seconds, at least 1; undefined when it is not cooling down.
+   */
+  private coolDownLeftSec(provider: string): number | undefined {
+    if (!this.coolingDown(provider)) {
+      return undefined
+    }
+    const untilMs = this.coolUntil.get(provider) ?? this.now()
+    return Math.max(1, Math.ceil((untilMs - this.now()) / 1000))
+  }
+
+  /**
    * The answer to a request that would need an upstream fetch while its
    * provider cools down: a 429 shaped like the one the upstream gave, with the
-   * generic body. Nothing is fetched and nothing is charged.
-   *
-   * An anonymous provider's own Retry-After is relayed on a 429, so it gets the
-   * remaining cool-down as Retry-After. A credentialed provider gets none, as
-   * on the upstream 429 path: it would report the state of OUR key.
-   * @param resolved - The resolved provider.
+   * generic body and the time left in the cool-down as Retry-After. Nothing is
+   * fetched and nothing is charged.
    * @param request - The guarded request.
    * @returns The 429 MISS; never cached.
    */
-  private coolDownRefusal(resolved: ResolvedProvider, request: GuardedRequest): ProxyResult {
+  private coolDownRefusal(request: GuardedRequest): ProxyResult {
     this.metrics.coolDownRefused(request.provider)
     this.logger.debug(`COOL   ${request.provider} ${request.method} ${request.safePath}`)
     const headers: Record<string, string> = { ...GENERIC_ERROR_HEADERS }
-    if (!this.hasCredentials(resolved)) {
-      const untilMs = this.coolUntil.get(request.provider) ?? this.now()
-      headers['retry-after'] = String(Math.max(1, Math.ceil((untilMs - this.now()) / 1000)))
+    const leftSec = this.coolDownLeftSec(request.provider)
+    if (leftSec !== undefined) {
+      headers['retry-after'] = String(leftSec)
     }
     return {
       status: 429,
@@ -1534,13 +1555,13 @@ export class ProxyService {
   /**
    * Starts a cool-down after an upstream 429: for its Retry-After, capped at
    * MAX_COOL_DOWN_SEC, or for DEFAULT_COOL_DOWN_SEC when it carries none the
-   * proxy can read. A Retry-After that asks for no wait starts none. The header
-   * itself is never relayed.
+   * proxy can read. A Retry-After that asks for no wait starts none.
    *
-   * For a credentialed provider a Retry-After is rounded up to whole minutes:
-   * the moment STALE turns back into MISS is visible to any caller, and an exact
-   * delay would relay the Retry-After for OUR key that the 429 path suppresses.
-   * The default is not the upstream's figure, so it is not rounded.
+   * For a credentialed provider a Retry-After is rounded up to the next of
+   * CREDENTIALED_COOL_DOWN_STEPS_SEC: the cool-down is relayed as the caller's
+   * Retry-After, and the moment STALE turns back into MISS is visible to any
+   * caller, so an exact delay would read out OUR key's quota. The default is
+   * not the upstream's figure, so it is not rounded.
    * @param provider - The provider key.
    * @param retryAfter - The raw header, if any.
    * @param credentialed - Whether the provider carries one of our credentials.
@@ -1558,7 +1579,8 @@ export class ProxyService {
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
     if (credentialed && askedSec !== undefined) {
-      delaySec = Math.min(Math.ceil(delaySec / 60) * 60, MAX_COOL_DOWN_SEC)
+      delaySec =
+        CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
     const until = this.now() + delaySec * 1000
     this.coolUntil.set(provider, Math.max(until, this.coolUntil.get(provider) ?? 0))

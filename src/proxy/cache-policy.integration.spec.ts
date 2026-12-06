@@ -359,16 +359,19 @@ describe('cache policy through the proxy', (): void => {
       expect(await redis.keys('mapx:v3:*')).toHaveLength(1)
     })
 
-    it('answers a credentialed provider cooling down like its upstream 429, without Retry-After', async (): Promise<void> => {
+    it('answers a credentialed provider cooling down like its upstream 429, with the rounded wait', async (): Promise<void> => {
       upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
       const first = await api().get(apple())
       upstream.answer({ status: 200, body: '{"v":2}' })
       const before = charged('applemusic')
 
+      advance(4)
       const cooling = await api().get(apple())
 
+      // Seven seconds would be the key's exact quota state; fifteen is a step.
+      expect(first.headers['retry-after']).toBe('15')
       expect(cooling.status).toBe(429)
-      expect(cooling.headers['retry-after']).toBeUndefined()
+      expect(cooling.headers['retry-after']).toBe('11')
       expect(cooling.headers['x-cache']).toBe(first.headers['x-cache'])
       expect(cooling.headers['content-type']).toBe(first.headers['content-type'])
       expect(cooling.text).toBe(first.text)
@@ -491,7 +494,7 @@ describe('cache policy through the proxy', (): void => {
       }
     })
 
-    it('does not round the default cool-down of a credentialed provider up to a minute', async (): Promise<void> => {
+    it('does not round the default cool-down of a credentialed provider', async (): Promise<void> => {
       const path = apple()
       await api().get(path).expect(200)
       advance(DAY + HOUR)
@@ -526,22 +529,42 @@ describe('cache policy through the proxy', (): void => {
       expect(next.headers['x-cache']).toBe('MISS')
     })
 
-    it('cools a credentialed provider down for whole minutes only', async (): Promise<void> => {
-      const path = apple()
-      await api().get(path).expect(200)
-      advance(DAY + HOUR)
-      upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
-      await api().get(path)
-      upstream.answer({ status: 200, body: '{"v":2}' })
+    it.each([
+      ['3', 5],
+      ['7', 15],
+      ['15', 15],
+      ['16', 30],
+      ['31', 60],
+      ['61', 120],
+      ['121', 300],
+      ['86400', 300],
+    ])(
+      "rounds a credentialed provider's Retry-After of %s s up to a %i s cool-down",
+      async (retryAfter, stepSec): Promise<void> => {
+        const path = apple()
+        await api().get(path).expect(200)
+        advance(DAY + HOUR)
+        upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': retryAfter } })
+        await api().get(path)
+        upstream.answer({ status: 200, body: '{"v":2}' })
 
-      // Seven seconds would be the key's exact quota state; a minute is not.
-      advance(59)
-      const cooling = await api().get(path)
-      advance(2)
-      const after = await api().get(path)
+        advance(stepSec - 1)
+        const cooling = await api().get(path)
+        advance(2)
+        const after = await api().get(path)
 
-      expect(cooling.headers['x-cache']).toBe('STALE')
-      expect(after.headers['x-cache']).toBe('MISS')
+        expect(cooling.headers['x-cache']).toBe('STALE')
+        expect(after.headers['x-cache']).toBe('MISS')
+      },
+    )
+
+    it('tells the caller of a credentialed 429 without Retry-After the default cool-down', async (): Promise<void> => {
+      upstream.answer({ status: 429, body: '{}' })
+
+      const res = await api().get(apple())
+
+      expect(res.status).toBe(429)
+      expect(res.headers['retry-after']).toBe('10')
     })
 
     it('keeps a cool-down to the provider that asked for it', async (): Promise<void> => {

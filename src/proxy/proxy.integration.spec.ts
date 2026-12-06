@@ -782,16 +782,17 @@ describe('Proxy integration', (): void => {
     expect(upstream.calls[1].headers['accept-encoding']).toBe('gzip, deflate, br')
   })
 
-  it('n. M14: suppresses Retry-After on a credentialed 429 only', async (): Promise<void> => {
+  it('n. M14: rounds Retry-After up on a credentialed 429 only', async (): Promise<void> => {
     upstream.on(
       (u): boolean => u.hostname === 'webservice.fanart.tv',
-      (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '30' } }),
+      (): MockReply => ({ status: 429, body: null, headers: { 'retry-after': '42' } }),
     )
 
     const res = await api().get('/v1/fanarttv/v3/music/throttled')
     expect(res.status).toBe(429)
-    // Retry-After on a shared key reports how close OUR quota is to its limit.
-    expect(res.headers['retry-after']).toBeUndefined()
+    // The exact Retry-After on a shared key reports how close OUR quota is to
+    // its limit; the step it is rounded up to does not.
+    expect(res.headers['retry-after']).toBe('60')
   })
 
   it('o. M15: refuses a path outside the provider constraint before any key is attached', async (): Promise<void> => {
