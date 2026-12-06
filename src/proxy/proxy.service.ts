@@ -53,6 +53,13 @@ const DEFAULT_TIMEOUT_MS = 10000
 const MAX_COOL_DOWN_SEC = 300
 
 /**
+ * The cool-down after an upstream 429 that names no wait the proxy can read
+ * (Apple Music sends none): long enough for a per-second limit to pass, short
+ * enough that a passing capacity limit does not hold the provider back for long.
+ */
+const DEFAULT_COOL_DOWN_SEC = 10
+
+/**
  * How many flights a caller may join in turn whose leaders were refused by the
  * budget before it gives up. Each refused flight ends after one state-store
  * round trip and the retry runs before any new request can claim the slot, so
@@ -212,7 +219,7 @@ export class ProxyService {
 
   /**
    * Per provider, until when (epoch ms) the upstream is not asked, after it
-   * answered 429 with Retry-After. Process memory.
+   * answered 429. Process memory.
    */
   private readonly coolUntil = new Map<string, number>()
 
@@ -1525,12 +1532,15 @@ export class ProxyService {
   }
 
   /**
-   * Starts a cool-down from an upstream 429's Retry-After (delay-seconds or an
-   * HTTP date), capped at MAX_COOL_DOWN_SEC. The header itself is never relayed.
+   * Starts a cool-down after an upstream 429: for its Retry-After, capped at
+   * MAX_COOL_DOWN_SEC, or for DEFAULT_COOL_DOWN_SEC when it carries none the
+   * proxy can read. A Retry-After that asks for no wait starts none. The header
+   * itself is never relayed.
    *
-   * For a credentialed provider the delay is rounded up to whole minutes: the
-   * moment STALE turns back into MISS is visible to any caller, and an exact
+   * For a credentialed provider a Retry-After is rounded up to whole minutes:
+   * the moment STALE turns back into MISS is visible to any caller, and an exact
    * delay would relay the Retry-After for OUR key that the 429 path suppresses.
+   * The default is not the upstream's figure, so it is not rounded.
    * @param provider - The provider key.
    * @param retryAfter - The raw header, if any.
    * @param credentialed - Whether the provider carries one of our credentials.
@@ -1541,25 +1551,36 @@ export class ProxyService {
     retryAfter: string | undefined,
     credentialed: boolean,
   ): void {
-    if (retryAfter === undefined) {
-      return
-    }
-    const trimmed = retryAfter.trim()
-    // Digits only, so an absurdly long value parses to Infinity and is capped.
-    let delaySec = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN
-    if (Number.isNaN(delaySec)) {
-      const at = Date.parse(trimmed)
-      delaySec = Number.isNaN(at) ? NaN : (at - this.now()) / 1000
-    }
+    const askedSec = this.retryAfterSec(retryAfter)
+    let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
     if (!(delaySec > 0)) {
       return
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
-    if (credentialed) {
+    if (credentialed && askedSec !== undefined) {
       delaySec = Math.min(Math.ceil(delaySec / 60) * 60, MAX_COOL_DOWN_SEC)
     }
     const until = this.now() + delaySec * 1000
     this.coolUntil.set(provider, Math.max(until, this.coolUntil.get(provider) ?? 0))
+  }
+
+  /**
+   * Reads a Retry-After value: delay-seconds or an HTTP date.
+   * @param retryAfter - The raw header, if any.
+   * @returns The seconds it asks to wait (zero or less for none), or undefined
+   * when it is missing or unreadable.
+   */
+  private retryAfterSec(retryAfter: string | undefined): number | undefined {
+    if (retryAfter === undefined) {
+      return undefined
+    }
+    const trimmed = retryAfter.trim()
+    // Digits only, so an absurdly long value parses to Infinity and is capped.
+    if (/^\d+$/.test(trimmed)) {
+      return Number(trimmed)
+    }
+    const at = Date.parse(trimmed)
+    return Number.isNaN(at) ? undefined : (at - this.now()) / 1000
   }
 
   /**

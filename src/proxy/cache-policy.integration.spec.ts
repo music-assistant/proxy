@@ -456,16 +456,32 @@ describe('cache policy through the proxy', (): void => {
       expect(after.headers['x-cache']).toBe('MISS')
     })
 
-    it('starts no cool-down from a missing, zero or unparsable Retry-After', async (): Promise<void> => {
-      for (const headers of [
-        {} as Record<string, string>,
-        { 'retry-after': '0' },
-        { 'retry-after': 'soon' },
-      ]) {
+    it('cools down for ten seconds after a 429 without a Retry-After it can read', async (): Promise<void> => {
+      for (const headers of [{} as Record<string, string>, { 'retry-after': 'soon' }]) {
+        upstream.answer({ status: 429, body: '{}', headers })
+        await api().get(lrclib())
+        upstream.answer({ status: 200, body: '{"v":2}' })
+
+        advance(9)
+        const cooling = await api().get(lrclib())
+        const askedWhileCooling = upstream.calls
+        advance(2)
+        const after = await api().get(lrclib())
+
+        expect(cooling.status).toBe(429)
+        expect(cooling.headers['retry-after']).toBe('1')
+        expect(askedWhileCooling).toBe(0)
+        expect(after.status).toBe(200)
+        expect(upstream.calls).toBe(1)
+      }
+    })
+
+    it('starts no cool-down when Retry-After asks for no wait', async (): Promise<void> => {
+      for (const retryAfter of ['0', new Date(clock - 60_000).toUTCString()]) {
         const path = lrclib()
         await api().get(path).expect(200)
         advance(LRCLIB_TTL + HOUR)
-        upstream.answer({ status: 429, body: '{}', headers })
+        upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': retryAfter } })
         await api().get(path)
         upstream.answer({ status: 200, body: '{"v":2}' })
 
@@ -473,6 +489,24 @@ describe('cache policy through the proxy', (): void => {
 
         expect(next.headers['x-cache']).toBe('MISS')
       }
+    })
+
+    it('does not round the default cool-down of a credentialed provider up to a minute', async (): Promise<void> => {
+      const path = apple()
+      await api().get(path).expect(200)
+      advance(DAY + HOUR)
+      upstream.answer({ status: 429, body: '{}' })
+      await api().get(path)
+      upstream.answer({ status: 200, body: '{"v":2}' })
+
+      // Ten seconds is the proxy's own figure, so it tells nothing about our key.
+      advance(9)
+      const cooling = await api().get(path)
+      advance(2)
+      const after = await api().get(path)
+
+      expect(cooling.headers['x-cache']).toBe('STALE')
+      expect(after.headers['x-cache']).toBe('MISS')
     })
 
     it('ignores a Retry-After from a redirect target on another origin', async (): Promise<void> => {
