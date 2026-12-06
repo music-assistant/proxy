@@ -108,9 +108,9 @@ export type CredentialedProvider = ProviderDefinition & {
 }
 
 /**
- * A provider that carries nothing of ours. It needs no allowlist: there is no
- * credential to protect and no credential state to leak, so constraining one
- * would only refuse requests for no gain.
+ * A provider that carries nothing of ours. It needs no allowlist for a
+ * credential's sake: there is none to protect and no credential state to leak.
+ * It declares one only where its host also serves what the proxy must not relay.
  */
 export type AnonymousProvider = ProviderDefinition & { credentials?: undefined }
 
