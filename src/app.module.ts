@@ -40,7 +40,7 @@ import type { Version } from './health/health.models.js'
  * once the outbound allowlist has excluded it - so the logger is the only place
  * session material is ever handled. The others can hold what the caller looked
  * up: a Referer is a URL, an upstream may build an ETag or a file name from the
- * item, and the `If-*` validators repeat the ETag.
+ * item, and the `If-*` validators repeat the ETag or a date the caller chose.
  */
 const LOOKUP_AND_SESSION_HEADERS = [
   'cookie',
@@ -50,6 +50,8 @@ const LOOKUP_AND_SESSION_HEADERS = [
   'if-match',
   'if-none-match',
   'if-range',
+  'if-modified-since',
+  'if-unmodified-since',
   'content-disposition',
 ]
 
@@ -63,6 +65,24 @@ const REDACTED_HEADERS: string[] = [...DENIED_CLIENT_HEADERS, ...LOOKUP_AND_SESS
 const EXTRA_REDACTED_HEADERS = new Set(
   LOOKUP_AND_SESSION_HEADERS.map((name): string => normalizeQueryParamName(name)),
 )
+
+/** The header a log line keeps the media type of, and nothing else. */
+const CONTENT_TYPE = 'content-type'
+
+/** A media type at the start of a Content-Type value: `type/subtype`, in token characters. */
+const MEDIA_TYPE = /^\s*([a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64})\s*(?:;|$)/i
+
+/**
+ * Renders a Content-Type for a log line: the media type alone. Its parameters
+ * are free text - an upstream can send `application/octet-stream;
+ * name="folklore.mp3"`, a file name built from the item.
+ * @param value - The header value as logged.
+ * @returns The media type lower-cased, or `REDACTED` when the value has none.
+ */
+export function loggedContentType(value: unknown): string {
+  const match = typeof value === 'string' ? MEDIA_TYPE.exec(value) : null
+  return match === null ? REDACTED : match[1].toLowerCase()
+}
 
 /**
  * Checks whether a header's value must be kept out of a log line.
@@ -109,6 +129,8 @@ export function buildHeaderRedactPaths(): string[] {
     // The request URL again, but built without the secret masking `req.url`
     // gets, because a client can see the header.
     `res.headers["${LOG_PATH_HEADER.toLowerCase()}"]`,
+    // Cut to its media type by the censor, not blanked.
+    `res.headers["${CONTENT_TYPE}"]`,
   ]
 }
 
@@ -155,9 +177,23 @@ export function scrubSerializedRequest(req: SerializedRequest): SerializedReques
 function scrubHeaderObject(headers: Record<string, unknown>): Record<string, unknown> {
   const scrubbed: Record<string, unknown> = {}
   for (const [name, value] of Object.entries(headers)) {
-    scrubbed[name] = isRedactedLogHeader(name) ? REDACTED : value
+    if (isRedactedLogHeader(name)) {
+      scrubbed[name] = REDACTED
+    } else {
+      scrubbed[name] = name.toLowerCase() === CONTENT_TYPE ? loggedContentType(value) : value
+    }
   }
   return scrubbed
+}
+
+/**
+ * What pino writes in place of a value at one of `buildHeaderRedactPaths`.
+ * @param value - The value at the path.
+ * @param path - The path, as its keys.
+ * @returns The media type for the response's Content-Type, `REDACTED` otherwise.
+ */
+export function censorHeader(value: unknown, path: string[]): string {
+  return path[path.length - 1] === CONTENT_TYPE ? loggedContentType(value) : REDACTED
 }
 
 /** HTTP logger settings read from configuration. */
@@ -189,7 +225,7 @@ export function buildPinoHttpOptions(settings: HttpLoggerSettings): PinoHttpOpti
     name: settings.name,
     redact: {
       paths: buildHeaderRedactPaths(),
-      censor: REDACTED,
+      censor: censorHeader,
     },
     serializers: {
       req: scrubSerializedRequest,

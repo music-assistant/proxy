@@ -8,6 +8,7 @@ import {
   AppModule,
   buildHeaderRedactPaths,
   buildPinoHttpOptions,
+  censorHeader,
   buildVersionInfo,
   isRedactedLogHeader,
   readPackageVersion,
@@ -160,6 +161,28 @@ describe('buildHeaderRedactPaths', (): void => {
     expect(paths).toContain('res.headers["etag"]')
     expect(paths).toContain('res.headers["content-disposition"]')
     expect(paths).toContain('req.headers["if-none-match"]')
+    expect(paths).toContain('req.headers["if-modified-since"]')
+    expect(paths).toContain('req.headers["if-unmodified-since"]')
+  })
+
+  it('keeps the media type of a Content-Type and drops its parameters', (): void => {
+    expect(buildHeaderRedactPaths()).toContain('res.headers["content-type"]')
+
+    const path = ['res', 'headers', 'content-type']
+    expect(censorHeader('application/octet-stream; name="folklore.mp3"', path)).toBe(
+      'application/octet-stream',
+    )
+    expect(censorHeader('Application/JSON; charset=utf-8', path)).toBe('application/json')
+    expect(censorHeader('folklore.mp3', path)).toBe(REDACTED)
+    expect(censorHeader('text/html folklore', path)).toBe(REDACTED)
+    expect(censorHeader(['text/html', 'folklore'], path)).toBe(REDACTED)
+    expect(censorHeader('W/"folklore"', ['res', 'headers', 'etag'])).toBe(REDACTED)
+
+    const serialized = scrubSerializedRequest({
+      url: '/v1/lrclib/api/get',
+      headers: { 'content-type': 'text/plain; name="folklore.txt"' },
+    })
+    expect(serialized.headers).toEqual({ 'content-type': 'text/plain' })
   })
 })
 

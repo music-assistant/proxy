@@ -7,7 +7,7 @@ import request from 'supertest'
 import { createTestApp } from '../test/app-factory.js'
 import { bearer, mintTestToken } from '../test/auth-helper.js'
 import { setupTestEnv } from '../test/setup-env.js'
-import { httpLoggerParams } from './app.module.js'
+import { censorHeader, httpLoggerParams } from './app.module.js'
 import { REDACTED, runtimeSecretValues } from './credentials/redaction.js'
 import { buildSentryOptions } from './instrument.js'
 import type { FetchFn } from './proxy/upstream-client.js'
@@ -170,9 +170,10 @@ describe('request logging as the app wires it', (): void => {
     const { app } = await createTestApp({ upstreamFetch: upstream })
     try {
       const options = app.get<Params>(PARAMS_PROVIDER_TOKEN).pinoHttp as PinoHttpOptions
-      const redact = options.redact as { paths: string[]; censor: string }
+      const redact = options.redact as { paths: string[]; censor: typeof censorHeader }
 
-      expect(redact.censor).toBe(REDACTED)
+      expect(redact.censor).toBe(censorHeader)
+      expect(redact.censor('Bearer x', ['req', 'headers', 'authorization'])).toBe(REDACTED)
       expect(redact.paths).toEqual(
         expect.arrayContaining(['req.headers["authorization"]', 'req.headers["x-api-key"]']),
       )
