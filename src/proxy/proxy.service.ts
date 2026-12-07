@@ -27,6 +27,7 @@ import {
   normalizeAccept,
   normalizeAcceptLanguage,
 } from './cache-key.service.js'
+import { CoolDownService, DEFAULT_COOL_DOWN_SEC, MAX_COOL_DOWN_SEC } from './cool-down.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
 import {
@@ -49,16 +50,6 @@ import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
 import { parseSnapshotId, SNAPSHOT_LOOKUP_QUERY, snapshotLookupPath } from './playlist-snapshot.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
-
-/** The longest an upstream 429's Retry-After holds a provider in cool-down. */
-const MAX_COOL_DOWN_SEC = 300
-
-/**
- * The cool-down after an upstream 429 that names no wait the proxy can read
- * (Apple Music sends none): long enough for a per-second limit to pass, short
- * enough that a passing capacity limit does not hold the provider back for long.
- */
-const DEFAULT_COOL_DOWN_SEC = 10
 
 /**
  * The waits a credentialed provider's Retry-After is rounded up to, so the
@@ -283,12 +274,6 @@ export class ProxyService {
   /** The clock freshness and cool-downs read; replaceable in specs. */
   now: () => number = (): number => Date.now()
 
-  /**
-   * Per provider, until when (epoch ms) the upstream is not asked, after it
-   * answered 429. Process memory.
-   */
-  private readonly coolUntil = new Map<string, number>()
-
   constructor(
     private readonly providerConfig: ProviderConfigService,
     private readonly redis: RedisCacheService,
@@ -301,6 +286,7 @@ export class ProxyService {
     private readonly budget: BudgetService,
     private readonly minters: MinterRegistry,
     private readonly fleetCap: FleetCapService,
+    private readonly coolDown: CoolDownService,
   ) {}
 
   /**
@@ -1209,6 +1195,7 @@ export class ProxyService {
             request.provider,
             raw.headers['retry-after'],
             this.hasCredentials(resolved),
+            status,
           )
         }
       }
@@ -1745,8 +1732,7 @@ export class ProxyService {
    * @returns True while cooling down.
    */
   private coolingDown(provider: string): boolean {
-    const until = this.coolUntil.get(provider)
-    return until !== undefined && until > this.now()
+    return this.coolDown.until(provider) > this.now()
   }
 
   /**
@@ -1758,7 +1744,7 @@ export class ProxyService {
     if (!this.coolingDown(provider)) {
       return undefined
     }
-    const untilMs = this.coolUntil.get(provider) ?? this.now()
+    const untilMs = this.coolDown.until(provider)
     return Math.max(1, Math.ceil((untilMs - this.now()) / 1000))
   }
 
@@ -1800,12 +1786,14 @@ export class ProxyService {
    * @param provider - The provider key.
    * @param retryAfter - The raw header, if any.
    * @param credentialed - Whether the provider carries one of our credentials.
+   * @param status - The upstream's status, for the log.
    * @returns Nothing.
    */
   private noteRetryAfter(
     provider: string,
     retryAfter: string | undefined,
     credentialed: boolean,
+    status: number,
   ): void {
     const askedSec = this.retryAfterSec(retryAfter)
     let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
@@ -1817,8 +1805,7 @@ export class ProxyService {
       delaySec =
         CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
-    const until = this.now() + delaySec * 1000
-    this.coolUntil.set(provider, Math.max(until, this.coolUntil.get(provider) ?? 0))
+    void this.coolDown.start(provider, this.now(), delaySec * 1000, `upstream ${status}`)
   }
 
   /**

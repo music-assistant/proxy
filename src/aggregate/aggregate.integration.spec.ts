@@ -1,7 +1,7 @@
 import { type INestApplication, Logger } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
-import { createTestApp } from '../../test/app-factory.js'
+import { clearCoolDowns, createTestApp } from '../../test/app-factory.js'
 import { bearer, mintTestToken } from '../../test/auth-helper.js'
 import { FakeMirror, loadFixture } from '../../test/fake-mirror.js'
 import { setupTestEnv } from '../../test/setup-env.js'
@@ -117,7 +117,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     await redis.flushall()
     await stateRedis.flushall()
     clock = Date.now()
-    ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    await clearCoolDowns(app)
     ;(aggregates as unknown as { mirrorWarnedAt: Map<number, number> }).mirrorWarnedAt.clear()
     setFleetCap(100, 70)
     aggregates.maxPoints = 12

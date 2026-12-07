@@ -4,12 +4,11 @@ import { INestApplication, Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import request from 'supertest'
 import RedisMock from 'ioredis-mock'
-import { createTestApp } from '../../test/app-factory.js'
+import { clearCoolDowns, createTestApp } from '../../test/app-factory.js'
 import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { CachedEntry } from './proxy.models.js'
-import { ProxyService } from './proxy.service.js'
 import { FetchFn } from './upstream-client.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 
@@ -179,7 +178,7 @@ describe('Proxy integration', (): void => {
     await redis.flushall()
     upstream.reset()
     // Cool-downs are per provider and outlive a test; start each one without.
-    ;(app.get(ProxyService) as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    await clearCoolDowns(app)
   })
 
   const json = (value: unknown): MockReply => ({

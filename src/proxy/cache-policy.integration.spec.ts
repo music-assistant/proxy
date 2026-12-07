@@ -1,7 +1,7 @@
 import { type INestApplication } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
-import { createTestApp } from '../../test/app-factory.js'
+import { clearCoolDowns, createTestApp } from '../../test/app-factory.js'
 import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
@@ -81,7 +81,7 @@ describe('cache policy through the proxy', (): void => {
     await redis.flushall()
     clock = Date.now()
     // Cool-downs are per provider and outlive a test; start each one without.
-    ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    await clearCoolDowns(app)
     upstream.answer({ status: 200, body: '{"v":1}' })
   })
 

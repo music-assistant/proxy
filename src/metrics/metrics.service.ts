@@ -12,6 +12,7 @@ interface ProviderCounters {
   pathRejected: number
   bypassRefused: number
   coolDownRefused: number
+  coolDownStarted: number
   upstreamAuthFailure: number
   secretEcho: number
   budgetPointsCharged: number
@@ -88,6 +89,7 @@ export class MetricsService {
       pathRejected: 0,
       bypassRefused: 0,
       coolDownRefused: 0,
+      coolDownStarted: 0,
       upstreamAuthFailure: 0,
       secretEcho: 0,
       budgetPointsCharged: 0,
@@ -189,6 +191,15 @@ export class MetricsService {
    */
   coolDownRefused(provider: string): void {
     this.bump(provider, 'coolDownRefused')
+  }
+
+  /**
+   * Records a cool-down started for a provider, on the worker that started it:
+   * the other workers keep to it without counting it again.
+   * @param provider - The provider key.
+   */
+  coolDownStarted(provider: string): void {
+    this.bump(provider, 'coolDownStarted')
   }
 
   /**

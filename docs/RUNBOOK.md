@@ -36,6 +36,10 @@ port):
     `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
   - `credentials.appleMusicTokenDaysToExpiry`
+  - `providers.<name>.coolDownStarted` (rests started after that provider
+    answered `429`, each counted once, by the worker that started it; log:
+    `COOL   <provider> rests <n>s on every worker (upstream 429)`, or
+    `on this worker` while the state Valkey is down)
   - per-provider counters under `providers.<name>`, summed under `totals`
 - Logs. Messages quoted below are the exact text the app writes. A production
   worker (`NODE_ENV=production`) writes `error`, `warn` and `log` lines as
@@ -404,6 +408,10 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   the budget it fails **closed**: with no verdict at all, the miss is refused
   (`Fleet cap unavailable (<error class>); miss refused`) and the aggregate
   answers from the cache, because the cap protects the mirror.
+- **Provider cool-downs** are kept by each worker on its own: a `429` rests
+  that provider only on the worker that got it
+  (`COOL   <provider> rests <n>s on this worker (upstream 429)`), and the
+  other workers keep asking it until they get a `429` of their own.
 - **`refresh=1` aggregates** are answered as normal requests: the
   once-an-hour mark cannot be set.
 - **Assertion replay check** is skipped while the store is unreachable

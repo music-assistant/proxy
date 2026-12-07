@@ -2,7 +2,7 @@ import type { INestApplication } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
-import { createTestApp } from '../../test/app-factory.js'
+import { clearCoolDowns, createTestApp } from '../../test/app-factory.js'
 import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from '../budget/budget-limiters.js'
@@ -324,10 +324,10 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     if (app) await app.close()
   })
 
-  beforeEach((): void => {
+  beforeEach(async (): Promise<void> => {
     clock = Date.now()
     // A cool-down is per provider and outlives a test; start each one without.
-    ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    await clearCoolDowns(app)
     lookups.length = 0
     pages.length = 0
     pageMethods.length = 0
