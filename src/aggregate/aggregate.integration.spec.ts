@@ -6,6 +6,7 @@ import { bearer, mintTestToken } from '../../test/auth-helper.js'
 import { FakeMirror, loadFixture, type MirrorReply } from '../../test/fake-mirror.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
+import { BUDGET_LIMITERS, type BudgetLimiters } from '../budget/budget-limiters.js'
 import { BudgetService } from '../budget/budget.service.js'
 import {
   buildMemoryFleetLimiters,
@@ -231,11 +232,11 @@ describe('GET /v1/aggregate/{kind}', (): void => {
    * Waits until a condition holds, for up to two seconds.
    * @param condition - The condition.
    */
-  const eventually = async (condition: () => boolean): Promise<void> => {
-    for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {
+  const eventually = async (condition: () => boolean | Promise<boolean>): Promise<void> => {
+    for (let attempt = 0; attempt < 200 && !(await condition()); attempt += 1) {
       await sleep(10)
     }
-    expect(condition()).toBe(true)
+    expect(await condition()).toBe(true)
   }
 
   describe('the shared fixtures of note 14', (): void => {
@@ -1063,6 +1064,123 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(res.body.complete).toBe(true)
       expect(await stateRedis.keys('aggrefresh:*')).toEqual([])
       expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+
+    /**
+     * The refresh claims in the state store.
+     * @returns Their keys.
+     */
+    const claims = (): Promise<string[]> => stateRedis.keys('aggrefresh:*')
+
+    /**
+     * Records the refresh claims made from here on.
+     * @param delayMs - How long each claim takes to land.
+     * @returns The keys claimed, each added as it lands.
+     */
+    const recordClaims = (delayMs = 0): string[] => {
+      const claimed: string[] = []
+      const set = stateRedis.set.bind(stateRedis) as (...args: unknown[]) => Promise<unknown>
+      replace(stateRedis, 'set', (async (...args: unknown[]): Promise<unknown> => {
+        if (!String(args[0]).startsWith('aggrefresh:')) {
+          return set(...args)
+        }
+        await sleep(delayMs)
+        const reply = await set(...args)
+        if (reply === 'OK') {
+          claimed.push(String(args[0]))
+        }
+        return reply
+      }) as unknown as typeof stateRedis.set)
+      return claimed
+    }
+
+    it.each([
+      [
+        'the fleet cap refuses it',
+        async (): Promise<void> => {
+          setFleetCap(1, 1)
+          await fleetCap.admit('musicbrainz', false)
+        },
+      ],
+      [
+        'the mirror rests',
+        (): Promise<void> => coolDown.start('musicbrainz', clock, 60_000, 'upstream 429'),
+      ],
+      ['the budget refuses it', async (): Promise<void> => refuseBudget(12, 1)],
+    ])(
+      'gives the hour back when %s and the cached entry answers',
+      async (_label, refuse): Promise<void> => {
+        mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+        await get(path).expect(200)
+        await refuse()
+        const claimed = recordClaims()
+
+        const res = await get(`${path}&refresh=1`)
+
+        expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
+        expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+        expect(claimed).toHaveLength(1)
+        await eventually(async (): Promise<boolean> => (await claims()).length === 0)
+      },
+    )
+
+    it('gives the hour back when the mirror rests and nothing is cached', async (): Promise<void> => {
+      await coolDown.start('musicbrainz', clock, 60_000, 'upstream 429')
+      const claimed = recordClaims()
+
+      const res = await get(`${path}&refresh=1`)
+
+      expect(res.body.complete).toBe(false)
+      expect(mirror.seen).toEqual([])
+      expect(claimed).toHaveLength(1)
+      await eventually(async (): Promise<boolean> => (await claims()).length === 0)
+    })
+
+    it('keeps the hour once the refresh charged a miss, also at 0 points', async (): Promise<void> => {
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(path).expect(200)
+      // The budget limiter is unavailable: the miss is let through at 0 points.
+      const limiters = app.get<BudgetLimiters>(BUDGET_LIMITERS)
+      replace(limiters.sustained, 'consume', async (): Promise<never> => {
+        throw new Error('Connection is closed.')
+      })
+      const charged = snapshot().providers.musicbrainz.budgetPointsCharged
+
+      const res = await get(`${path}&refresh=1`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(2)
+      expect(snapshot().providers.musicbrainz.budgetPointsCharged).toBe(charged)
+      expect(await claims()).toHaveLength(1)
+    })
+
+    it("leaves the first refresh's claim to a second one within the hour", async (): Promise<void> => {
+      const token = newToken()
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(path, token).expect(200)
+      await get(`${path}&refresh=1`, token).expect(200)
+      const first = await claims()
+
+      const again = await get(`${path}&refresh=1`, token)
+
+      expect(again.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(2)
+      expect(first).toHaveLength(1)
+      expect(await claims()).toEqual(first)
+    })
+
+    it('gives back a claim that lands after the deadline', async (): Promise<void> => {
+      aggregates.deadlineMs = 200
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(path).expect(200)
+      const claimed = recordClaims(400)
+
+      const res = await get(`${path}&refresh=1`)
+      await eventually((): boolean => claimed.length === 1)
+
+      expect(res.status).toBe(200)
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+      await eventually(async (): Promise<boolean> => (await claims()).length === 0)
     })
   })
 

@@ -9,6 +9,7 @@ import { PROVIDERS } from '../providers/provider-registry.js'
 import type { ProxyResult } from '../proxy/proxy.models.js'
 import { type InternalMode, type MissRefusal, ProxyService } from '../proxy/proxy.service.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
+import { describeRedisError } from '../redis/redis-errors.js'
 import { errorClass } from '../shared/limiter-errors.js'
 import type { AggregateKind, AggregateQuery } from './aggregate-query.js'
 import { type EntityVia, type MirrorAnswer, type PieceSource, runPlan } from './aggregate-plan.js'
@@ -85,10 +86,12 @@ export class AggregateService {
   ): Promise<AggregateAnswer> {
     const deadlineAt = arrivedAt + this.deadlineMs
     // A client its budget refuses cannot pay for a refresh, so it claims none.
+    const claim =
+      query.refresh && !this.budget.refuses(client)
+        ? this.claimRefresh(refreshKey(client, query))
+        : undefined
     const refresh =
-      query.refresh &&
-      !this.budget.refuses(client) &&
-      (await this.claimRefresh(client, query, deadlineAt))
+      claim !== undefined && (await untilDeadline(claim, deadlineAt - this.now())) === true
     const pieces = new PieceFetcher(
       this.proxy,
       this.metrics,
@@ -98,6 +101,10 @@ export class AggregateService {
       (status: number, path: string): void => this.warnOnMirrorFailure(status, path),
     )
     const { entity, listing } = await runPlan(query, pieces)
+    if (claim !== undefined && !(refresh && pieces.charged)) {
+      // The refresh fetched nothing, so it does not use up the hour.
+      void this.releaseRefresh(claim, refreshKey(client, query))
+    }
     const complete = !pieces.deferred
 
     this.metrics.aggregate(query.kind, complete)
@@ -130,29 +137,34 @@ export class AggregateService {
   }
 
   /**
-   * Claims this client's forced refresh of the item for the next hour.
-   * @param client - The caller.
-   * @param query - The item.
-   * @param deadlineAt - Epoch ms after which the claim is no longer waited for.
-   * @returns True when the refresh may run; false within the hour, or while
-   *   the state store cannot answer by the deadline, when the request is a
-   *   normal one.
+   * Claims a client's forced refresh of an item for the next hour.
+   * @param key - The claim's key (refreshKey).
+   * @returns True when this request made the claim; false within the hour, or
+   *   when the state store cannot answer. Never rejects.
    */
-  private async claimRefresh(
-    client: ProxyClient,
-    query: AggregateQuery,
-    deadlineAt: number,
-  ): Promise<boolean> {
-    const item = createHash('sha256')
-      .update(query.kind + query.itemKey)
-      .digest('hex')
-    const claiming = this.stateRedis
-      .set(`aggrefresh:${client.clientId}:${item}`, '1', 'EX', REFRESH_INTERVAL_SEC, 'NX')
-      .then(
-        (reply): boolean => reply === 'OK',
-        (): boolean => false,
-      )
-    return (await untilDeadline(claiming, deadlineAt - this.now())) === true
+  private claimRefresh(key: string): Promise<boolean> {
+    return this.stateRedis.set(key, '1', 'EX', REFRESH_INTERVAL_SEC, 'NX').then(
+      (reply): boolean => reply === 'OK',
+      (): boolean => false,
+    )
+  }
+
+  /**
+   * Gives a refresh claim back once it has landed, if this request made it, so
+   * another request's claim is never deleted.
+   * @param claim - The claim, as claimRefresh returned it.
+   * @param key - The claim's key.
+   * @returns Nothing; never rejects.
+   */
+  private async releaseRefresh(claim: Promise<boolean>, key: string): Promise<void> {
+    if (!(await claim)) {
+      return
+    }
+    try {
+      await this.stateRedis.del(key)
+    } catch (error) {
+      this.logger.debug(`Refresh claim not released: ${describeRedisError(error)}`)
+    }
   }
 
   /**
@@ -197,6 +209,8 @@ interface FetchLimits {
 class PieceFetcher implements PieceSource {
   deferred = false
   retryAfter: number | null = null
+  /** A miss was charged, whatever its points (0 while the budget limiter is unavailable). */
+  charged = false
   /** Points charged, after the ramp. */
   points = 0
   readonly responses: Record<string, MirrorAnswer> = {}
@@ -240,6 +254,7 @@ class PieceFetcher implements PieceSource {
         mode: this.mode(),
         background: this.limits.background,
         onPaid: (points: number, missCost: number): void => {
+          this.charged = true
           this.points += points
           this.cost += missCost
         },
@@ -321,6 +336,20 @@ class PieceFetcher implements PieceSource {
     this.counts[result] += 1
     this.metrics.aggregatePiece(result)
   }
+}
+
+/**
+ * The state-store key of a client's forced refresh of one item: the item is
+ * the kind and its normalized evidence.
+ * @param client - The caller.
+ * @param query - The item.
+ * @returns The key.
+ */
+function refreshKey(client: ProxyClient, query: AggregateQuery): string {
+  const item = createHash('sha256')
+    .update(query.kind + query.itemKey)
+    .digest('hex')
+  return `aggrefresh:${client.clientId}:${item}`
 }
 
 /**
