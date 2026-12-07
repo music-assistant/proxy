@@ -121,6 +121,16 @@ describe('PROVIDERS', (): void => {
     ])
     expect(Object.values(PROVIDERS).filter((definition) => definition.internal)).toEqual([mirror])
   })
+
+  it('rests only anonymous providers on a failure, the mirror among them', (): void => {
+    // A credentialed provider's 403 is about our key: resting on it would let
+    // any caller watch the key's state turn requests away.
+    const resting = Object.values(PROVIDERS).filter((definition) => definition.coolDownOnFailure)
+    for (const definition of resting) {
+      expect([definition.key, definition.credentials]).toEqual([definition.key, undefined])
+    }
+    expect(PROVIDERS.musicbrainz.coolDownOnFailure).toBe(true)
+  })
 })
 
 describe('isProviderKey', (): void => {

@@ -30,16 +30,18 @@ port):
     log: `Budget limiter unavailable (<error class>); miss not charged`,
     `Address limiter unavailable (<error class>); request not limited`)
   - `fleet.refused.musicbrainz.background` / `.interactive` (mirror misses the
-    fleet cap refused, cool-downs included), `fleet.insurance` and
+    fleet cap refused; those a cool-down kept back are
+    `providers.musicbrainz.coolDownRefused`), `fleet.insurance` and
     `fleet.unavailable`; see "MusicBrainz fleet cap"
   - `aggregate.total.<kind>.complete` / `.incomplete` and
     `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
   - `credentials.appleMusicTokenDaysToExpiry`
   - `providers.<name>.coolDownStarted` (rests started after that provider
-    answered `429`, each counted once, by the worker that started it; log:
-    `COOL   <provider> rests <n>s on every worker (upstream 429)`, or
-    `on this worker` while the state Valkey is down)
+    answered `429`, or for `musicbrainz` also `403`, a `5xx` or a failed
+    fetch; each counted once, by the worker that started it; log:
+    `COOL   <provider> rests <n>s on every worker (upstream <status>)` or
+    `(failed fetch)`, and `on this worker` while the state Valkey is down)
   - per-provider counters under `providers.<name>`, summed under `totals`
 - Logs. Messages quoted below are the exact text the app writes. A production
   worker (`NODE_ENV=production`) writes `error`, `warn` and `log` lines as
@@ -408,10 +410,11 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   the budget it fails **closed**: with no verdict at all, the miss is refused
   (`Fleet cap unavailable (<error class>); miss refused`) and the aggregate
   answers from the cache, because the cap protects the mirror.
-- **Provider cool-downs** are kept by each worker on its own: a `429` rests
-  that provider only on the worker that got it
+- **Provider cool-downs** are kept by each worker on its own, without
+  backoff: a `429` (or a failure of the mirror) rests that provider only on
+  the worker that got it
   (`COOL   <provider> rests <n>s on this worker (upstream 429)`), and the
-  other workers keep asking it until they get a `429` of their own.
+  other workers keep asking it until they get one of their own.
 - **`refresh=1` aggregates** are answered as normal requests: the
   once-an-hour mark cannot be set.
 - **Assertion replay check** is skipped while the store is unreachable
@@ -471,13 +474,19 @@ workers one at a time to apply it.
 - `fleet.refused.musicbrainz.background` climbing is expected while many
   installs link new libraries. `.interactive` climbing means users wait on
   the mirror: raise the cap, or lower the background share.
-- When the mirror answers `429`, the proxy cools down (up to 300 s, as long as
-  its `Retry-After` asks) and sends it nothing meanwhile; those refusals are
-  counted under `fleet.refused` too. Repeated `429`s mean the cap is above what
-  the mirror allows: lower it.
-- Any other status from the mirror than `200`, `400`, `404` or that `429` (a
-  `401` or `403`, a `5xx`) is logged by each worker, at most once a minute per
-  status:
+- When the mirror answers `429`, `403` or a `5xx`, or does not answer at all
+  (a timeout or a network error), every worker rests it and sends it nothing
+  meanwhile: aggregates answer from the cache or come back `complete: false`,
+  and nobody is charged for the pieces left out
+  (`providers.musicbrainz.coolDownRefused`). Each rest is logged once:
+  `COOL   musicbrainz rests <n>s on every worker (upstream <status>)`, or
+  `(failed fetch)`. A rest lasts the mirror's `Retry-After`, or 10 s, doubling
+  up to 5 minutes while the failures continue, and starts again at 10 s after
+  a quiet minute. Rests end by themselves; there is no way to end one early.
+- Repeated `429`s mean the cap is above what the mirror allows: lower it.
+- Any other status from the mirror than `200`, `400`, `404` or a `429` (a
+  `401` or `403`, a `5xx`) is also logged by each worker, at most once a
+  minute per status:
   `MIRROR musicbrainz GET ws/2/<entity> <- <status>: the mirror refused or failed an aggregate's request (logged at most once a minute per status)`
   (warning). A `401` or `403` means the mirror, or the firewall in front of
   it, blocks the proxy: allow the proxy's address or User-Agent

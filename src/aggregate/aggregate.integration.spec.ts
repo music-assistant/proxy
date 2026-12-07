@@ -1,9 +1,9 @@
 import { type INestApplication, Logger } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
-import { clearCoolDowns, createTestApp } from '../../test/app-factory.js'
+import { clearCoolDowns, createTestApp, type TestApp } from '../../test/app-factory.js'
 import { bearer, mintTestToken } from '../../test/auth-helper.js'
-import { FakeMirror, loadFixture } from '../../test/fake-mirror.js'
+import { FakeMirror, loadFixture, type MirrorReply } from '../../test/fake-mirror.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
 import { BudgetService } from '../budget/budget.service.js'
@@ -14,6 +14,7 @@ import {
 } from '../budget/fleet-cap.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { CacheKeyService, canonicalQueryOrder } from '../proxy/cache-key.service.js'
+import { CoolDownService } from '../proxy/cool-down.service.js'
 import { ProxyService } from '../proxy/proxy.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { AggregateService } from './aggregate.service.js'
@@ -85,6 +86,7 @@ const ok = (body: unknown): { status: number; body: unknown } => ({ status: 200,
 const notFound = { status: 404, body: { error: 'Not Found' } }
 
 describe('GET /v1/aggregate/{kind}', (): void => {
+  let testApp: TestApp
   let app: INestApplication
   let redis: InstanceType<typeof RedisMock>
   let stateRedis: InstanceType<typeof RedisMock>
@@ -94,18 +96,21 @@ describe('GET /v1/aggregate/{kind}', (): void => {
   let fleetCap: FleetCapService
   let metrics: MetricsService
   let cache: RedisCacheService
+  let coolDown: CoolDownService
   const mirror = new FakeMirror()
   let clientSeq = 0
   let clock = Date.now()
 
   beforeAll(async (): Promise<void> => {
-    ;({ app, redis, stateRedis } = await createTestApp({ upstreamFetch: mirror.fetch }))
+    testApp = await createTestApp({ upstreamFetch: mirror.fetch })
+    ;({ app, redis, stateRedis } = testApp)
     proxy = app.get(ProxyService)
     aggregates = app.get(AggregateService)
     budget = app.get(BudgetService)
     fleetCap = app.get(FleetCapService)
     metrics = app.get(MetricsService)
     cache = app.get(RedisCacheService)
+    coolDown = app.get(CoolDownService)
     proxy.now = (): number => clock
   })
 
@@ -208,7 +213,10 @@ describe('GET /v1/aggregate/{kind}', (): void => {
   const snapshot = (): {
     aggregate: { total: Record<string, { complete: number; incomplete: number }> }
     fleet: { refused: Record<string, { background: number; interactive: number }> }
-    providers: Record<string, { coalesced: number; coolDownRefused: number }>
+    providers: Record<
+      string,
+      { budgetPointsCharged: number; coalesced: number; coolDownRefused: number }
+    >
   } => metrics.snapshot() as ReturnType<typeof snapshot>
 
   /**
@@ -218,6 +226,17 @@ describe('GET /v1/aggregate/{kind}', (): void => {
    */
   const sleep = (ms: number): Promise<void> =>
     new Promise((resolve): void => void setTimeout(resolve, ms))
+
+  /**
+   * Waits until a condition holds, for up to two seconds.
+   * @param condition - The condition.
+   */
+  const eventually = async (condition: () => boolean): Promise<void> => {
+    for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {
+      await sleep(10)
+    }
+    expect(condition()).toBe(true)
+  }
 
   describe('the shared fixtures of note 14', (): void => {
     for (const name of [
@@ -257,6 +276,8 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       // listing failed.
       mirror.answer({ ...fixture.answer.musicbrainz.responses, [listing]: { status: 503 } })
       await get(path).expect(200)
+      // That 503 rested the mirror; the budget refusal comes after the rest.
+      clock = coolDown.until('musicbrainz') + 1
       mirror.clearSeen()
       refuseBudget(37)
 
@@ -609,8 +630,11 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       })
       const path = `/v1/aggregate/album?mbid=${blocked}&url=${url}`
 
+      // Each request comes after the rest the one before it started.
       const first = await get(path)
+      clock = coolDown.until('musicbrainz') + 1
       await get(path)
+      clock = coolDown.until('musicbrainz') + 1
       await get(`/v1/aggregate/album?mbid=${failing}`)
 
       expect(first.body.complete).toBe(false)
@@ -656,6 +680,127 @@ describe('GET /v1/aggregate/{kind}', (): void => {
 
       expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
       expect(warnings).toEqual([warning('ws/2/recording', 503)])
+    })
+
+    /** The failures that rest the mirror besides its 429. */
+    const failures: Array<[string, MirrorReply]> = [
+      ['a 403', { status: 403, body: { error: 'Sorry, you have been blocked' } }],
+      ['a 503', { status: 503 }],
+      ['a failed fetch', { status: 0, fails: true }],
+    ]
+
+    it.each(failures)(
+      'rests the mirror after %s: the next aggregate neither reaches it nor charges',
+      async (_label, failure): Promise<void> => {
+        const [a, b] = [mbid(170), mbid(171)]
+        mirror.answer({
+          [recordingRequest(a).key]: failure,
+          [recordingRequest(b).key]: ok({ id: b }),
+        })
+        const failed = await get(`/v1/aggregate/track?mbid=${a}`)
+        const before = snapshot().providers.musicbrainz
+
+        const next = await get(`/v1/aggregate/track?mbid=${b}`)
+
+        expect(failed.body.complete).toBe(false)
+        expect(next.body).toMatchObject({
+          complete: false,
+          musicbrainz: { id: null, responses: {} },
+        })
+        expect(mirror.calls(recordingRequest(b).key)).toBe(0)
+        expect(snapshot().providers.musicbrainz).toMatchObject({
+          budgetPointsCharged: before.budgetPointsCharged,
+          coolDownRefused: before.coolDownRefused + 1,
+        })
+      },
+    )
+
+    it.each(failures)('answers %s with the stale copy', async (_label, failure): Promise<void> => {
+      const id = mbid(172)
+      const key = recordingRequest(id).key
+      mirror.answer({ [key]: ok({ id, title: 'old' }) })
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+      clock += 8 * DAY_MS
+      mirror.answer({ [key]: failure })
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id, via: 'mbid' } })
+      expect(res.body.musicbrainz.responses[key]).toEqual(ok({ id, title: 'old' }))
+      expect(mirror.calls(key)).toBe(2)
+    })
+
+    it("rests the mirror as long as a failure's Retry-After asks", async (): Promise<void> => {
+      const id = mbid(173)
+      mirror.answer({
+        [recordingRequest(id).key]: { status: 503, headers: { 'retry-after': '120' } },
+      })
+
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+
+      expect(coolDown.until('musicbrainz')).toBe(clock + 120_000)
+    })
+
+    it('doubles the rest while the mirror keeps failing, and starts again at ten seconds after a quiet minute', async (): Promise<void> => {
+      const rests: string[] = []
+      replace(Logger.prototype, 'log', function capture(message: unknown): void {
+        if (String(message).startsWith('COOL')) {
+          rests.push(String(message))
+        }
+      })
+      const ids = [mbid(174), mbid(175), mbid(176)]
+      mirror.answer(
+        Object.fromEntries(ids.map((id) => [recordingRequest(id).key, { status: 503 }])),
+      )
+
+      await get(`/v1/aggregate/track?mbid=${ids[0]}`).expect(200)
+      await eventually((): boolean => rests.length === 1)
+      // A probe a second after that rest ended fails too.
+      clock = coolDown.until('musicbrainz') + 1_000
+      await get(`/v1/aggregate/track?mbid=${ids[1]}`).expect(200)
+      await eventually((): boolean => rests.length === 2)
+      // The next failure comes a quiet minute after that rest ended.
+      clock = coolDown.until('musicbrainz') + 60_000
+      await get(`/v1/aggregate/track?mbid=${ids[2]}`).expect(200)
+      await eventually((): boolean => rests.length === 3)
+
+      expect(rests).toEqual([
+        'COOL   musicbrainz rests 10s on every worker (upstream 503)',
+        'COOL   musicbrainz rests 20s on every worker (upstream 503)',
+        'COOL   musicbrainz rests 10s on every worker (upstream 503)',
+      ])
+    })
+
+    it('rests the mirror on another worker once it has synced', async (): Promise<void> => {
+      const other = await createTestApp({ upstreamFetch: mirror.fetch, sharedWith: testApp })
+      try {
+        other.app.get(ProxyService).now = (): number => clock
+        const otherCoolDown = other.app.get(CoolDownService)
+        const [a, b] = [mbid(177), mbid(178)]
+        mirror.answer({
+          [recordingRequest(a).key]: { status: 403 },
+          [recordingRequest(b).key]: ok({ id: b }),
+        })
+        await get(`/v1/aggregate/track?mbid=${a}`).expect(200)
+        const restingBeforeSync = otherCoolDown.until('musicbrainz')
+        await otherCoolDown.sync()
+
+        const res = await request(other.app.getHttpServer() as Parameters<typeof request>[0])
+          .get(`/v1/aggregate/track?mbid=${b}`)
+          .set('Authorization', bearer(newToken()))
+
+        expect(restingBeforeSync).toBe(0)
+        expect(res.body).toMatchObject({
+          complete: false,
+          musicbrainz: { id: null, responses: {} },
+        })
+        expect(mirror.calls(recordingRequest(b).key)).toBe(0)
+        const counters = (other.app.get(MetricsService).snapshot() as ReturnType<typeof snapshot>)
+          .providers.musicbrainz
+        expect(counters).toMatchObject({ budgetPointsCharged: 0, coolDownRefused: 1 })
+      } finally {
+        await other.app.close()
+      }
     })
   })
 

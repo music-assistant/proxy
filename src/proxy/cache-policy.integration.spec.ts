@@ -521,6 +521,25 @@ describe('cache policy through the proxy', (): void => {
       }
     })
 
+    it.each([
+      ['a 403', { status: 403, body: '{}' }],
+      ['a 503', { status: 503, body: '{}' }],
+      ['a failed fetch', { status: 0, fails: true }],
+    ] as Array<[string, Reply]>)(
+      'starts no cool-down on %s from a provider that does not rest on failures',
+      async (_label, failure): Promise<void> => {
+        upstream.answer(failure)
+        await api().get(lrclib())
+        upstream.answer({ status: 200, body: '{"v":2}' })
+
+        const next = await api().get(lrclib())
+
+        expect(next.status).toBe(200)
+        expect(next.headers['x-cache']).toBe('MISS')
+        expect(upstream.calls).toBe(1)
+      },
+    )
+
     it('does not round the default cool-down of a credentialed provider', async (): Promise<void> => {
       const path = apple()
       await api().get(path).expect(200)

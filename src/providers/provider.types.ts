@@ -103,6 +103,14 @@ export interface ProviderDefinition {
    * `/v1/<provider>/...`, where it answers the shared 404 like an unknown key.
    */
   internal?: boolean
+  /**
+   * A 403, a 5xx or a failed fetch (timeout, network error) also starts a
+   * cool-down, and without a readable Retry-After the rest doubles while the
+   * failures continue. For an upstream whose 403 is a firewall refusing the
+   * proxy and whose 5xx is an outage. Anonymous providers only: a credentialed
+   * provider's 403 is about our key.
+   */
+  coolDownOnFailure?: boolean
 }
 
 /**

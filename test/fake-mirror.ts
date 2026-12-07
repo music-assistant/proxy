@@ -37,6 +37,8 @@ export interface MirrorReply {
   headers?: Record<string, string>
   /** Answer only after this long. */
   delayMs?: number
+  /** The fetch rejects, as on a connection failure. */
+  fails?: boolean
 }
 
 /** One request the fake mirror saw. */
@@ -132,6 +134,9 @@ export class FakeMirror {
     }
     if (reply.delayMs !== undefined) {
       await new Promise((resolve): void => void setTimeout(resolve, reply.delayMs))
+    }
+    if (reply.fails === true) {
+      throw new TypeError('fetch failed')
     }
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
       status: reply.status,
