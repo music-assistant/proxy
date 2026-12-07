@@ -204,6 +204,11 @@ export interface InternalRequest {
   mode: InternalMode
   /** Background work, which the fleet cap admits only within its background share. */
   background: boolean
+  /**
+   * The request carries a caller's own text (a URL to look up). A failure may
+   * be about that text, so only its 429 starts a cool-down.
+   */
+  callerText?: boolean
   /** Told once a miss this request leads is charged, with the points and the miss cost. */
   onPaid?: (points: number, missCost: number) => void
   /** Told when the caller's budget or the fleet cap refused a miss this request led. */
@@ -260,6 +265,8 @@ interface GuardedRequest {
    * stale window.
    */
   policy: PolicyRow
+  /** An internal request that carries a caller's own text (InternalRequest.callerText). */
+  callerText?: boolean
 }
 
 /**
@@ -464,6 +471,7 @@ export class ProxyService {
       safePath: this.safePath(normPath, resolved.credentialPathPrefixes ?? []),
       query,
       policy: resolvePolicy(resolved.policies, normPath, query),
+      callerText: input.callerText,
     }
     try {
       return await this.serveCached(
@@ -1060,7 +1068,7 @@ export class ProxyService {
       }
       if (error instanceof BadGatewayException) {
         // Timeout, network error or oversized body: fetchUpstream's own 502.
-        if (resolved.coolDownOnFailure === true) {
+        if (this.restsOnFailure(resolved, request)) {
           void this.coolDown.start(request.provider, this.now(), undefined, 'failed fetch')
         }
         // Answered through the same result as a refused credential, not
@@ -1191,7 +1199,7 @@ export class ProxyService {
       (status === 403 && resolved.coolDownOnFailure === true)
     ) {
       this.metrics.upstreamError(request.provider)
-      if (status === 429 || resolved.coolDownOnFailure === true) {
+      if (status === 429 || this.restsOnFailure(resolved, request)) {
         // From the raw response: the sanitizer may already have dropped it.
         // Only the provider's own origin may set a cool-down: an answer from a
         // redirect target (any host the upstream pointed us at) says nothing
@@ -1735,6 +1743,19 @@ export class ProxyService {
    */
   private coolingDown(provider: string): boolean {
     return this.coolDown.until(provider) > this.now()
+  }
+
+  /**
+   * Whether a 403, a 5xx or a failed fetch of this request starts a cool-down:
+   * only for a provider that rests on failures, and never for a request that
+   * carries a caller's own text, which a firewall rule or a bug may refuse on
+   * its own. Otherwise one caller could rest the provider for everyone.
+   * @param resolved - The resolved provider definition.
+   * @param request - The guarded request.
+   * @returns True when it does.
+   */
+  private restsOnFailure(resolved: ResolvedProvider, request: GuardedRequest): boolean {
+    return resolved.coolDownOnFailure === true && request.callerText !== true
   }
 
   /**

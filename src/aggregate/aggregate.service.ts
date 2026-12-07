@@ -253,6 +253,7 @@ class PieceFetcher implements PieceSource {
         client: this.client,
         mode: this.mode(),
         background: this.limits.background,
+        callerText: request.callerText,
         onPaid: (points: number, missCost: number): void => {
           this.charged = true
           this.points += points

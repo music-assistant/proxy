@@ -136,7 +136,8 @@ export class MetricsService {
   }
 
   /**
-   * Records an upstream error (429 or 5xx).
+   * Records an upstream error: a 429, a 5xx, a failed fetch, or the 403 of a
+   * provider that rests on failures.
    * @param provider - The provider key.
    */
   upstreamError(provider: string): void {

@@ -716,6 +716,37 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       },
     )
 
+    it.each(failures)(
+      "rests nothing after %s of a URL lookup, which carries the caller's own text",
+      async (_label, failure): Promise<void> => {
+        const url = 'https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d'
+        const id = mbid(179)
+        mirror.answer({
+          [urlRequest(url, 'artist').key]: failure,
+          [artistRequest(id).key]: ok({ id, name: 'A' }),
+        })
+        const failed = await get(`/v1/aggregate/artist?url=${url}`)
+
+        const next = await get(`/v1/aggregate/artist?mbid=${id}`)
+
+        expect(failed.body.complete).toBe(false)
+        expect(coolDown.until('musicbrainz')).toBe(0)
+        expect(next.body).toMatchObject({ complete: true, musicbrainz: { id, via: 'mbid' } })
+        expect(mirror.calls(artistRequest(id).key)).toBe(1)
+      },
+    )
+
+    it("rests the mirror on a URL lookup's 429", async (): Promise<void> => {
+      const url = 'https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d'
+      mirror.answer({
+        [urlRequest(url, 'artist').key]: { status: 429, headers: { 'retry-after': '30' } },
+      })
+
+      await get(`/v1/aggregate/artist?url=${url}`).expect(200)
+
+      expect(coolDown.until('musicbrainz')).toBe(clock + 30_000)
+    })
+
     it.each(failures)('answers %s with the stale copy', async (_label, failure): Promise<void> => {
       const id = mbid(172)
       const key = recordingRequest(id).key

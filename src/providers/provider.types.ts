@@ -104,11 +104,12 @@ export interface ProviderDefinition {
    */
   internal?: boolean
   /**
-   * A 403, a 5xx or a failed fetch (timeout, network error) also starts a
-   * cool-down, and without a readable Retry-After the rest doubles while the
-   * failures continue. For an upstream whose 403 is a firewall refusing the
-   * proxy and whose 5xx is an outage. Anonymous providers only: a credentialed
-   * provider's 403 is about our key.
+   * A 403, a 5xx or a failed fetch (the proxy's own 502, such as a timeout or a
+   * network error) also starts a cool-down, and without a readable Retry-After
+   * the rest doubles while the failures continue. For an upstream whose 403 is
+   * a firewall refusing the proxy and whose 5xx is an outage. Not for a request
+   * that carries a caller's own text (InternalRequest.callerText). Anonymous
+   * providers only: a credentialed provider's 403 is about our key.
    */
   coolDownOnFailure?: boolean
 }
