@@ -1246,6 +1246,7 @@ export class ProxyService {
       (status === 403 && resolved.coolDownOnFailure === true)
     ) {
       this.metrics.upstreamError(request.provider)
+      let resting: Promise<void> | undefined
       if (status === 429 || this.restsOnFailure(resolved, request)) {
         // From the raw response: the sanitizer may already have dropped it.
         // Only the provider's own origin may set a cool-down: an answer from a
@@ -1253,7 +1254,7 @@ export class ProxyService {
         // about the provider, and would otherwise let that host pin the
         // provider's expired entries to STALE.
         if (raw.crossOrigin !== true) {
-          this.noteRetryAfter(resolved, raw.headers['retry-after'], status)
+          resting = this.noteRetryAfter(resolved, raw.headers['retry-after'], status)
         }
       }
       if (stale !== undefined) {
@@ -1263,10 +1264,13 @@ export class ProxyService {
       if (status === 429) {
         // Retry-After on a credentialed provider is a shared-quota oracle: it
         // reports how close OUR key is to its limit, so the caller gets the
-        // rounded cool-down this 429 started instead.
-        const retryAfter = this.hasCredentials(resolved)
-          ? this.coolDownLeftSec(request.provider)
-          : upstreamResponse.headers['retry-after']
+        // rounded cool-down this 429 started instead: the one every worker
+        // settled on, which another worker's longer rest may have lengthened.
+        let retryAfter: string | number | undefined = upstreamResponse.headers['retry-after']
+        if (this.hasCredentials(resolved)) {
+          await resting
+          retryAfter = this.coolDownLeftSec(request.provider)
+        }
         if (retryAfter !== undefined) {
           returnedHeaders['retry-after'] = String(retryAfter)
         }
@@ -1902,29 +1906,29 @@ export class ProxyService {
    * @param resolved - The resolved provider definition.
    * @param retryAfter - The raw header, if any.
    * @param status - The upstream's status, for the log.
-   * @returns Nothing.
+   * @returns Settles once every worker's rest is known here (this worker rests
+   *   at once); never rejects.
    */
   private noteRetryAfter(
     resolved: ResolvedProvider,
     retryAfter: string | undefined,
     status: number,
-  ): void {
+  ): Promise<void> {
     const askedSec = this.retryAfterSec(retryAfter)
     const reason = `upstream ${status}`
     if (askedSec === undefined && resolved.coolDownOnFailure === true) {
-      void this.coolDown.start(resolved.key, this.now(), undefined, reason)
-      return
+      return this.coolDown.start(resolved.key, this.now(), undefined, reason)
     }
     let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
     if (!(delaySec > 0)) {
-      return
+      return Promise.resolve()
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
     if (this.hasCredentials(resolved) && askedSec !== undefined) {
       delaySec =
         CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
-    void this.coolDown.start(resolved.key, this.now(), delaySec * 1000, reason)
+    return this.coolDown.start(resolved.key, this.now(), delaySec * 1000, reason)
   }
 
   /**

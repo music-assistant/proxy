@@ -1517,6 +1517,19 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       await eventually(async (): Promise<boolean> => (await claims()).length === 0)
     })
 
+    it('gives the hour back before it answers, so the next refresh can claim it', async (): Promise<void> => {
+      await coolDown.start('musicbrainz', clock, 60_000, 'upstream 429')
+      const del = stateRedis.del.bind(stateRedis) as (...args: unknown[]) => Promise<number>
+      replace(stateRedis, 'del', (async (...args: unknown[]): Promise<number> => {
+        await sleep(50)
+        return del(...args)
+      }) as unknown as typeof stateRedis.del)
+
+      await get(`${path}&refresh=1`).expect(200)
+
+      expect(await claims()).toEqual([])
+    })
+
     it('keeps the hour once the refresh charged a miss, also at 0 points', async (): Promise<void> => {
       mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
       await get(path).expect(200)

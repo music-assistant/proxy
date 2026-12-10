@@ -102,8 +102,13 @@ export class AggregateService {
     )
     const { entity, listing } = await runPlan(query, pieces)
     if (claim !== undefined && !(refresh && pieces.charged)) {
-      // The refresh fetched nothing, so it does not use up the hour.
-      void this.releaseRefresh(claim, refreshKey(client, query))
+      // The refresh fetched nothing, so it does not use up the hour. The claim
+      // is given back before the answer, so the caller's next refresh finds it
+      // gone; past the deadline the answer goes out and the release follows.
+      await untilDeadline(
+        this.releaseRefresh(claim, refreshKey(client, query)),
+        deadlineAt - this.now(),
+      )
     }
     const complete = !pieces.deferred
 
