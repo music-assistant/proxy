@@ -23,10 +23,14 @@ describe('proxied requests through two workers on a real state store', (): void 
   let b: INestApplication
   let stateB: Redis
   let upstreamCalls = 0
+  let lrclibCalls = 0
   const upstream: FetchFn = async (input): Promise<Response> => {
     // Proxied requests only: the minters' token requests use this fetch too.
     if (String(input).startsWith('https://ws.audioscrobbler.com/')) {
       upstreamCalls += 1
+    }
+    if (String(input).startsWith('https://lrclib.net/')) {
+      lrclibCalls += 1
     }
     return new Response('{"ok":true}', {
       status: 200,
@@ -145,9 +149,11 @@ describe('proxied requests through two workers on a real state store', (): void 
     await a.get<Kysely<Database>>(KYSELY_PRIMARY).destroy()
     await a.get<Kysely<Database>>(KYSELY_REPLICA).destroy()
     const before = upstreamCalls
+    const lrclibBefore = lrclibCalls
 
     const hit = await getAs(a, client, hitPath)
-    const miss = await getAs(a, client, freshPath())
+    const miss = await getAs(a, client, '/v1/lrclib/api/get?artist=real&track=outage')
+    const paced = await getAs(a, client, freshPath())
 
     // A proxied request needs neither: the token is verified from its
     // signature, and the budget falls back to the in-process limiter.
@@ -155,7 +161,10 @@ describe('proxied requests through two workers on a real state store', (): void 
     expect(hit.headers['x-cache']).toBe('HIT')
     expect(miss.status).toBe(200)
     expect(miss.headers['x-cache']).toBe('MISS')
-    expect(upstreamCalls).toBe(before + 1)
+    expect(lrclibCalls).toBe(lrclibBefore + 1)
+    // Last.fm's pace is shared through the state store: without it a miss is refused.
+    expect(paced.status).toBe(429)
+    expect(upstreamCalls).toBe(before)
     const insuranceAfter = (a.get(MetricsService).snapshot() as { budget: { insurance: number } })
       .budget.insurance
     expect(insuranceAfter).toBeGreaterThan(insuranceBefore)

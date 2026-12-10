@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # The major the image (Dockerfile) and mise (.mise.toml) pin. package.json
           # only states a minimum, so reading it there ran CI on whatever was newest.
@@ -45,7 +45,7 @@ jobs:
     # which is all test/block-network.ts lets a spec reach.
     services:
       postgres:
-        image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        image: postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
         env:
           POSTGRES_USER: proxy
           POSTGRES_PASSWORD: proxy-dev-password
@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # The major the image (Dockerfile) and mise (.mise.toml) pin. package.json
           # only states a minimum, so reading it there ran CI on whatever was newest.

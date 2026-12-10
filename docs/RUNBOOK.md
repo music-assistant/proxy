@@ -31,8 +31,8 @@ port):
     `Address limiter unavailable (<error class>); request not limited`)
   - `fleet.refused.musicbrainz.background` / `.interactive` (mirror misses the
     fleet cap refused; those a cool-down kept back are
-    `providers.musicbrainz.coolDownRefused`), `fleet.insurance` and
-    `fleet.unavailable`; see "MusicBrainz fleet cap"
+    `providers.musicbrainz.coolDownRefused`) and `fleet.unavailable` (refused
+    because the state Valkey gave no verdict); see "MusicBrainz fleet cap"
   - `aggregate.total.<kind>.complete` / `.incomplete` and
     `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
@@ -48,6 +48,27 @@ port):
   plain text; `debug` and `verbose` are off, and requests are not logged.
   `LOG_LEVEL` changes none of this: it sets the level of the request log,
   which only a development process writes.
+  - No application log line holds what a client looked up: a URL keeps only the words
+    that name an endpoint, with every other path segment as `<id>` and every
+    query value as `<v>` (`/v1/spotify/v1/albums/<id>?market=<v>`). nginx's
+    access log shows the same, from the app's `X-Log-Path` header; a request
+    nginx answers itself (its own `403`, `404`, `413` and `429`, or a `502`
+    or `504`) shows a fixed label instead: `/v1/<id>` under `/v1/`, the
+    exact path for `/register`, `/token` and the closed node paths, else
+    `/<id>`. A real endpoint word or parameter name that shows as `<id>` or
+    `<v>` is missing from the lists in `src/proxy/log-url.ts`.
+  - nginx's error log is the exception: an entry (a worker that timed out or
+    refused the connection) holds the full request line, ids and query values
+    included, and nginx cannot be told otherwise. Keep it readable by the nginx
+    and ops groups only, rotate it quickly, and filter it before it leaves the
+    host.
+  - An upstream that cannot be reached or answers badly logs `Upstream fetch
+    failed for <provider> <url>: <failure> (logged at most once a minute per
+    provider)`, where `<failure>` is `timeout` or an error class with its
+    system code, such as `TypeError (ECONNREFUSED)`; or `Upstream redirect
+    refused`, `Upstream body too large` or `Upstream body dropped` in the same
+    shape. Each is logged at most once a minute per provider;
+    `/metrics` `providers.<name>.upstreamError` counts every failure.
 
 Commands below never put a password on the command line, where `ps` and the
 shell history would keep it: `valkey-cli --askpass` prompts for it, and
@@ -390,9 +411,12 @@ does not hold Apple's key). It only reads `exp`.
 ## State Valkey outage
 
 The state Valkey (`STATE_REDIS_URL`, `noeviction`, AOF on) holds the budget
-counters, the per-address `/register` and `/token` limits, assertion `jti`
-replay keys, the revoked-set mirror, the `last_seen_at` counts and the outage
-registration queue. It is separate from the cache Valkey (`REDIS_URL`).
+counters, the per-address `/register` and `/token` limits, the Last.fm pace
+window (`pace:lastfm`), the MusicBrainz fleet cap windows (`fleet:musicbrainz:*`),
+the provider cool-downs (`cooldown:<provider>`), the aggregate refresh marks
+(`aggrefresh:*`), assertion `jti` replay keys, the revoked-set mirror, the
+`last_seen_at` counts and the outage registration queue. It is separate from
+the cache Valkey (`REDIS_URL`).
 
 ### What happens
 
@@ -405,11 +429,20 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   unreachable), the request is let through: `Budget limiter unavailable; miss
   not charged` or `Address limiter unavailable; request not limited`. These
   limits are abuse control, not access control.
-- **The MusicBrainz fleet cap** falls back to an in-memory limiter per worker
-  too, each allowing the cap divided by `WORKERS_PER_NODE`, rounded up. Unlike
-  the budget it fails **closed**: with no verdict at all, the miss is refused
-  (`Fleet cap unavailable (<error class>); miss refused`) and the aggregate
-  answers from the cache, because the cap protects the mirror.
+- **Last.fm misses** are refused, because its per-address rate (`pace:lastfm`)
+  is counted only in the state Valkey and going over it could get the shared
+  key suspended. A stale copy is served when held, otherwise an uncharged `429`
+  with `Retry-After: 1`. Logged as `Upstream pacing unavailable (...); request
+  refused`, counted as `paceRefused` for `lastfm` in `/metrics`. Hits are
+  unaffected.
+- **MusicBrainz mirror misses** are refused, because the fleet cap
+  (`fleet:musicbrainz:*`) is counted only in the state Valkey and workers
+  counting on their own could together go over what the mirror allows. The
+  aggregate answers from the cache (fresh or stale); a piece it holds no copy
+  of is left out (`complete: false`, uncharged). Logged as `Fleet cap
+  unavailable (<error class>); miss refused`, counted as `fleet.unavailable`.
+  Nothing is counted during the outage, so afterwards the cap goes on from what
+  the shared windows hold.
 - **Provider cool-downs** are kept by each worker on its own, without
   backoff: a `429` (or a failure of the mirror) rests that provider only on
   the worker that got it
@@ -423,7 +456,7 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
 - `last_seen_at` counts are dropped (debug log only).
 - `/register` still works while Postgres is up. If Postgres is down too,
   `/register` answers `503`.
-- Proxy requests and the cache are unaffected. Tokens are still issued.
+- Other proxy requests and the cache are unaffected. Tokens are still issued.
 
 A store that answers but refuses writes (out of memory under `noeviction`) is
 not "down": the replay check then fails **closed** and `/token` answers `503`
@@ -453,8 +486,6 @@ deployment below that:
   background lookups (`priority=low`, Music Assistant's link runs) may take
   (`fleet:musicbrainz:background:<minute>`). The rest stays free for a user who is
   waiting.
-- `WORKERS_PER_NODE` (default 4): set it to the node's real worker count, so
-  the per-worker fallback during a state Valkey outage adds up to the cap.
 - `AGGREGATE_MAX_POINTS` (12) and `AGGREGATE_DEADLINE_MS` (5000) bound one
   aggregate; leave them unless the contract with Music Assistant changes.
 - `MUSICBRAINZ_BASE_URL`: the mirror, when it is not the OHF one.
@@ -495,8 +526,8 @@ workers one at a time to apply it.
   it, blocks the proxy: allow the proxy's address or User-Agent
   (`PROXY_USER_AGENT`) there. Meanwhile aggregates answer from the cache or
   come back `complete: false`.
-- `fleet.insurance` climbing: the state Valkey is unreachable, and each worker
-  enforces its share of the cap on its own (see "State Valkey outage").
+- `fleet.unavailable` climbing: the state Valkey is unreachable, and every
+  mirror miss is refused until it is back (see "State Valkey outage").
 
 ---
 

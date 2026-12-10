@@ -43,6 +43,8 @@ export interface AggregateQuery {
   background: boolean
   /** `refresh=1`: a user's forced refresh. */
   refresh: boolean
+  /** Albums only: false for `listing=0`, which leaves the release group listing out. */
+  listing: boolean
   /** The normalized evidence: names the item for the refresh limit. */
   itemKey: string
 }
@@ -85,6 +87,7 @@ const RULES: Record<string, ParamRule> = {
     normalize: (value) => (value === 'low' ? value : undefined),
   },
   refresh: { kinds: ALL_KINDS, max: 1, normalize: (value) => (value === '1' ? value : undefined) },
+  listing: { kinds: ['album'], max: 1, normalize: (value) => (value === '0' ? value : undefined) },
 }
 
 /** The parameters that count as evidence, in the order the item key lists them. */
@@ -147,6 +150,7 @@ export function parseAggregateQuery(kind: AggregateKind, rawQuery: string): Aggr
     services: [...new Set((one('services')?.split(',') ?? []).map((entry) => entry.split(':')[0]))],
     background: one('priority') === 'low',
     refresh: one('refresh') === '1',
+    listing: one('listing') !== '0',
     itemKey: itemKey.toString(),
   }
 }

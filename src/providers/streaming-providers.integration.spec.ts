@@ -95,7 +95,7 @@ describe('spotify and tidal through the proxy', (): void => {
 
     expect([first.status, second.status]).toEqual([200, 200])
     expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'HIT'])
-    expect(first.headers['cache-control']).toBe('private, max-age=21600')
+    expect(first.headers['cache-control']).toBe('private, max-age=2592000')
     expect(upstream.calls).toEqual([
       {
         url: `https://api.spotify.com/v1/albums/${album}`,
@@ -111,7 +111,7 @@ describe('spotify and tidal through the proxy', (): void => {
     const second = await api().get(path)
 
     expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'HIT'])
-    expect(first.headers['cache-control']).toBe('private, max-age=86400')
+    expect(first.headers['cache-control']).toBe('private, max-age=2592000')
     expect(upstream.calls).toEqual([
       {
         url: `https://openapi.tidal.com/v2/albums/${album}?countryCode=US`,
@@ -349,16 +349,16 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
   const spent = async (client: string): Promise<number> =>
     (await app.get<BudgetLimiters>(BUDGET_LIMITERS).sustained.get(client))?.consumedPoints ?? 0
 
-  it('keeps a page past ten minutes while the snapshot holds, fetching the page once', async (): Promise<void> => {
+  it('keeps a page past the half-hour lookup while the snapshot holds, fetching the page once', async (): Promise<void> => {
     const path = page()
     const first = await authedRequest(app).get(path)
-    minutes(11)
+    minutes(31)
     const second = await authedRequest(app).get(path)
 
     expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'HIT'])
     expect(second.body).toEqual(first.body)
     expect(pages).toHaveLength(1)
-    // The lookup itself is ten-minute data, so it was asked again.
+    // The lookup itself is half-hour data, so it was asked again.
     expect(lookups).toHaveLength(2)
     // The upstream URL is the page as asked: the snapshot is in the key only.
     expect(pages[0]).toMatch(/^https:\/\/api\.spotify\.com\/v1\/playlists\/pl\d+\/items\?/)
@@ -368,7 +368,7 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
   it('fetches the page again once the snapshot changes', async (): Promise<void> => {
     const path = page()
     const first = await authedRequest(app).get(path)
-    minutes(11)
+    minutes(31)
     lookupAnswer = snapshotIs('AAAAAyChangedSnapshot0000000000000')
     const second = await authedRequest(app).get(path)
 
@@ -383,8 +383,8 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     minutes(4)
     const hit = await authedRequest(app).get(path)
 
-    expect(miss.headers['cache-control']).toBe('private, max-age=600')
-    expect(hit.headers['cache-control']).toBe('private, max-age=600')
+    expect(miss.headers['cache-control']).toBe('private, max-age=1800')
+    expect(hit.headers['cache-control']).toBe('private, max-age=1800')
     // The lookup was fetched four minutes ago; that is how old the page's
     // warrant is, whenever the page itself was stored.
     expect(hit.headers['age']).toBe('240')
@@ -400,7 +400,7 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     )
 
     expect(next.headers['x-cache']).toBe('MISS')
-    expect(next.headers['cache-control']).toBe('private, max-age=600')
+    expect(next.headers['cache-control']).toBe('private, max-age=1800')
     expect(next.headers['age']).toBe('240')
     expect(lookups).toHaveLength(1)
   })
@@ -419,18 +419,18 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     ['an overlong snapshot id', snapshotIs('A'.repeat(129))],
     ['a numeric snapshot id', (): Response => new Response('{"snapshot_id":42}', { status: 200 })],
     ['an array', (): Response => new Response('[{"snapshot_id":"AAAA"}]', { status: 200 })],
-  ])('falls back to the unkeyed ten-minute page on %s', async (_label, answer): Promise<void> => {
+  ])('falls back to the unkeyed half-hour page on %s', async (_label, answer): Promise<void> => {
     lookupAnswer = answer
     const path = page()
 
     const first = await authedRequest(app).get(path)
-    minutes(5)
+    minutes(15)
     const within = await authedRequest(app).get(path)
-    minutes(6)
+    minutes(16)
     const after = await authedRequest(app).get(path)
 
     expect(first.status).toBe(200)
-    expect(first.headers['cache-control']).toBe('private, max-age=600')
+    expect(first.headers['cache-control']).toBe('private, max-age=1800')
     expect([within.headers['x-cache'], after.headers['x-cache']]).toEqual(['HIT', 'MISS'])
     expect(pages).toHaveLength(2)
   })
@@ -464,7 +464,7 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     expect(await spent(warm)).toBe(0)
 
     // A page behind an expired lookup costs the lookup, not the page too.
-    minutes(11)
+    minutes(31)
     const later = freshClient()
     await getAs(later, path).expect(200)
     expect(await spent(later)).toBe(2)
@@ -486,7 +486,7 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     async (_label, failure): Promise<void> => {
       const path = page()
       await authedRequest(app).get(path).expect(200)
-      minutes(11)
+      minutes(31)
       lookupAnswer = failure
 
       const res = await authedRequest(app).get(path)
@@ -494,8 +494,8 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
       expect(res.status).toBe(200)
       expect(res.headers['x-cache']).toBe('STALE')
       // Stale to the client as well: older than the lifetime it is given.
-      expect(res.headers['cache-control']).toBe('private, max-age=600')
-      expect(res.headers['age']).toBe('660')
+      expect(res.headers['cache-control']).toBe('private, max-age=1800')
+      expect(res.headers['age']).toBe('1860')
       expect(pages).toHaveLength(1)
     },
   )
@@ -565,7 +565,7 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
     const res = await authedRequest(app).get(page())
 
     expect(res.status).toBe(404)
-    // The page row's negative TTL, not the snapshot's ten minutes.
+    // The page row's negative TTL, not the snapshot's half hour.
     expect(res.headers['cache-control']).toBe('private, max-age=3600')
   })
 

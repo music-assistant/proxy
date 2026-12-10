@@ -70,7 +70,7 @@ Every route is behind the token guard unless it is marked public; there is no sw
 | `spotify`      | https://api.spotify.com             | 6h          | 2         | minted app token        |
 | `tidal`        | https://openapi.tidal.com           | 24h         | 2         | minted app token        |
 
-"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, playlists, Radio Paradise now-playing at 30 seconds) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
+"Default TTL" is the provider's default policy row; per-path rows (search, code lookups, item details, playlists, Radio Paradise now-playing at 30 seconds) set their own. "Miss cost" is the budget points one upstream fetch costs the client that leads it, before the new-key ramp.
 
 Injected keys are shared **app-level** keys, never per-user credentials. Eight of the fifteen providers are credentialed; the other seven are anonymous. `spotify` and `tidal` carry a bearer token the proxy mints for itself with the OAuth client-credentials grant (`SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`, `TIDAL_APP_CLIENT_ID`/`TIDAL_APP_CLIENT_SECRET`), never a user's token. The `theaudiodb` and `radiobrowser` base URLs are pinned to the hosts that answer directly (`www.` and `all.`) so no credentialed request has to survive a redirect.
 
@@ -79,7 +79,7 @@ Each of the eight credentialed providers is limited to part of its host; anythin
 - `theaudiodb`: `/api/v2/` only (v1 spells the key in the path and is refused - see the caveat below; the rest of the host is the web site)
 - `fanarttv`: `/v3/` only
 - `applemusic`: `/v1/catalog/` only (`/v1/me/` needs a per-user token this proxy does not hold)
-- `lastfm`: `/2.0/` only
+- `lastfm`: `/2.0/` only, at most 4 upstream requests a second per egress address (`UPSTREAM_EGRESS_ID`)
 - `acoustid`: `/v2/lookup` only
 - `qobuz`: `/api.json/0.2/` only, minus `user/login`, `user/logout`, the `favorite/*` and `playlist/*` mutations, and `track/getFileUrl`
 - `spotify`: `/v1/albums`, `/v1/artists`, `/v1/tracks` and `/v1/search`, plus `/v1/playlists/{id}` and its `/tracks`, `/items` and `/images` only. Nothing under `/v1/me`, `/v1/users` or `/v1/browse`, no player or library. A private playlist answers `404` to the app token (cached for an hour); call Spotify directly with the user's token for it.
@@ -153,8 +153,8 @@ All configuration is provided via environment variables. [`.env.example`](.env.e
 - **Stores:** `REDIS_URL` (cache), `STATE_REDIS_URL` (state, a separate `noeviction` instance), `DATABASE_URL`, `DATABASE_REPLICA_URL`, `MIGRATE_DATABASE_URL` (read only by `dist/migrate.js`).
 - **Authentication:** `AUTH_ISSUER`, `AUTH_SIGNING_JWK` (required), `AUTH_VERIFICATION_JWKS` (rotation), `AUTH_TOKEN_TTL_SECONDS`, `IP_HASH_SALT` (required), `TRUST_PROXY`, and the per-address limits `REGISTER_LIMIT_PER_HOUR`, `REGISTER_LIMIT_PER_DAY`, `REGISTER_BLOCK_SECONDS`, `TOKEN_LIMIT_PER_HOUR`.
 - **Budget:** `BUDGET_POINTS_PER_MINUTE`, `BUDGET_BURST_POINTS`, `BUDGET_BURST_WINDOW_SECONDS`, `BUDGET_BLOCK_SECONDS`, and `BUDGET_RAMP_EXEMPT_UNTIL` (keys registered before this date get the full budget at once instead of the new-key ramp; unset by default).
-- **Aggregate and MusicBrainz:** `AGGREGATE_MAX_POINTS` (12), `AGGREGATE_DEADLINE_MS` (5000), `MUSICBRAINZ_BASE_URL` (the OHF mirror when unset), the fleet cap `MUSICBRAINZ_FLEET_MISSES_PER_MINUTE` (100) and `MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE` (70), and `WORKERS_PER_NODE` (4), which divides the cap per worker while the state Valkey is down.
-- **Outbound:** User-Agent, timeout, download and storage caps.
+- **Aggregate and MusicBrainz:** `AGGREGATE_MAX_POINTS` (12), `AGGREGATE_DEADLINE_MS` (5000), `MUSICBRAINZ_BASE_URL` (the OHF mirror when unset), the fleet cap `MUSICBRAINZ_FLEET_MISSES_PER_MINUTE` (100) and `MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE` (70); while the state Valkey is down, mirror misses are refused.
+- **Outbound:** User-Agent, timeout, download and storage caps, and `UPSTREAM_EGRESS_ID` (workers behind one outgoing address share Last.fm's 4 requests a second; unset, the whole deployment shares them).
 - **Provider credentials,** in three groups: six injected into upstream requests, four used only to mint the proxy's own Spotify and Tidal app tokens, and seven held but never sent anywhere. All are optional; leaving an injected or minting one unset takes that provider out of service (`404`). `TIDAL_PLAYLISTS_ENABLED=false` removes Tidal playlists. The Tidal minting pair may be the same client as MA's device-login pair.
 - **TTL overrides:** `TTL_FLOOR_<KEY>` sets a provider's default policy row.
 - **Build metadata:** `GIT_COMMIT`.
@@ -167,6 +167,7 @@ Error reporting is off unless `SENTRY_DSN` is set. It can be set in `.env`.
 - The proxy only ever talks to the allowlisted provider hosts; the client controls the path and query, never the host.
 - Routes are case-sensitive and the upstream path is read only from directly after `/v1/<provider>/`, so `/METRICS` or `/V1/...` do not route. Edge rules can match the documented spellings exactly.
 - All configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key. Minted tokens are never stored.
+- No application log line and no nginx access log line keeps what a client looked up: a URL there keeps only the endpoint words of its path and the names of known query parameters (`/v1/spotify/v1/albums/<id>?market=<v>`), and no line quotes an upstream's error body. nginx's error log is the exception: it records the full request line of a request that failed at a worker, so it needs restricted access, short retention and filtering before export.
 - A request that carries credential material of its own is refused with `400`: a provider or user bearer token, a known key parameter, a known key header, or - for a provider that documents a key at a fixed path position, today only `theaudiodb` v1 - a credential path segment. Matching is case-insensitive and tolerant of spelling tricks. The error names the parameter, header or position; it never echoes the value. The check runs before the provider is resolved, so it answers identically whether or not this deployment holds that provider's key.
 - An unknown provider, an unconfigured one and a path outside an allowlist all answer the same `404`, byte for byte.
 - For credentialed providers, upstream `401`/`403` become a proxy-owned `502`, upstream error bodies are replaced, and the `Retry-After` of a `429` is rounded up to the next of 5, 15, 30, 60, 120 or 300 seconds (enough to back off by, too coarse to read the shared key's quota from), so callers cannot use the proxy to probe the state of a shared key.

@@ -1,6 +1,8 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { scrubText } from '../credentials/redaction.js'
 import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
+import { errorClass } from '../shared/limiter-errors.js'
+import { redactUrlForLog } from './log-url.js'
 import { UpstreamResponse } from './proxy.models.js'
 import {
   MAX_REDIRECTS,
@@ -13,6 +15,9 @@ import {
 export type FetchFn = typeof fetch
 export const UPSTREAM_FETCH = Symbol('UPSTREAM_FETCH')
 
+/** How often one provider's warning of one kind is logged: once a minute. */
+const WARNING_INTERVAL_MS = 60_000
+
 /**
  * Thin wrapper around an injected fetch with timeout, redirect and size guards.
  * Network failures and timeouts are surfaced as UpstreamException.
@@ -21,8 +26,14 @@ export const UPSTREAM_FETCH = Symbol('UPSTREAM_FETCH')
 export class UpstreamClient {
   private readonly logger = new Logger(UpstreamClient.name)
 
+  /** The clock the warning limit reads; replaceable in specs. */
+  now: () => number = (): number => Date.now()
+
   /** Body bytes held by fetches that have not returned yet, across all requests. */
   private downloading = 0
+
+  /** When each provider's warning of each kind was last logged (epoch ms). */
+  private readonly warnedAt = new Map<string, number>()
 
   constructor(@Inject(UPSTREAM_FETCH) private readonly fetchFn: FetchFn) {}
 
@@ -37,15 +48,20 @@ export class UpstreamClient {
    * Redirects are followed here rather than by fetch (see followRedirects).
    *
    * Only `safeUrl` (never the real, possibly secret-bearing `url`) appears in
-   * logs and exceptions. It is required rather than defaulted to `url`: a
-   * caller that forgets it must not silently start leaking the real URL into
-   * every log line, exception and error report.
-   * @param input - The URL, its loggable variant, method, headers and limits.
+   * exceptions, and in warnings only with its ids and query values removed. It
+   * is required rather than defaulted to `url`: a caller that forgets it must
+   * not silently start leaking the real URL into every log line, exception and
+   * error report. Each kind of warning is logged at most once a minute per
+   * provider.
+   * @param input - The provider, the URL, its loggable variant, method, headers
+   * and limits.
    * @returns The upstream status, lower-cased headers, body buffer and tooLarge flag.
    * @throws UpstreamException on network failure, timeout, a refused redirect
    * or an oversized body.
    */
   async fetch(input: {
+    /** The provider key, named in the warnings. */
+    provider: string
     url: string
     safeUrl: string
     method: 'GET' | 'HEAD'
@@ -57,6 +73,8 @@ export class UpstreamClient {
     maxFetchBytes: number
     /** Cap on body bytes held by all fetches in progress. Unlimited when absent. */
     maxDownloadingBytes?: number
+    /** How many redirects to follow; MAX_REDIRECTS when absent. */
+    maxRedirects?: number
   }): Promise<UpstreamResponse> {
     const safeUrl = input.safeUrl
     const controller = new AbortController()
@@ -79,11 +97,12 @@ export class UpstreamClient {
       if (error instanceof UpstreamException) {
         throw error
       }
-      // Scrubbed before it is logged, not only inside the exception: fetch
-      // quotes a header value it refuses ("... is an invalid header value"),
-      // and the headers here carry injected credentials.
+      // Scrubbed for the exception: fetch quotes a header value it refuses
+      // ("... is an invalid header value"), and the headers here carry injected
+      // credentials. The warning gets no message at all, since fetch may quote
+      // the URL too, only fixed words for what failed.
       const message = scrubText(error instanceof Error ? error.message : String(error))
-      this.logger.warn(`Upstream fetch failed for ${safeUrl}: ${message}`)
+      this.warnOncePerMinute(input.provider, 'fetch failed', safeUrl, fetchFailure(error))
       throw new UpstreamException(safeUrl, undefined, `Upstream request failed: ${message}`)
     } finally {
       clearTimeout(timer)
@@ -99,24 +118,28 @@ export class UpstreamClient {
    * pointed. Here each target is checked first (redirectRefusal), and once a
    * hop leaves the original origin the injected credentials stay behind for
    * the rest of the chain.
-   * @param input - The URL, its loggable variant, method, headers and the
-   * names of the injected credential headers.
+   * @param input - The provider, the URL, its loggable variant, method, headers
+   * and the names of the injected credential headers.
+   * @param input.provider - The provider key, named in the warning.
    * @param input.url - The URL to request.
    * @param input.safeUrl - Its loggable variant.
    * @param input.method - The request method.
    * @param input.headers - The outbound headers.
    * @param input.credentialHeaders - Header names carrying an injected credential.
+   * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
    * @param signal - Aborts the whole chain at the request's deadline.
    * @returns The final response, and whether it came from another origin.
    * @throws UpstreamException for a refused redirect or too many of them.
    */
   private async followRedirects(
     input: {
+      provider: string
       url: string
       safeUrl: string
       method: 'GET' | 'HEAD'
       headers: Record<string, string>
       credentialHeaders?: readonly string[]
+      maxRedirects?: number
     },
     signal: AbortSignal,
   ): Promise<{ res: Response; crossOrigin: boolean }> {
@@ -141,9 +164,11 @@ export class UpstreamClient {
 
       // Reasons are fixed text: the target itself may carry anything.
       const refusal =
-        hops >= MAX_REDIRECTS ? 'too many redirects' : redirectRefusal(original, target)
+        hops >= (input.maxRedirects ?? MAX_REDIRECTS)
+          ? 'too many redirects'
+          : redirectRefusal(original, target)
       if (refusal !== undefined) {
-        this.logger.warn(`Upstream redirect refused for ${input.safeUrl}: ${refusal}`)
+        this.warnOncePerMinute(input.provider, 'redirect refused', input.safeUrl, refusal)
         throw new UpstreamException(
           input.safeUrl,
           undefined,
@@ -163,7 +188,8 @@ export class UpstreamClient {
    * exceeded, or once the bytes held by every download in progress exceed
    * maxDownloadingBytes, rather than buffering an unbounded payload in memory.
    * @param res - The fetch response whose body to consume.
-   * @param limits - The loggable URL and the two caps.
+   * @param limits - The provider, the loggable URL and the two caps.
+   * @param limits.provider - The provider key, named in the warning.
    * @param limits.safeUrl - The loggable URL used in the exception on overflow.
    * @param limits.maxFetchBytes - The hard cap on this response's bytes.
    * @param limits.maxDownloadingBytes - The cap on bytes held by all downloads.
@@ -175,14 +201,19 @@ export class UpstreamClient {
    */
   private async readBody(
     res: Response,
-    limits: { safeUrl: string; maxFetchBytes: number; maxDownloadingBytes?: number },
+    limits: {
+      provider: string
+      safeUrl: string
+      maxFetchBytes: number
+      maxDownloadingBytes?: number
+    },
     held: { bytes: number },
   ): Promise<Buffer> {
     if (res.body === null) {
       return Buffer.alloc(0)
     }
 
-    const { safeUrl, maxFetchBytes } = limits
+    const { provider, safeUrl, maxFetchBytes } = limits
     const maxDownloading = limits.maxDownloadingBytes ?? Number.POSITIVE_INFINITY
     const reader = res.body.getReader()
     const chunks: Uint8Array[] = []
@@ -196,7 +227,12 @@ export class UpstreamClient {
       total += value.length
       if (total > maxFetchBytes) {
         await reader.cancel()
-        this.logger.warn(`Upstream body for ${safeUrl} exceeded MAX_FETCH_BYTES (${maxFetchBytes})`)
+        this.warnOncePerMinute(
+          provider,
+          'body too large',
+          safeUrl,
+          `exceeded MAX_FETCH_BYTES (${maxFetchBytes})`,
+        )
         throw new UpstreamException(
           safeUrl,
           undefined,
@@ -207,8 +243,11 @@ export class UpstreamClient {
       this.downloading += value.length
       if (this.downloading > maxDownloading) {
         await reader.cancel()
-        this.logger.warn(
-          `Upstream body for ${safeUrl} dropped: downloads in progress exceeded MAX_DOWNLOADING_BYTES (${maxDownloading})`,
+        this.warnOncePerMinute(
+          provider,
+          'body dropped',
+          safeUrl,
+          `downloads in progress exceeded MAX_DOWNLOADING_BYTES (${maxDownloading})`,
         )
         throw new UpstreamException(
           safeUrl,
@@ -229,4 +268,45 @@ export class UpstreamClient {
   downloadingBytes(): number {
     return this.downloading
   }
+
+  /**
+   * Logs a warning about an upstream request at most once a minute per provider
+   * and kind, with the URL's ids and query values removed.
+   * @param provider - The provider key.
+   * @param kind - What went wrong, in fixed words.
+   * @param safeUrl - The URL the request went to.
+   * @param detail - The cause, free of secrets.
+   * @returns Nothing.
+   */
+  private warnOncePerMinute(provider: string, kind: string, safeUrl: string, detail: string): void {
+    const key = `${provider} ${kind}`
+    const now = this.now()
+    const warnedAt = this.warnedAt.get(key)
+    if (warnedAt !== undefined && now - warnedAt < WARNING_INTERVAL_MS) {
+      return
+    }
+    this.warnedAt.set(key, now)
+    this.logger.warn(
+      `Upstream ${kind} for ${provider} ${redactUrlForLog(safeUrl)}: ${detail} ` +
+        '(logged at most once a minute per provider)',
+    )
+  }
+}
+
+/**
+ * Names a failed fetch in fixed words: `timeout` when the deadline aborted it,
+ * else its error class with the system error code of its cause, such as
+ * `TypeError (ECONNREFUSED)`.
+ * @param error - What the fetch threw.
+ * @returns The failure, never the error's message.
+ */
+function fetchFailure(error: unknown): string {
+  const kind = errorClass(error)
+  if (kind === 'AbortError') {
+    return 'timeout'
+  }
+  const code = (error as { cause?: { code?: unknown } } | null | undefined)?.cause?.code
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+    ? `${kind} (${code})`
+    : kind
 }

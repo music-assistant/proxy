@@ -254,10 +254,6 @@ export class EnvironmentVariables {
   })
   MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE: string = '70'
 
-  // Workers on this node. While the state store is down, each worker allows a
-  // fleet cap divided by this number, so the node as a whole stays under it.
-  @Matches(POSITIVE_INTEGER, { message: 'WORKERS_PER_NODE must be a positive integer' })
-  WORKERS_PER_NODE: string = '4'
   // End of the rollout window: a key registered before it gets the full budget
   // at once instead of the new-key ramp. Unset keeps the ramp for every key.
   @WhenSet('BUDGET_RAMP_EXEMPT_UNTIL')
@@ -325,6 +321,16 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsNumberString()
   UPSTREAM_TIMEOUT_MS?: string
+
+  // The outgoing address this worker's upstream requests leave from, for limits
+  // an upstream applies per calling address (Last.fm). Workers that share one
+  // set the same value. Unset: the whole deployment counts as one address.
+  @WhenSet('UPSTREAM_EGRESS_ID')
+  @Matches(/^[A-Za-z0-9._:-]{1,64}$/, {
+    message:
+      'UPSTREAM_EGRESS_ID must be 1 to 64 letters, digits, dots, colons, dashes or underscores',
+  })
+  UPSTREAM_EGRESS_ID?: string
 
   @IsOptional()
   @IsNumberString()

@@ -10,7 +10,12 @@ import { runtimeSecretValues } from '../credentials/redaction.js'
 import { ConfigService } from '@nestjs/config'
 import { ProviderConfigService } from '../config/provider-config.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
-import { ProviderDefinition, ProviderKey, ResolvedProvider } from '../providers/provider.types.js'
+import {
+  type BodyError,
+  ProviderDefinition,
+  ProviderKey,
+  ResolvedProvider,
+} from '../providers/provider.types.js'
 import {
   injectedCredentialNames,
   isPathAllowed,
@@ -29,7 +34,9 @@ import {
 } from './cache-key.service.js'
 import { CoolDownService, DEFAULT_COOL_DOWN_SEC, MAX_COOL_DOWN_SEC } from './cool-down.service.js'
 import { SingleFlightService } from './single-flight.service.js'
+import { type PaceOutcome, UpstreamPacer } from './upstream-pacer.js'
 import { UpstreamClient } from './upstream-client.js'
+import { redactUrlForLog } from './log-url.js'
 import {
   buildOutboundHeaders,
   filterStoredResponseHeaders,
@@ -67,23 +74,6 @@ const CREDENTIALED_COOL_DOWN_STEPS_SEC = [5, 15, 30, 60, 120, MAX_COOL_DOWN_SEC]
  */
 const MAX_FLIGHT_ATTEMPTS = 3
 
-/** Characters of an upstream error body rendered into the debug log. */
-export const UPSTREAM_EXCERPT_CHARS = 300
-
-/**
- * Bytes of an upstream error body decoded before redaction runs.
- *
- * Redaction has to see a whole secret to mask it, so it runs on the decoded
- * prefix rather than on the excerpt; the cap is what keeps a multi-megabyte
- * error body from being stringified on the error path. For a secret to be cut in
- * half by the cap AND still show its prefix inside the rendered excerpt, its
- * encoding would have to be longer than the distance between them. The longest
- * is a minted token (MAX_TOKEN_LENGTH characters) with every character written
- * as a six-byte JSON `\\u00XX` escape, which the escaped matcher still masks only
- * when it sees all of it; the cap covers that plus the excerpt with room to
- * spare, and a spec holds it there.
- */
-export const UPSTREAM_DECODE_BYTES = 32 * 1024
 const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
 const DEFAULT_MAX_DOWNLOADING_BYTES = 536870912
@@ -211,7 +201,10 @@ export interface InternalRequest {
   callerText?: boolean
   /** Told once a miss this request leads is charged, with the points and the miss cost. */
   onPaid?: (points: number, missCost: number) => void
-  /** Told when the caller's budget or the fleet cap refused a miss this request led. */
+  /**
+   * Told when the caller's budget refused a miss this request led, or the fleet
+   * cap refused a miss it led or waited on.
+   */
   onRefused?: (refusal: MissRefusal) => void
   /** Told the upstream's status when a miss this request led was fetched. */
   onFetched?: (status: number) => void
@@ -229,7 +222,10 @@ interface Payment {
   refresh?: boolean
   /** The miss is background work, for the fleet cap's background share. */
   background?: boolean
-  /** Told when this caller's budget or the fleet cap refused the miss it led. */
+  /**
+   * Told when this caller's budget refused the miss it led, or the fleet cap
+   * refused the miss it led or waited on.
+   */
   onRefused?: (refusal: MissRefusal) => void
   /** Told the upstream's status once the miss this request leads was fetched. */
   onFetched?: (status: number) => void
@@ -238,6 +234,14 @@ interface Payment {
    * no minted token right now). Nothing will be fetched, so nothing is charged.
    */
   unreachable?: () => boolean
+  /** Takes an upstream slot for this request (paceMiss). */
+  pace?: () => Promise<PacedMiss>
+}
+
+/** The outcome of paceMiss: UpstreamPacer's, or the hit found after the wait. */
+interface PacedMiss extends PaceOutcome {
+  /** The entry another worker stored while this request waited for a slot. */
+  hit?: ProxyResult
 }
 
 /**
@@ -253,8 +257,8 @@ interface GuardedRequest {
   /** Canonical upstream path, exactly as the cache key and the URL builder use it. */
   normPath: string
   /**
-   * Loggable variant of normPath: a credential segment the caller put in the
-   * path is masked, and so is every configured secret of ours.
+   * Loggable variant of normPath: only its endpoint words stay, and a credential
+   * segment the caller put in the path reads `REDACTED`.
    */
   safePath: string
   /** The inbound query with every credential-shaped parameter removed. */
@@ -293,6 +297,7 @@ export class ProxyService {
     private readonly budget: BudgetService,
     private readonly minters: MinterRegistry,
     private readonly fleetCap: FleetCapService,
+    private readonly pacer: UpstreamPacer,
     private readonly coolDown: CoolDownService,
   ) {}
 
@@ -503,13 +508,13 @@ export class ProxyService {
    * playlist does.
    *
    * The snapshot comes from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`,
-   * served through the same cache as any request: its own entry, its own row
-   * (10 minutes), single-flighted. Then:
+   * served through the same cache as any request: its own entry under the
+   * playlist-head row, single-flighted. Then:
    * - a 2xx with a snapshot id appends it to the page's key (never its URL),
    *   and the page is stored for the keyed TTL;
    * - a 2xx without one (a body that is not a small JSON object with a
-   *   token-shaped `snapshot_id`) falls back to the unkeyed page and its own
-   *   10-minute row;
+   *   token-shaped `snapshot_id`) falls back to the unkeyed page and its
+   *   row TTL;
    * - any other answer is the page's answer too: a 404 or 410 (a private or
    *   deleted playlist), and a failure (429, 5xx, the proxy-owned 502, a
    *   refusal), which the page would only repeat with a second upstream call,
@@ -684,7 +689,11 @@ export class ProxyService {
           payment.onFetched,
         ),
       stale,
-      { ...payment, unreachable: (): boolean => this.lacksToken(resolved) },
+      {
+        ...payment,
+        unreachable: (): boolean => this.lacksToken(resolved),
+        pace: () => this.paceMiss(request, key),
+      },
     )
   }
 
@@ -747,15 +756,45 @@ export class ProxyService {
         flightKey,
         async (): Promise<ProxyResult> => {
           led = true
-          // Before the charge, so a miss the fleet cap refuses costs the caller
-          // nothing, and a budget refusal hands the point back.
+          const chargeable = payment.prepaid !== true && payment.unreachable?.() !== true
+          // A client known to be over its budget takes no fleet point and no
+          // upstream slot.
+          if (chargeable) {
+            this.budget.assertNotRefused(request.client, request.provider)
+          }
+          // The fleet point and the upstream slot are taken before the charge,
+          // so a miss refused at either costs the caller nothing; whatever was
+          // taken goes back when a later step refuses or finds a hit.
           const ticket: FleetTicket | undefined = this.fleetCap.caps(request.provider)
             ? await this.admitToFleet(request, payment.background === true)
             : UNCAPPED_TICKET
           if (ticket === undefined) {
             throw new FleetRefusal(payment.background === true)
           }
-          if (payment.prepaid !== true && payment.unreachable?.() !== true) {
+          let paced: PacedMiss | undefined
+          if (payment.pace !== undefined) {
+            paced = await payment.pace()
+            if (paced.hit !== undefined) {
+              await ticket.release()
+              return paced.hit
+            }
+            if (paced.refusedForMs !== undefined) {
+              await ticket.release()
+              return stale !== undefined
+                ? this.serveStale(stale, request, 'paced')
+                : this.pacedRefusal(request, paced.refusedForMs)
+            }
+          }
+          if (this.coolingDown(request.provider)) {
+            // A request ahead of this one was told to back off while this one
+            // waited for its fleet point or its slot: it is not sent, and not
+            // charged.
+            await Promise.all([paced?.release(), ticket.release()])
+            return stale !== undefined
+              ? this.serveStale(stale, request, 'cool-down')
+              : this.coolDownRefusal(request)
+          }
+          if (chargeable) {
             let points: number
             try {
               points = await this.budget.charge(
@@ -764,15 +803,16 @@ export class ProxyService {
                 request.provider,
               )
             } catch (error) {
-              await ticket.release()
+              await Promise.all([paced?.release(), ticket.release()])
               throw error
             }
             payment.onPaid?.(points)
           }
           const result = await load()
           if (result.cache === 'HIT') {
-            // Another worker stored the entry meanwhile: nothing was fetched.
-            await ticket.release()
+            // Another worker stored the entry during the charge: nothing was
+            // fetched, so the slot and the fleet point go back.
+            await Promise.all([paced?.release(), ticket.release()])
           }
           return result
         },
@@ -787,9 +827,7 @@ export class ProxyService {
           if (!led && error.background && payment.background !== true) {
             continue
           }
-          if (led) {
-            payment.onRefused?.({ by: 'fleet' })
-          }
+          payment.onRefused?.({ by: 'fleet' })
           return stale !== undefined
             ? this.serveStale(stale, request, 'fleet cap')
             : this.notServed(request, 'fleet cap')
@@ -860,14 +898,19 @@ export class ProxyService {
   }
 
   /**
-   * Renders a canonical path for a log line: the caller's credential segments
-   * masked first, then every configured secret of ours.
+   * Renders a canonical path for a log line: only its endpoint words stay (see
+   * `redactUrlForLog`), and a credential segment the caller put in it reads
+   * `REDACTED`.
    * @param normPath - The canonical path.
    * @param credentialPathPrefixes - The provider's declared credential prefixes.
-   * @returns The path with both kinds of credential material masked.
+   * @returns The path as a log line may show it.
    */
   private safePath(normPath: string, credentialPathPrefixes: string[]): string {
-    return this.secrets.redact(redactPathCredentials(normPath, credentialPathPrefixes))
+    // Words first: a configured secret is masked in what is left, so masking
+    // cannot remove the search word that marks what follows it as a value.
+    return this.secrets.redact(
+      redactUrlForLog(redactPathCredentials(normPath, credentialPathPrefixes)),
+    )
   }
 
   /**
@@ -1040,18 +1083,9 @@ export class ProxyService {
   ): Promise<ProxyResult> {
     // Another concurrent request may have populated the cache while we queued.
     // A refresh fetches regardless: the entry it would find is the one it replaces.
-    const recheckHit = refresh ? null : await this.redis.get(key)
-    if (recheckHit !== null && recheckHit.freshUntil > this.nowSec()) {
-      // Counted as the hit it is. This request ran the loader rather than
-      // joining one - `coalesced` belongs to the callers that awaited someone
-      // else's flight, which SingleFlightService counts as they join - and it
-      // is answered from Redis with `X-Cache: HIT`, so counting it as a join
-      // both overstated coalescing and lost a hit.
-      this.metrics.cacheHit(request.provider)
-      this.logger.debug(
-        `HIT*   ${request.provider} ${request.method} ${request.safePath} (post-queue)`,
-      )
-      return this.toHit(recheckHit)
+    const recheckHit = refresh ? undefined : await this.recheckHit(request, key)
+    if (recheckHit !== undefined) {
+      return recheckHit
     }
 
     let fetched: { raw: UpstreamResponse; upstreamUrl: UpstreamUrl }
@@ -1081,16 +1115,18 @@ export class ProxyService {
       throw error
     }
     const { raw, upstreamUrl } = fetched
+    const bodyError = this.errorInBody(resolved, raw)
     onFetched?.(raw.status)
 
-    if (this.isCredentialStateOracle(resolved, raw.status)) {
-      // An upstream 401/403 tells the client whether our key is missing, valid,
-      // revoked or throttled. Answer with a proxy-owned failure instead, and
-      // never cache it: the credential state can change at any time.
+    if (this.isCredentialStateOracle(resolved, raw.status) || bodyError === 'credential') {
+      // An upstream 401/403, or a credential error in a 200 body, tells the
+      // client whether our key is missing, valid, revoked or throttled. Answer
+      // with a proxy-owned failure instead, and never cache it: the credential
+      // state can change at any time.
       this.metrics.upstreamAuthFailure(request.provider)
       this.logger.error(
         `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
-          `check the configured credential: ${this.upstreamErrorExcerpt(raw.body)}`,
+          'check the configured credential',
       )
       // The stale entry was fetched with a working key and says nothing about
       // the key's state now, so it is as safe to serve as the 502.
@@ -1099,7 +1135,15 @@ export class ProxyService {
         : this.proxyOwnedFailure()
     }
 
-    const upstreamResponse = this.sanitizeUpstreamResponse(resolved, request.provider, raw)
+    // Last.fm may report a rate limit or a backend failure inside a 200: each
+    // is handled as the status it stands for, so it is never stored as data.
+    const bodyErrorStatus =
+      bodyError === 'rate-limited' ? 429 : bodyError === 'failed' ? 503 : undefined
+    const upstreamResponse = this.sanitizeUpstreamResponse(
+      resolved,
+      request.provider,
+      bodyErrorStatus === undefined ? raw : { ...raw, status: bodyErrorStatus },
+    )
     const nowSec = this.nowSec()
     const policy = request.policy
     const storedHeaders = this.redactHeaderValues(
@@ -1132,7 +1176,7 @@ export class ProxyService {
     if (status >= 200 && status <= 299 && !upstreamResponse.tooLarge) {
       // A provider's own "nothing here" answer says what a 404 says, so it is
       // kept like one, and data added upstream shows up within a negative TTL.
-      const noData = this.isNoDataAnswer(resolved, upstreamResponse.body)
+      const noData = bodyError === 'no-data' || this.isNoDataAnswer(resolved, upstreamResponse.body)
       // The row decides: `floor` honours the upstream's directives raised to the
       // row TTL, `fixed` stores for the row TTL whatever they say. The cap is
       // the usual maximum, or the row's own TTL when that is longer.
@@ -1270,7 +1314,8 @@ export class ProxyService {
   ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
     const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
-      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ${upstreamUrl.safeUrl}`,
+      `MISS   ${request.provider} ${request.method} ${request.safePath} -> fetching ` +
+        redactUrlForLog(upstreamUrl.safeUrl),
     )
     const minter = this.mintedBy(resolved)
     // The token this attempt carries: fetchUpstream reads the same current()
@@ -1364,14 +1409,8 @@ export class ProxyService {
 
     if (response.status < 200 || response.status > 299) {
       // Replacing the body is what keeps a caller from reading the state of the
-      // shared key, but it also blinds the operator: several upstreams answer
-      // both "your key is wrong" and "your request is wrong" with the same
-      // status, so without this line nobody can tell a revoked credential from
-      // a malformed query. The excerpt is redacted with the live secret values
-      // and truncated, and it only ever reaches the server's own debug log.
-      this.logger.debug(
-        `UPSTREAM ${provider} <- ${response.status}: ` + this.upstreamErrorExcerpt(response.body),
-      )
+      // shared key. It is not logged either: an upstream may quote the request
+      // in it, and the status the MISS line logs is what is left to go by.
       return {
         status: response.status,
         headers: { ...GENERIC_ERROR_HEADERS },
@@ -1396,29 +1435,6 @@ export class ProxyService {
     }
 
     return response
-  }
-
-  /**
-   * Renders an upstream error body as a short, secret-free excerpt for the
-   * server log. Never reaches a client.
-   * @param body - The raw upstream error body.
-   * @returns A redacted, single-line excerpt truncated to a fixed budget.
-   */
-  private upstreamErrorExcerpt(body: Buffer): string {
-    if (body.length === 0) {
-      return '(empty body)'
-    }
-
-    // Redact first, truncate second. The other order left a secret that
-    // straddled the excerpt boundary showing its first characters in the log,
-    // and this line is logged at ERROR level, so it survives a production
-    // logger configured to keep errors only.
-    const decoded = body.toString('utf8', 0, Math.min(body.length, UPSTREAM_DECODE_BYTES))
-    const collapsed = this.secrets.redact(decoded).replace(/\s+/g, ' ').trim()
-    const excerpt = collapsed.slice(0, UPSTREAM_EXCERPT_CHARS)
-    const truncated = excerpt.length < collapsed.length || body.length > UPSTREAM_DECODE_BYTES
-
-    return `${excerpt}${truncated ? '...' : ''}`
   }
 
   /**
@@ -1517,6 +1533,7 @@ export class ProxyService {
 
     try {
       return await this.upstream.fetch({
+        provider: request.provider,
         url,
         safeUrl,
         method: request.method,
@@ -1526,6 +1543,9 @@ export class ProxyService {
         maxBytes: this.maxBytes(),
         maxFetchBytes: this.maxFetchBytes(),
         maxDownloadingBytes: this.maxDownloadingBytes(),
+        // Each redirect is another upstream request, which the one slot a paced
+        // provider's miss holds does not cover.
+        ...(resolved.upstreamPerSecond === undefined ? {} : { maxRedirects: 0 }),
       })
     } catch (error) {
       // An unreachable, timed-out or oversized upstream is not a fault in this
@@ -1586,6 +1606,71 @@ export class ProxyService {
     return {
       status: 502,
       headers: { ...GENERIC_ERROR_HEADERS },
+      body: Buffer.from(GENERIC_ERROR_BODY),
+      cache: 'MISS',
+      ageSec: 0,
+    }
+  }
+
+  /**
+   * Takes an upstream slot for a miss. After waiting for one, the cache is read
+   * again: another worker may have stored the entry meanwhile (many installs
+   * refreshing the same chart at once), and then the slot is given back.
+   * @param request - The guarded request.
+   * @param key - The Redis cache key for this request.
+   * @returns The pacer's outcome, or the hit found after the wait.
+   */
+  private async paceMiss(request: GuardedRequest, key: string): Promise<PacedMiss> {
+    const outcome = await this.pacer.take(request.provider)
+    if (!outcome.waited) {
+      return outcome
+    }
+    const hit = await this.recheckHit(request, key)
+    if (hit === undefined) {
+      return outcome
+    }
+    await outcome.release()
+    return { ...outcome, hit }
+  }
+
+  /**
+   * Reads the cache again for a miss, which another request may have filled
+   * since it was first read.
+   * @param request - The guarded request.
+   * @param key - The Redis cache key for this request.
+   * @returns The HIT, or undefined when the entry is still missing or stale.
+   */
+  private async recheckHit(request: GuardedRequest, key: string): Promise<ProxyResult | undefined> {
+    const cached = await this.redis.get(key)
+    if (cached === null || cached.freshUntil <= this.nowSec()) {
+      return undefined
+    }
+    // Counted as the hit it is. This request ran the loader rather than
+    // joining one - `coalesced` belongs to the callers that awaited someone
+    // else's flight, which SingleFlightService counts as they join - and it
+    // is answered from Redis with `X-Cache: HIT`, so counting it as a join
+    // both overstated coalescing and lost a hit.
+    this.metrics.cacheHit(request.provider)
+    this.logger.debug(
+      `HIT*   ${request.provider} ${request.method} ${request.safePath} (post-queue)`,
+    )
+    return this.toHit(cached)
+  }
+
+  /**
+   * The answer to a miss refused because its provider's upstream rate is
+   * taken: a 429 with the generic upstream-failure body, as the upstream's own
+   * 429 would be, and the wait for a free slot as Retry-After. Nothing is
+   * fetched and nothing is charged.
+   * @param request - The guarded request.
+   * @param waitMs - Milliseconds until a slot frees up.
+   * @returns The 429 MISS; never cached.
+   */
+  private pacedRefusal(request: GuardedRequest, waitMs: number): ProxyResult {
+    this.logger.debug(`PACED  ${request.provider} ${request.method} ${request.safePath}`)
+    return {
+      status: 429,
+      headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(Math.ceil(waitMs / 1000)) },
       body: Buffer.from(GENERIC_ERROR_BODY),
       cache: 'MISS',
       ageSec: 0,
@@ -1916,6 +2001,21 @@ export class ProxyService {
       this.config.get('MAX_DOWNLOADING_BYTES') ?? DEFAULT_MAX_DOWNLOADING_BYTES,
     )
     return Math.max(configured, this.maxFetchBytes())
+  }
+
+  /**
+   * The error a provider reports inside a 2xx body, if it declares how to read one.
+   * @param resolved - The resolved provider definition.
+   * @param raw - The upstream response.
+   * @returns The error, or undefined for an answer without one.
+   */
+  private errorInBody(resolved: ResolvedProvider, raw: UpstreamResponse): BodyError | undefined {
+    // Read whatever MAX_CACHEABLE_BYTES is: `tooLarge` only says the body will
+    // not be stored, and the provider's reader sets its own bound.
+    if (raw.status < 200 || raw.status > 299) {
+      return undefined
+    }
+    return resolved.errorInBody?.(raw.body)
   }
 
   /**

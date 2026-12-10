@@ -147,24 +147,19 @@ describe('FleetCapService', (): void => {
     await expect(cap.admit('musicbrainz', false)).rejects.toThrow(TypeError)
   })
 
-  it('divides the cap by the workers on the node while the state store is down', async (): Promise<void> => {
-    // Never connected: the limiters hand every call to their insurance limiter.
+  it('refuses every miss while the state store is down, with no per-worker allowance', async (): Promise<void> => {
+    // Never connected: the store cannot answer.
     const redis = new Redis('redis://127.0.0.1:1', { lazyConnect: true, enableOfflineQueue: false })
-    let insurance = 0
-    const limiters = buildRedisFleetLimiters(
-      redis,
-      { musicbrainz: { perMinute: 100, backgroundPerMinute: 70 } },
-      6,
-      (): void => {
-        insurance += 1
-      },
-    )
-    const cap = new FleetCapService(limiters, new MetricsService())
+    const metrics = new MetricsService()
+    const limiters = buildRedisFleetLimiters(redis, {
+      musicbrainz: { perMinute: 100, backgroundPerMinute: 70 },
+    })
+    const cap = new FleetCapService(limiters, metrics)
 
     try {
-      expect(await admitted(cap, true)).toBe(12)
-      expect(await admitted(cap, false)).toBe(5)
-      expect(insurance).toBeGreaterThan(0)
+      expect(await admitted(cap, true)).toBe(0)
+      expect(await admitted(cap, false)).toBe(0)
+      expect((metrics.snapshot() as { fleet: { unavailable: number } }).fleet.unavailable).toBe(2)
     } finally {
       redis.disconnect()
     }

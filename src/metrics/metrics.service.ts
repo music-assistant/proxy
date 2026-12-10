@@ -18,6 +18,7 @@ interface ProviderCounters {
   budgetPointsCharged: number
   budgetRejected: number
   minterForcedRefresh: number
+  paceRefused: number
 }
 
 type CounterName = keyof ProviderCounters
@@ -43,7 +44,7 @@ export class MetricsService {
   private readonly authGauges = new Map<string, () => number>()
   private readonly credentialGauges = new Map<string, () => number | null>()
   private readonly budgetCounters = { insurance: 0, unavailable: 0 }
-  private readonly fleetCounters = { insurance: 0, unavailable: 0 }
+  private readonly fleetCounters = { unavailable: 0 }
   /** Fleet cap refusals by provider, then by class (background or interactive). */
   private readonly fleetRefusals = new Map<string, Record<FleetClass, number>>()
   /** Aggregates answered, by kind, complete or not. */
@@ -95,6 +96,7 @@ export class MetricsService {
       budgetPointsCharged: 0,
       budgetRejected: 0,
       minterForcedRefresh: 0,
+      paceRefused: 0,
     }
   }
 
@@ -240,6 +242,14 @@ export class MetricsService {
   }
 
   /**
+   * Records a miss refused because its provider's upstream rate was taken.
+   * @param provider - The provider key.
+   */
+  paceRefused(provider: string): void {
+    this.bump(provider, 'paceRefused')
+  }
+
+  /**
    * Records one limiter call answered by an in-memory insurance limiter,
    * because the state store could not be reached. A miss that spills into
    * the burst window makes two such calls.
@@ -257,16 +267,8 @@ export class MetricsService {
   }
 
   /**
-   * Records one fleet cap check answered by an in-memory insurance limiter,
-   * because the state store could not be reached.
-   */
-  fleetInsurance(): void {
-    this.fleetCounters.insurance += 1
-  }
-
-  /**
-   * Records a miss refused because neither the state store nor the insurance
-   * limiter gave the fleet cap a verdict.
+   * Records a miss refused because the state store gave the fleet cap no
+   * verdict.
    */
   fleetUnavailable(): void {
     this.fleetCounters.unavailable += 1
