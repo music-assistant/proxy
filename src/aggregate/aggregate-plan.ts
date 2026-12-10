@@ -114,8 +114,8 @@ class Walk {
 
   /**
    * The release: its id, then the first URL that links exactly one release,
-   * then the barcodes; then the release group listing of its group, or of
-   * `rgid` when nothing named a release.
+   * then the barcodes; then, unless `listing=0`, the release group listing of
+   * its group, or of `rgid` when nothing named a release.
    * @param query - The evidence.
    */
   async album(query: AggregateQuery): Promise<void> {
@@ -142,6 +142,9 @@ class Walk {
         await this.details(releaseRequest(id), id, 'barcode')
       }
       break
+    }
+    if (!query.listing) {
+      return
     }
     const group = this.found?.body['release-group']
     const groupId = isObject(group) && isMusicBrainzId(group.id) ? group.id : query.rgid
