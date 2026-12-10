@@ -34,7 +34,7 @@ describe('isAggregateKind', (): void => {
 })
 
 describe('parseAggregateQuery', (): void => {
-  it('normalizes the evidence and keeps the order of repeated values', (): void => {
+  it('keeps an id as sent and the order of repeated values', (): void => {
     const query = parseAggregateQuery(
       'album',
       `mbid=${ID}&rgid=${ID}&url=${encodeURIComponent(URL_A)}&url=https://www.deezer.com/album/1` +
@@ -43,8 +43,8 @@ describe('parseAggregateQuery', (): void => {
 
     expect(query).toMatchObject({
       kind: 'album',
-      mbid: ID.toLowerCase(),
-      rgid: ID.toLowerCase(),
+      mbid: ID,
+      rgid: ID,
       urls: [URL_A, 'https://www.deezer.com/album/1'],
       barcodes: ['00602547924094', '0731454820526'],
       isrcs: [],
@@ -86,6 +86,7 @@ describe('parseAggregateQuery', (): void => {
     )
     expect(otherMarket.itemKey).toBe(plain.itemKey)
     expect(plain.itemKey).toBe(`mbid=${ID.toLowerCase()}`)
+    expect(parseAggregateQuery('album', `rgid=${ID}`).itemKey).toBe(`rgid=${ID.toLowerCase()}`)
   })
 
   it.each([

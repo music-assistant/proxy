@@ -4,7 +4,13 @@ import { RateLimiterMemory } from 'rate-limiter-flexible'
 import request from 'supertest'
 import { clearCoolDowns, createTestApp, type TestApp } from '../../test/app-factory.js'
 import { bearer, mintTestToken } from '../../test/auth-helper.js'
-import { FakeMirror, loadFixture, type MirrorReply } from '../../test/fake-mirror.js'
+import {
+  comparableKey,
+  FakeMirror,
+  loadFixture,
+  MIRROR_HOST,
+  type MirrorReply,
+} from '../../test/fake-mirror.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from '../budget/budget-limiters.js'
@@ -312,6 +318,17 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(mirror.unexpected).toEqual([])
     })
 
+    it('keys an id in the letter case it was sent in, and names the entity in lower case', async (): Promise<void> => {
+      const sent = 'ABCDEF00-0000-4000-8000-000000000300'
+      mirror.answer({ [artistRequest(sent).key]: ok({ id: sent.toLowerCase(), name: 'A' }) })
+
+      const res = await get(`/v1/aggregate/artist?mbid=${sent}`)
+
+      expect(res.body.musicbrainz.id).toBe(sent.toLowerCase())
+      expect(Object.keys(res.body.musicbrainz.responses)).toEqual([artistRequest(sent).key])
+      expect(mirror.unexpected).toEqual([])
+    })
+
     it('stops an artist at its id even when the id is unknown', async (): Promise<void> => {
       const id = mbid(2)
       mirror.answer({ [artistRequest(id).key]: notFound })
@@ -435,6 +452,16 @@ describe('GET /v1/aggregate/{kind}', (): void => {
         services: { spotify: { status: 'not_linked' } },
       })
       expect(Object.keys(res.body.musicbrainz.responses)).toEqual([releaseGroupRequest(group).key])
+    })
+
+    it('keys the release group listing by rgid in the letter case it was sent in', async (): Promise<void> => {
+      const sent = 'ABCDEF00-0000-4000-8000-000000000301'
+      mirror.answer({ [releaseGroupRequest(sent).key]: ok({ 'release-count': 0, releases: [] }) })
+
+      const res = await get(`/v1/aggregate/album?rgid=${sent}`)
+
+      expect(Object.keys(res.body.musicbrainz.responses)).toEqual([releaseGroupRequest(sent).key])
+      expect(mirror.unexpected).toEqual([])
     })
 
     it('fetches the first two recordings of the first ISRC that names any, and stops there', async (): Promise<void> => {
@@ -863,6 +890,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     ])(
       'keeps a 200 that is %s out of the cache and answers with the stale copy',
       async (_label, body): Promise<void> => {
+        const warnings = captureWarnings()
         const id = mbid(166)
         const key = recordingRequest(id).key
         mirror.answer({ [key]: ok({ id }) })
@@ -871,12 +899,14 @@ describe('GET /v1/aggregate/{kind}', (): void => {
         mirror.answer({ [key]: ok(body) })
 
         const stale = await get(`/v1/aggregate/track?mbid=${id}`)
+        const warned = [...warnings]
         // The mirror rests after it, as after a 5xx; the next fetch fails too.
         clock = coolDown.until('musicbrainz') + 1_000
         mirror.answer({ [key]: { status: 503 } })
         const again = await get(`/v1/aggregate/track?mbid=${id}`)
 
         expect(stale.body).toMatchObject({ complete: true, musicbrainz: { id } })
+        expect(warned).toEqual([warning('ws/2/recording', 503)])
         expect(again.body.musicbrainz.responses[key]).toEqual(ok({ id }))
         expect(mirror.calls(key)).toBe(3)
       },
@@ -1064,6 +1094,46 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(paid).toBe(false)
       expect(released).toBe(1)
       expect(mirror.calls(piece.key)).toBe(0)
+    })
+
+    it('does not follow a redirect, which would be a request without a point', async (): Promise<void> => {
+      const id = mbid(302)
+      const piece = recordingRequest(id)
+      mirror.answer({
+        [piece.key]: {
+          status: 301,
+          headers: { location: `https://${MIRROR_HOST}/ws/2/recording/${mbid(303)}?fmt=json` },
+        },
+      })
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(res.body.complete).toBe(false)
+      expect(mirror.seen.map((seen) => seen.key)).toEqual([comparableKey(piece.key)])
+    })
+
+    it('counts a miss a cool-down refused as that, not as a fleet refusal', async (): Promise<void> => {
+      const id = mbid(304)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      const assertNotRefused = budget.assertNotRefused.bind(budget)
+      let resting: Promise<void> | undefined
+      replace(budget, 'assertNotRefused', (...args: Parameters<typeof assertNotRefused>): void => {
+        // The cool-down begins once this miss is past the first check of it.
+        resting ??= coolDown.start('musicbrainz', clock, 30_000, 'upstream 429')
+        assertNotRefused(...args)
+      })
+      const before = snapshot()
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+      await resting
+
+      const after = snapshot()
+      expect(res.body.complete).toBe(false)
+      expect(mirror.seen).toHaveLength(0)
+      expect(after.fleet.refused.musicbrainz).toEqual(before.fleet.refused.musicbrainz)
+      expect(after.providers.musicbrainz.coolDownRefused).toBe(
+        (before.providers.musicbrainz?.coolDownRefused ?? 0) + 1,
+      )
     })
 
     it('tells a background caller that joined a refused background fetch, so it stops fetching', async (): Promise<void> => {

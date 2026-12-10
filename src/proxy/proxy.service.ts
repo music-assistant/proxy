@@ -206,7 +206,10 @@ export interface InternalRequest {
    * cap refused a miss it led or waited on.
    */
   onRefused?: (refusal: MissRefusal) => void
-  /** Told the upstream's status when a miss this request led was fetched. */
+  /**
+   * Told the upstream's status when a miss this request led was fetched: the
+   * status a body error stands for, when its body reported one.
+   */
   onFetched?: (status: number) => void
 }
 
@@ -227,7 +230,10 @@ interface Payment {
    * refused the miss it led or waited on.
    */
   onRefused?: (refusal: MissRefusal) => void
-  /** Told the upstream's status once the miss this request leads was fetched. */
+  /**
+   * Told the upstream's status once the miss this request leads was fetched:
+   * the status a body error stands for, when its body reported one.
+   */
   onFetched?: (status: number) => void
   /**
    * True when no upstream call can be made for this request (its provider has
@@ -856,8 +862,7 @@ export class ProxyService {
   }
 
   /**
-   * Takes a fleet cap point for a miss of a capped provider. While the
-   * provider cools down, no miss is admitted at all.
+   * Takes a fleet cap point for a miss of a capped provider.
    * @param request - The guarded request.
    * @param background - Whether the miss is background work.
    * @returns The ticket, or undefined when the miss is refused.
@@ -866,9 +871,7 @@ export class ProxyService {
     request: GuardedRequest,
     background: boolean,
   ): Promise<FleetTicket | undefined> {
-    const ticket = this.coolingDown(request.provider)
-      ? undefined
-      : await this.fleetCap.admit(request.provider, background)
+    const ticket = await this.fleetCap.admit(request.provider, background)
     if (ticket === undefined) {
       this.metrics.fleetRefused(request.provider, background ? 'background' : 'interactive')
     }
@@ -1116,7 +1119,11 @@ export class ProxyService {
     }
     const { raw, upstreamUrl } = fetched
     const bodyError = this.errorInBody(resolved, raw)
-    onFetched?.(raw.status)
+    // Last.fm may report a rate limit or a backend failure inside a 200: each
+    // is handled as the status it stands for, so it is never stored as data.
+    const bodyErrorStatus =
+      bodyError === 'rate-limited' ? 429 : bodyError === 'failed' ? 503 : undefined
+    onFetched?.(bodyErrorStatus ?? raw.status)
 
     if (this.isCredentialStateOracle(resolved, raw.status) || bodyError === 'credential') {
       // An upstream 401/403, or a credential error in a 200 body, tells the
@@ -1135,10 +1142,6 @@ export class ProxyService {
         : this.proxyOwnedFailure()
     }
 
-    // Last.fm may report a rate limit or a backend failure inside a 200: each
-    // is handled as the status it stands for, so it is never stored as data.
-    const bodyErrorStatus =
-      bodyError === 'rate-limited' ? 429 : bodyError === 'failed' ? 503 : undefined
     const upstreamResponse = this.sanitizeUpstreamResponse(
       resolved,
       request.provider,
@@ -1544,8 +1547,10 @@ export class ProxyService {
         maxFetchBytes: this.maxFetchBytes(),
         maxDownloadingBytes: this.maxDownloadingBytes(),
         // Each redirect is another upstream request, which the one slot a paced
-        // provider's miss holds does not cover.
-        ...(resolved.upstreamPerSecond === undefined ? {} : { maxRedirects: 0 }),
+        // provider's miss holds, or its one fleet point, does not cover.
+        ...(resolved.upstreamPerSecond === undefined && !this.fleetCap.caps(request.provider)
+          ? {}
+          : { maxRedirects: 0 }),
       })
     } catch (error) {
       // An unreachable, timed-out or oversized upstream is not a fault in this
