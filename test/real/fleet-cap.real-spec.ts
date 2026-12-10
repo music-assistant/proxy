@@ -3,6 +3,9 @@ import { buildRedisFleetLimiters, FleetCapService } from '../../src/budget/fleet
 import { MetricsService } from '../../src/metrics/metrics.service.js'
 import { REAL_STATE_REDIS_URL } from './setup-real-env.js'
 
+/** One moment in the middle of a minute, so no spec runs across the end of a window. */
+const MID_MINUTE = Date.UTC(2026, 0, 1, 12, 0, 30)
+
 /**
  * Waits until the client is connected.
  * @param client - The client.
@@ -48,6 +51,7 @@ describe('fleet cap against a real Valkey', (): void => {
       buildRedisFleetLimiters(redis, { musicbrainz: { perMinute: 5, backgroundPerMinute: 3 } }),
       new MetricsService(),
     )
+    cap.now = (): number => MID_MINUTE
     return { cap, redis }
   }
 

@@ -30,8 +30,8 @@ port):
     log: `Budget limiter unavailable (<error class>); miss not charged`,
     `Address limiter unavailable (<error class>); request not limited`)
   - `fleet.refused.musicbrainz.background` / `.interactive` (mirror misses the
-    fleet cap refused, cool-downs included) and `fleet.unavailable` (refused
-    because the state Valkey gave no verdict); see "MusicBrainz fleet cap"
+    fleet cap refused) and `fleet.unavailable` (refused because the state
+    Valkey gave no verdict); see "MusicBrainz fleet cap"
   - `aggregate.total.<kind>.complete` / `.incomplete` and
     `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
@@ -495,8 +495,9 @@ workers one at a time to apply it.
   the mirror: raise the cap, or lower the background share.
 - When the mirror answers `429`, the proxy cools down (up to 300 s, as long as
   its `Retry-After` asks) and sends it nothing meanwhile; those refusals are
-  counted under `fleet.refused` too. Repeated `429`s mean the cap is above what
-  the mirror allows: lower it.
+  counted as `providers.musicbrainz.coolDownRefused`, not under
+  `fleet.refused`. Repeated `429`s mean the cap is above what the mirror
+  allows: lower it.
 - Any other status from the mirror than `200`, `400`, `404` or that `429` (a
   `401` or `403`, a `5xx`) is logged by each worker, at most once a minute per
   status:

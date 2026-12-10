@@ -27,9 +27,9 @@ export function isMusicBrainzId(value: unknown): value is string {
 /** One item's evidence and options, validated and normalized. */
 export interface AggregateQuery {
   kind: AggregateKind
-  /** The item's own MusicBrainz id, lowercase. */
+  /** The item's own MusicBrainz id, as sent. */
   mbid?: string
-  /** Albums only: the release group id, lowercase. */
+  /** Albums only: the release group id, as sent. */
   rgid?: string
   /** Service URLs, verbatim, in lookup order. */
   urls: string[]
@@ -67,8 +67,8 @@ const MAX_SERVICES = 10
 const MAX_NAMED_LENGTH = 64
 
 const RULES: Record<string, ParamRule> = {
-  mbid: { kinds: ALL_KINDS, max: 1, normalize: normalizeUuid },
-  rgid: { kinds: ['album'], max: 1, normalize: normalizeUuid },
+  mbid: { kinds: ALL_KINDS, max: 1, normalize: checkUuid },
+  rgid: { kinds: ['album'], max: 1, normalize: checkUuid },
   url: { kinds: ALL_KINDS, max: 3, normalize: normalizeUrl },
   barcode: {
     kinds: ['album'],
@@ -92,6 +92,9 @@ const RULES: Record<string, ParamRule> = {
 
 /** The parameters that count as evidence, in the order the item key lists them. */
 const EVIDENCE = ['mbid', 'rgid', 'url', 'barcode', 'isrc'] as const
+
+/** The evidence whose letter case does not tell two items apart. */
+const CASE_INSENSITIVE_EVIDENCE: ReadonlySet<string> = new Set(['mbid', 'rgid'])
 
 /**
  * Validates and normalizes an aggregate query.
@@ -136,7 +139,7 @@ export function parseAggregateQuery(kind: AggregateKind, rawQuery: string): Aggr
   const itemKey = new URLSearchParams()
   for (const name of EVIDENCE) {
     for (const value of all(name)) {
-      itemKey.append(name, value)
+      itemKey.append(name, CASE_INSENSITIVE_EVIDENCE.has(name) ? value.toLowerCase() : value)
     }
   }
   return {
@@ -156,12 +159,13 @@ export function parseAggregateQuery(kind: AggregateKind, rawQuery: string): Aggr
 }
 
 /**
- * Normalizes a MusicBrainz id.
+ * Checks a MusicBrainz id, which is used verbatim: its letter case is part of
+ * the request key Music Assistant looks the answer up under.
  * @param value - The value sent.
- * @returns The id in lower case, or undefined when it is not a UUID.
+ * @returns The value, or undefined when it is not a UUID.
  */
-function normalizeUuid(value: string): string | undefined {
-  return UUID.test(value) ? value.toLowerCase() : undefined
+function checkUuid(value: string): string | undefined {
+  return UUID.test(value) ? value : undefined
 }
 
 /**
