@@ -8,11 +8,11 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OpenHomeFoundation/music-assistant-proxy.git"
+    "url": "https://github.com/music-assistant/proxy.git"
   },
-  "homepage": "https://github.com/OpenHomeFoundation/music-assistant-proxy",
+  "homepage": "https://github.com/music-assistant/proxy",
   "bugs": {
-    "url": "https://github.com/OpenHomeFoundation/music-assistant-proxy/issues"
+    "url": "https://github.com/music-assistant/proxy/issues"
   },
   "packageManager": "pnpm@12.26.0+sha512.5b4e5e08e703dcbc8bfe091e747d1cf70b3449d96da39137b050cb4904f3eaa4ce3cf9e45fb09a3290a64f03d8e8b370f95b90ef9a937fd00fb39f83348345a9",
   "scripts": {
