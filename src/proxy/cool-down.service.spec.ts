@@ -128,6 +128,18 @@ describe('CoolDownService', (): void => {
       expect(started('musicbrainz')).toBe(7)
     })
 
+    it('doubles from the longer wait of a rest a short asked wait extended', async (): Promise<void> => {
+      const service = worker()
+      await service.start('musicbrainz', NOW, undefined, 'upstream 503')
+      await service.start('musicbrainz', NOW + 9_000, 3_000, 'upstream 429')
+      const extended = service.until('musicbrainz')
+
+      await service.start('musicbrainz', extended + 1_000, undefined, 'upstream 503')
+
+      expect(extended).toBe(NOW + 12_000)
+      expect(service.until('musicbrainz')).toBe(extended + 21_000)
+    })
+
     it('starts again at ten seconds after a quiet minute', async (): Promise<void> => {
       const service = worker()
       await service.start('musicbrainz', NOW, undefined, 'upstream 503')

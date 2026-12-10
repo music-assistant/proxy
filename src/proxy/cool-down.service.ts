@@ -34,11 +34,12 @@ const PROVIDER_KEYS = Object.keys(PROVIDERS) as ProviderKey[]
 
 /**
  * Starts or extends a provider's rest. KEYS[1] the provider's key, holding
- * "<until> <delay>": when the rest ends and how long it was set for, in ms.
- * ARGV the caller's time and the asked wait (empty for none), in ms.
+ * "<until> <delay>": when the rest ends and the longest wait it was set for,
+ * in ms. ARGV the caller's time and the asked wait (empty for none), in ms.
  *
- * A rest in progress is only extended, by a longer asked wait. Otherwise the
- * new rest lasts the asked wait; without one, twice the last rest (capped, and
+ * A rest in progress is only extended, by a longer asked wait, and keeps the
+ * longer of its waits, so a short extension does not shrink the next backoff.
+ * Otherwise the new rest lasts the asked wait; without one, twice the last rest (capped, and
  * at least the default) when that ended within the backoff window, else the
  * default. The key outlives the rest by that window. Returns { until, 1 } when
  * a rest started, { until, 0 } when one was already in progress.
@@ -53,18 +54,20 @@ local untilMs, lastDelay = string.match(redis.call('GET', KEYS[1]) or '0 0', '^(
 untilMs, lastDelay = tonumber(untilMs), tonumber(lastDelay)
 local started = 1
 local delay = asked
+local kept = 0
 if untilMs > now then
   if asked == nil or now + asked <= untilMs then
     return { untilMs, 0 }
   end
   started = 0
+  kept = lastDelay
 elseif asked == nil then
   delay = ${DEFAULT_COOL_DOWN_SEC * 1000}
   if now - untilMs < ${BACKOFF_WINDOW_MS} then
     delay = math.max(math.min(lastDelay * 2, ${MAX_COOL_DOWN_SEC * 1000}), ${DEFAULT_COOL_DOWN_SEC * 1000})
   end
 end
-redis.call('SET', KEYS[1], string.format('%.0f %.0f', now + delay, delay), 'PX', delay + ${BACKOFF_WINDOW_MS})
+redis.call('SET', KEYS[1], string.format('%.0f %.0f', now + delay, math.max(delay, kept)), 'PX', delay + ${BACKOFF_WINDOW_MS})
 return { now + delay, started }
 `
 
