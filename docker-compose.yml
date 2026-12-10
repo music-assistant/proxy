@@ -54,7 +54,7 @@ services:
   # migrations; production gives `migrate` a schema-change role and the app a
   # role without schema rights (see docs/RUNBOOK.md).
   postgres:
-    image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    image: postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     container_name: map-postgres
     environment:
       POSTGRES_USER: proxy
@@ -140,6 +140,7 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-loopback, uniquelocal}
       PROXY_USER_AGENT: ${PROXY_USER_AGENT:-}
       UPSTREAM_TIMEOUT_MS: ${UPSTREAM_TIMEOUT_MS:-10000}
+      UPSTREAM_EGRESS_ID: ${UPSTREAM_EGRESS_ID:-}
       MAX_CACHEABLE_BYTES: ${MAX_CACHEABLE_BYTES:-10485760}
       MAX_FETCH_BYTES: ${MAX_FETCH_BYTES:-104857600}
       MAX_DOWNLOADING_BYTES: ${MAX_DOWNLOADING_BYTES:-536870912}

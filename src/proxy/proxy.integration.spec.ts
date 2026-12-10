@@ -953,14 +953,15 @@ describe('Proxy integration', (): void => {
     expect(upstream.calls.length).toBe(0)
   })
 
-  it('u. C5 (excerpt truncation): redacts the whole upstream error body before truncating it', async (): Promise<void> => {
-    // The secret straddles the excerpt boundary: truncating first left its
-    // first characters in the log, and this line is logged at ERROR level, so
-    // it survives a production logger keeping errors only.
-    const straddling = `${'x'.repeat(295)}testfanartkey${'y'.repeat(60)}`
+  it('u. C5 (upstream body in the log): logs a refused key without what the upstream answered', async (): Promise<void> => {
+    // The upstream quotes our key and the request back. This line is logged at
+    // ERROR level, so it survives a production logger keeping errors only.
     upstream.on(
       (u): boolean => u.hostname === 'webservice.fanart.tv',
-      (): MockReply => ({ status: 401, body: straddling }),
+      (u): MockReply => ({
+        status: 401,
+        body: JSON.stringify({ error: `key testfanartkey may not read ${u.pathname}` }),
+      }),
     )
 
     // Patched rather than spied: `jest` is not a global under ESM, and the
@@ -972,17 +973,17 @@ describe('Proxy integration', (): void => {
     } as typeof originalError
 
     try {
-      const res = await api().get('/v1/fanarttv/v3/music/straddle')
+      const res = await api().get('/v1/fanarttv/v3/music/folklore')
       expect(res.status).toBe(502)
     } finally {
       Logger.prototype.error = originalError
     }
 
-    const auth = logged.find((line): boolean => line.startsWith('AUTH'))
-    expect(auth).toBeDefined()
-    expect(auth).toContain('REDAC')
-    expect(auth).not.toContain('testfanartkey')
-    expect(auth).not.toContain('testf')
+    expect(logged.filter((line): boolean => line.startsWith('AUTH'))).toEqual([
+      'AUTH   fanarttv GET v3/music/<id> <- upstream 401; check the configured credential',
+    ])
+    expect(logged.join('\n')).not.toContain('testf')
+    expect(logged.join('\n')).not.toContain('folklore')
   })
 
   it('P1. refuses a caller credential spelled as a path segment (theaudiodb v1)', async (): Promise<void> => {
@@ -1581,12 +1582,14 @@ describe('Proxy integration', (): void => {
         'a Range request to an unknown provider': await send('/v1/evilhost/whatever', true),
       }
 
-      // Everything a client can see. Only the clock differs between two answers.
+      // Everything a client can see. Only the clock differs between two answers,
+      // and X-Log-Path, which repeats the request for nginx's access log (nginx
+      // strips it): it differs with the request, never with the reason.
       const visible = (res: request.Response): unknown => ({
         status: res.status,
         body: res.text,
         headers: Object.fromEntries(
-          Object.entries(res.headers).filter(([name]) => name !== 'date'),
+          Object.entries(res.headers).filter(([name]) => name !== 'date' && name !== 'x-log-path'),
         ),
       })
       expect(unknown.status).toBe(404)
@@ -1659,6 +1662,65 @@ describe('Proxy integration', (): void => {
     expect(everything).toContain('Upstream fetch failed')
     for (const secret of [...keys, token, 'callers-own-key-123', 'callers-own-key-456']) {
       expect([secret, everything.includes(secret)]).toEqual([secret, false])
+    }
+  })
+
+  it('x4. writes no id, search term or query value to any log line', async (): Promise<void> => {
+    const logged: string[] = []
+    const restore: Array<() => void> = []
+    for (const level of ['log', 'error', 'warn', 'debug', 'verbose', 'fatal'] as const) {
+      const original = Logger.prototype[level]
+      Logger.prototype[level] = function capture(this: Logger, ...args: unknown[]): void {
+        logged.push(args.map((arg): string => String(arg)).join(' '))
+      }
+      restore.push((): void => {
+        Logger.prototype[level] = original
+      })
+    }
+    const mbid = 'f5093c06-23e3-404f-aeaa-40f72885ee3a'
+    const evidence = encodeURIComponent('https://example.com/a?access_token=NESTEDSECRET66')
+    // Both upstreams quote the request back: in an error body, and in what
+    // fetch throws.
+    upstream.on(
+      (u): boolean => u.hostname === 'lrclib.net',
+      (u): MockReply => {
+        throw new TypeError(`fetch failed for ${u.href}`)
+      },
+    )
+    upstream.on(
+      (u): boolean => u.hostname === 'webservice.fanart.tv',
+      (u): MockReply => ({
+        status: 401,
+        body: JSON.stringify({ error: `no access to ${u.href}` }),
+      }),
+    )
+    upstream.on(
+      (): boolean => true,
+      (): MockReply => json({ ok: true }),
+    )
+
+    try {
+      const statuses = [
+        // A miss, then a hit.
+        await api().get('/v1/theaudiodb/api/v2/json/search/album/folklore?artist=Taylor'),
+        await api().get('/v1/theaudiodb/api/v2/json/search/album/folklore?artist=Taylor'),
+        // The upstream refuses our key: an error line.
+        await api().get(`/v1/fanarttv/v3/music/${mbid}`),
+        // The upstream cannot be reached: a warning.
+        await api().get(`/v1/lrclib/api/get?track_name=folklore&url=${evidence}`),
+      ].map((res) => res.status)
+      expect(statuses).toEqual([200, 200, 502, 502])
+    } finally {
+      for (const undo of restore) undo()
+    }
+
+    const everything = logged.join('\n')
+    // The paths under test did log: this is not an empty capture.
+    for (const line of ['MISS', 'HIT', 'AUTH', 'Upstream fetch failed']) {
+      expect(everything).toContain(line)
+    }
+    for (const value of ['folklore', 'Taylor', mbid, 'NESTEDSECRET66']) {
+      expect([value, everything.includes(value)]).toEqual([value, false])
     }
   })
 

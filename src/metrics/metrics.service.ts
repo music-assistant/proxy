@@ -17,6 +17,7 @@ interface ProviderCounters {
   budgetPointsCharged: number
   budgetRejected: number
   minterForcedRefresh: number
+  paceRefused: number
 }
 
 type CounterName = keyof ProviderCounters
@@ -93,6 +94,7 @@ export class MetricsService {
       budgetPointsCharged: 0,
       budgetRejected: 0,
       minterForcedRefresh: 0,
+      paceRefused: 0,
     }
   }
 
@@ -225,6 +227,14 @@ export class MetricsService {
    */
   budgetRejected(provider: string): void {
     this.bump(provider, 'budgetRejected')
+  }
+
+  /**
+   * Records a miss refused because its provider's upstream rate was taken.
+   * @param provider - The provider key.
+   */
+  paceRefused(provider: string): void {
+    this.bump(provider, 'paceRefused')
   }
 
   /**

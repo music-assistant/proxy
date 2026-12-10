@@ -22,6 +22,7 @@ import { InMemoryRegistrationsRepository } from '../src/db/in-memory-registratio
 import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
 import { UPSTREAM_FETCH } from '../src/proxy/upstream-client.js'
+import { buildMemoryPaceLimiters, PACE_LIMITERS } from '../src/proxy/upstream-pacer.js'
 import { MINTERS } from '../src/minting/minter-definitions.js'
 import { MinterRegistry } from '../src/minting/minter.registry.js'
 import { REDIS_CLIENT, STATE_REDIS_CLIENT } from '../src/redis/redis.constants.js'
@@ -128,7 +129,9 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
         factory: (configService: ConfigService) =>
           buildMemoryFleetLimiters(readFleetCapSettings(configService)),
         inject: [ConfigService],
-      }),
+      })
+      .overrideProvider(PACE_LIMITERS)
+      .useFactory({ factory: buildMemoryPaceLimiters }),
   ).compile()
 
   // The production adapter, so specs exercise the routing production runs

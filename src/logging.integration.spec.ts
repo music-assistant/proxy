@@ -7,7 +7,7 @@ import request from 'supertest'
 import { createTestApp } from '../test/app-factory.js'
 import { bearer, mintTestToken } from '../test/auth-helper.js'
 import { setupTestEnv } from '../test/setup-env.js'
-import { httpLoggerParams } from './app.module.js'
+import { censorHeader, httpLoggerParams } from './app.module.js'
 import { REDACTED, runtimeSecretValues } from './credentials/redaction.js'
 import { buildSentryOptions } from './instrument.js'
 import type { FetchFn } from './proxy/upstream-client.js'
@@ -17,8 +17,17 @@ setupTestEnv()
 /** The keys test/setup-env.ts configures. */
 const CONFIGURED_KEYS = ['testfanartkey', 'theaudiodbsecretvalue', 'lastfmsecretvalue']
 
-const upstream: FetchFn = async (): Promise<Response> =>
-  new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+const upstream: FetchFn = async (input): Promise<Response> =>
+  new Response('{"ok":true}', {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      // An upstream may name the item in its validator and its file name.
+      ...(String(input).includes('validators')
+        ? { etag: '"folklore-etag"', 'content-disposition': 'attachment; filename="folklore.json"' }
+        : {}),
+    },
+  })
 
 describe('request logging as the app wires it', (): void => {
   // First in the file on purpose: nestjs-pino builds its request logger once
@@ -89,12 +98,78 @@ describe('request logging as the app wires it', (): void => {
       expect(statuses).toEqual([200, 400, 400, 400, 200, 401])
       // One completion line per request, each naming its path.
       expect(lines).toHaveLength(6)
-      expect(lines[0]).toContain('/v1/lrclib/api/get?track=logged')
+      expect(lines[0]).toContain('/v1/lrclib/api/get?track=<v>')
       const everything = lines.join('\n')
       for (const secret of [token, ...callerSecrets, ...CONFIGURED_KEYS]) {
         expect([secret, everything.includes(secret)]).toEqual([secret, false])
       }
       expect(everything).toContain(REDACTED)
+    })
+
+    it('logs and hands nginx each request without its ids, search terms or values', async (): Promise<void> => {
+      const token = mintTestToken()
+      const server = app.getHttpServer() as Parameters<typeof request>[0]
+      const before = lines.length
+      const evidence = encodeURIComponent('https://example.com/a?access_token=NESTEDSECRET55')
+
+      const responses = [
+        await request(server)
+          .get('/v1/lrclib/api/get?track_name=folklore&artist_name=Taylor')
+          .set('Authorization', bearer(token)),
+        await request(server)
+          .get('/v1/theaudiodb/api/v2/json/search/album/folklore')
+          .set('Authorization', bearer(token)),
+        await request(server).get(`/v1/lrclib/api/get?url=${evidence}`),
+      ]
+
+      expect(responses.map((res) => res.status)).toEqual([200, 200, 401])
+      const logged = lines.slice(before)
+      expect(logged).toHaveLength(3)
+      for (const value of ['folklore', 'Taylor', 'NESTEDSECRET55']) {
+        expect([value, logged.join('\n').includes(value)]).toEqual([value, false])
+      }
+      expect(responses.map((res) => res.headers['x-log-path'])).toEqual([
+        '/v1/lrclib/api/get?track_name=<v>&artist_name=<v>',
+        '/v1/theaudiodb/api/v2/json/search/<id>/<id>',
+        '/v1/lrclib/api/get?url=<v>',
+      ])
+      // The line keeps `req.url`; the header's copy, built without its secret
+      // masking, is censored.
+      for (const line of logged) {
+        const entry = JSON.parse(line) as { res: { headers: Record<string, string> } }
+        expect(entry.res.headers['x-log-path']).toBe(REDACTED)
+      }
+    })
+
+    it('logs no validator or file name an upstream built from the item', async (): Promise<void> => {
+      const server = app.getHttpServer() as Parameters<typeof request>[0]
+      const before = lines.length
+
+      const res = await request(server)
+        .get('/v1/lrclib/api/get?track_name=validators')
+        .set('Authorization', bearer(mintTestToken()))
+        .set('If-None-Match', '"folklore-earlier"')
+        // What a rewriting front proxy adds: the URL it received.
+        .set('X-Original-URI', '/v1/lrclib/api/get?track_name=folklore')
+        .set('X-Original-URL', 'https://proxy.test/v1/lrclib/api/get?track_name=folklore')
+        .set('X-Envoy-Original-Path', '/v1/lrclib/api/get?track_name=folklore')
+
+      // The answer itself keeps them.
+      expect(res.headers.etag).toBe('"folklore-etag"')
+      expect(res.headers['content-disposition']).toBe('attachment; filename="folklore.json"')
+      const logged = lines.slice(before)
+      expect(logged).toHaveLength(1)
+      expect(logged[0]).not.toContain('folklore')
+      const entry = JSON.parse(logged[0]) as {
+        req: { headers: Record<string, string> }
+        res: { headers: Record<string, string> }
+      }
+      expect(entry.req.headers['if-none-match']).toBe(REDACTED)
+      expect(entry.req.headers['x-original-uri']).toBe(REDACTED)
+      expect(entry.req.headers['x-original-url']).toBe(REDACTED)
+      expect(entry.req.headers['x-envoy-original-path']).toBe(REDACTED)
+      expect(entry.res.headers.etag).toBe(REDACTED)
+      expect(entry.res.headers['content-disposition']).toBe(REDACTED)
     })
   })
 
@@ -102,9 +177,10 @@ describe('request logging as the app wires it', (): void => {
     const { app } = await createTestApp({ upstreamFetch: upstream })
     try {
       const options = app.get<Params>(PARAMS_PROVIDER_TOKEN).pinoHttp as PinoHttpOptions
-      const redact = options.redact as { paths: string[]; censor: string }
+      const redact = options.redact as { paths: string[]; censor: typeof censorHeader }
 
-      expect(redact.censor).toBe(REDACTED)
+      expect(redact.censor).toBe(censorHeader)
+      expect(redact.censor('Bearer x', ['req', 'headers', 'authorization'])).toBe(REDACTED)
       expect(redact.paths).toEqual(
         expect.arrayContaining(['req.headers["authorization"]', 'req.headers["x-api-key"]']),
       )

@@ -32,7 +32,7 @@ export function snapshotLookupPath(normPath: string): string | undefined {
  * The first place the proxy parses an upstream payload, so it is narrow on
  * purpose: a small JSON object whose `snapshot_id` is a short token-shaped
  * string. Anything else is undefined, and the page falls back to the unkeyed
- * 10-minute behaviour.
+ * page and its row TTL.
  * @param body - The lookup's 200 body.
  * @returns The snapshot id, or undefined.
  */

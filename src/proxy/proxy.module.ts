@@ -11,6 +11,7 @@ import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
 import { AggregateController } from '../aggregate/aggregate.controller.js'
 import { AggregateService } from '../aggregate/aggregate.service.js'
+import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
 
 @Module({
   // CredentialsModule and MintingModule are @Global, but are imported here
@@ -26,6 +27,8 @@ import { AggregateService } from '../aggregate/aggregate.service.js'
     CacheKeyService,
     SingleFlightService,
     UpstreamClient,
+    UpstreamPacer,
+    paceLimitersProvider,
     ProviderConfigService,
     // UPSTREAM_FETCH comes from the global MintingModule, shared with the token
     // exchanges.

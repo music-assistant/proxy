@@ -1,5 +1,10 @@
 import type { PolicyRow } from './policy.types.js'
-import { ProviderDefinition, ProviderKey, RegisteredProvider } from './provider.types.js'
+import {
+  type BodyError,
+  ProviderDefinition,
+  ProviderKey,
+  RegisteredProvider,
+} from './provider.types.js'
 
 const MINUTE = 60
 const HOUR = 60 * MINUTE
@@ -10,6 +15,58 @@ const DAY = 24 * HOUR
  * "recommendations" row): charts, tag and geo top lists, and per-user data.
  */
 const LASTFM_LIST_METHOD = /^(?:chart\.|geo\.|tag\.gettop|user\.)/i
+
+/** Last.fm's error code for "rate limit exceeded". */
+const LASTFM_RATE_LIMITED = 29
+
+/**
+ * Last.fm error codes that say the data is missing: invalid parameters (its
+ * answer for an unknown artist, album, track or MBID), invalid resource, and
+ * not enough content, members, fans or neighbours, or radio not found.
+ */
+const LASTFM_NO_DATA = new Set([6, 7, 20, 21, 22, 23, 25])
+
+/**
+ * Last.fm error codes about the credentials: authentication failed, invalid
+ * session key, invalid API key, invalid method signature, unauthorized token,
+ * login required and API key suspended.
+ */
+const LASTFM_CREDENTIAL = new Set([4, 9, 10, 13, 14, 17, 26])
+
+/** The largest body read for a Last.fm error; its error answers are a short object. */
+const LASTFM_ERROR_MAX_BYTES = 1024
+
+/**
+ * Reads a Last.fm JSON error body (`{"error":6,"message":"…"}`), which Last.fm
+ * may send with a `200`.
+ * @param body - The response body.
+ * @returns `no-data` for an error that says the data is missing,
+ * `rate-limited` for error 29, `credential` for a credential error, `failed`
+ * for any other error code (a backend failure, the service offline), undefined
+ * for an answer without one.
+ */
+function lastfmErrorInBody(body: Buffer): BodyError | undefined {
+  if (body.length > LASTFM_ERROR_MAX_BYTES) {
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.toString('utf8'))
+  } catch {
+    return undefined
+  }
+  const code = (parsed as { error?: unknown } | null)?.error
+  if (typeof code !== 'number') {
+    return undefined
+  }
+  if (LASTFM_NO_DATA.has(code)) {
+    return 'no-data'
+  }
+  if (code === LASTFM_RATE_LIMITED) {
+    return 'rate-limited'
+  }
+  return LASTFM_CREDENTIAL.has(code) ? 'credential' : 'failed'
+}
 
 /** A Spotify search for a recording or release code, which names one item for good. */
 const SPOTIFY_CODE_QUERY = /\b(?:isrc|upc):/i
@@ -29,6 +86,12 @@ export const SPOTIFY_PLAYLIST_PAGE_PATH = /^\/v1\/playlists\/([^/]+)\/(?:tracks|
  * over other methods) is per-user and refused.
  */
 const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|images))?\/?$/i
+
+/**
+ * Apple's `views` parameter adds lists to an album or artist (similar artists,
+ * other versions), which change; such a request keeps the default row.
+ */
+const APPLE_WITHOUT_VIEWS = (q: URLSearchParams): boolean => !q.has('views')
 
 /**
  * The playlist path Tidal serves only while `TIDAL_PLAYLISTS_ENABLED` is on:
@@ -253,6 +316,47 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         missCost: 2,
         staleWindowSec: HOUR,
       },
+      // An album's details and track listing, a song and an artist barely change
+      // once published; an artist's release list and top songs stay on the default.
+      {
+        id: 'applemusic.album',
+        match: {
+          pathPattern: /^\/v1\/catalog\/[^/]+\/albums(?:\/[^/]+(?:\/tracks)?)?\/?$/i,
+          query: APPLE_WITHOUT_VIEWS,
+        },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.song',
+        match: { pathPattern: /^\/v1\/catalog\/[^/]+\/songs(?:\/[^/]+)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.artist',
+        match: {
+          pathPattern: /^\/v1\/catalog\/[^/]+\/artists(?:\/[^/]+)?\/?$/i,
+          query: APPLE_WITHOUT_VIEWS,
+        },
+        ttlSec: 14 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'applemusic.playlist',
+        match: { pathPattern: /^\/v1\/catalog\/[^/]+\/playlists(?:\/|$)/i },
+        ttlSec: HOUR,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+        staleWindowSec: HOUR,
+      },
       {
         id: 'applemusic.default',
         ttlSec: 24 * HOUR,
@@ -294,6 +398,10 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       },
     ],
     errorTtlSec: 60,
+    errorInBody: lastfmErrorInBody,
+    // Last.fm allows 5 requests a second per calling address, averaged over five
+    // minutes, and may suspend a key that keeps going over.
+    upstreamPerSecond: 4,
     credentials: [{ kind: 'query', name: 'api_key', secret: 'lastfm_api_key' }],
     allowedPathPrefixes: ['/2.0/'],
   },
@@ -379,7 +487,7 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         // the user's own token.
         id: 'spotify.playlist.head',
         match: { pathPattern: /^\/v1\/playlists\/[^/]+\/?$/i },
-        ttlSec: 10 * MINUTE,
+        ttlSec: 30 * MINUTE,
         mode: 'fixed',
         negativeTtlSec: HOUR,
         missCost: 2,
@@ -390,12 +498,38 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         // page can be kept a day and still change the moment the playlist does.
         id: 'spotify.playlist.page',
         match: { pathPattern: SPOTIFY_PLAYLIST_PAGE_PATH },
-        ttlSec: 10 * MINUTE,
+        ttlSec: 30 * MINUTE,
         snapshotKeyedTtlSec: DAY,
         mode: 'fixed',
         negativeTtlSec: HOUR,
         missCost: 2,
         staleWindowSec: HOUR,
+      },
+      // An album's details and track listing, a track and an artist barely change
+      // once published; an artist's release list and top tracks stay on the default.
+      {
+        id: 'spotify.album',
+        match: { pathPattern: /^\/v1\/albums(?:\/[^/]+(?:\/tracks)?)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'spotify.track',
+        match: { pathPattern: /^\/v1\/tracks(?:\/[^/]+)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'spotify.artist',
+        match: { pathPattern: /^\/v1\/artists(?:\/[^/]+)?\/?$/i },
+        ttlSec: 14 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
       },
       {
         id: 'spotify.catalog',
@@ -443,6 +577,33 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         ttlSec: 7 * DAY,
         mode: 'fixed',
         negativeTtlSec: 10 * MINUTE,
+        missCost: 2,
+      },
+      // An album and its items, a track and an artist barely change once
+      // published. Only single resources: an artist's albums and tracks, and the
+      // filtered collections, stay on the default.
+      {
+        id: 'tidal.album',
+        match: { pathPattern: /^\/v2\/albums\/[^/]+(?:\/relationships\/items)?\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'tidal.track',
+        match: { pathPattern: /^\/v2\/tracks\/[^/]+\/?$/i },
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+      },
+      {
+        id: 'tidal.artist',
+        match: { pathPattern: /^\/v2\/artists\/[^/]+\/?$/i },
+        ttlSec: 14 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
         missCost: 2,
       },
       {

@@ -82,16 +82,9 @@ export class BudgetService {
    * @throws BudgetExhaustedException when the budget cannot cover the miss.
    */
   async charge(client: ProxyClient, cost: number, provider: string): Promise<number> {
-    const now = this.now()
-    const refusedUntil = this.refusedUntil.get(client.clientId)
-    if (refusedUntil !== undefined) {
-      if (refusedUntil > now) {
-        this.metrics.budgetRejected(provider)
-        throw new BudgetExhaustedException(toRetryAfterSec(refusedUntil - now))
-      }
-      this.refusedUntil.delete(client.clientId)
-    }
+    this.assertNotRefused(client, provider)
 
+    const now = this.now()
     const points = cost * rampMultiplier(client.createdAt, now, this.rampExemptUntilSec)
     const { sustained, burst } = this.limiters
     try {
@@ -129,6 +122,26 @@ export class BudgetService {
   refuses(client: ProxyClient): boolean {
     const refusedUntil = this.refusedUntil.get(client.clientId)
     return refusedUntil !== undefined && refusedUntil > this.now()
+  }
+
+  /**
+   * Refuses a client this worker already knows to be over its budget, without
+   * charging it or asking the state store.
+   * @param client - The caller, as the proxy token identified it.
+   * @param provider - The provider, for the bounded metrics label only.
+   * @throws BudgetExhaustedException while the client's refusal lasts.
+   */
+  assertNotRefused(client: ProxyClient, provider: string): void {
+    const refusedUntil = this.refusedUntil.get(client.clientId)
+    if (refusedUntil === undefined) {
+      return
+    }
+    const now = this.now()
+    if (refusedUntil > now) {
+      this.metrics.budgetRejected(provider)
+      throw new BudgetExhaustedException(toRetryAfterSec(refusedUntil - now))
+    }
+    this.refusedUntil.delete(client.clientId)
   }
 
   /**
