@@ -22,7 +22,11 @@ describe('parseServiceUrl', (): void => {
     ['https://music.apple.com/us/song/slug/42', 'apple_music', 'track', '42'],
     ['https://itunes.apple.com/us/artist/slug/id909253', 'apple_music', 'artist', '909253'],
     ['https://open.qobuz.com/album/0634904032432', 'qobuz', 'album', '0634904032432'],
+    ['https://open.qobuz.com/track/52228466', 'qobuz', 'track', '52228466'],
+    ['https://open.qobuz.com/intl-de/track/52228466', 'qobuz', 'track', '52228466'],
     ['https://play.qobuz.com/artist/1044', 'qobuz', 'artist', '1044'],
+    ['https://play.qobuz.com/artist/abc', 'qobuz', 'artist', 'abc'],
+    ['https://play.qobuz.com/track/52228466', 'qobuz', 'track', '52228466'],
     ['https://www.qobuz.com/us-en/album/slug/0634904032432', 'qobuz', 'album', '0634904032432'],
     ['https://www.qobuz.com/us-en/interpreter/slug/1044', 'qobuz', 'artist', '1044'],
     ['https://music.youtube.com/channel/UCabc', 'ytmusic', 'artist', 'UCabc'],
@@ -40,7 +44,6 @@ describe('parseServiceUrl', (): void => {
     'https://www.deezer.com/album/x12',
     'https://music.apple.com/album/1712345678',
     'https://music.apple.com/gb/album/slug',
-    'https://open.qobuz.com/track/123',
     'https://www.qobuz.com/us-en/interpreter/slug/download-streaming-albums',
     'https://music.youtube.com/playlist?list=OLAK5uy_abc',
     'https://music.youtube.com/browse/VLabc',
@@ -109,6 +112,26 @@ describe('summarizeServices', (): void => {
       status: 'linked',
       id: SPOTIFY_ID,
       url: `https://open.spotify.com/track/${SPOTIFY_ID}`,
+      via: 'recording',
+    })
+  })
+
+  it('reads a Qobuz track on either share host as one link', (): void => {
+    const summary = summarizeServices({
+      kind: 'track',
+      services: ['qobuz'],
+      urls: [],
+      entity: entity(
+        ['https://open.qobuz.com/track/52228466'],
+        ['https://play.qobuz.com/track/52228466'],
+      ),
+      complete: true,
+    })
+
+    expect(summary.qobuz).toEqual({
+      status: 'linked',
+      id: '52228466',
+      url: 'https://open.qobuz.com/track/52228466',
       via: 'recording',
     })
   })

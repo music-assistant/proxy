@@ -139,6 +139,7 @@ describe('validate', (): void => {
     expect(result.BUDGET_BURST_POINTS).toBe('300')
     expect(result.BUDGET_BURST_WINDOW_SECONDS).toBe('600')
     expect(result.BUDGET_BLOCK_SECONDS).toBe('600')
+    expect(result.BUDGET_RAMP_EXEMPT_UNTIL).toBeUndefined()
     expect(result.TIDAL_PLAYLISTS_ENABLED).toBe('true')
     // Resolved by the consumer from DATABASE_URL, not defaulted here.
     expect(result.DATABASE_REPLICA_URL).toBeUndefined()
@@ -189,6 +190,28 @@ describe('validate', (): void => {
       const message = messageFor({ ...VALID_CONFIG, BUDGET_POINTS_PER_MINUTE: value })
 
       expect(message).toContain('BUDGET_POINTS_PER_MINUTE:')
+    },
+  )
+
+  it.each([
+    '2027-01-31',
+    '2027-01-31T00:00:00Z',
+    '2027-01-31T12:30+01:00',
+    '2027-01-31T12:30:00.123456Z',
+    '',
+  ])('accepts BUDGET_RAMP_EXEMPT_UNTIL %p', (value): void => {
+    expect((): unknown =>
+      validate({ ...VALID_CONFIG, BUDGET_RAMP_EXEMPT_UNTIL: value }),
+    ).not.toThrow()
+  })
+
+  it.each(['2027-02-30', '2027-01-31T00:00:00', '2027-01-31 00:00:00Z', '31-01-2027', 'soon'])(
+    'refuses BUDGET_RAMP_EXEMPT_UNTIL %p',
+    (value): void => {
+      const message = messageFor({ ...VALID_CONFIG, BUDGET_RAMP_EXEMPT_UNTIL: value })
+
+      expect(message).toContain('BUDGET_RAMP_EXEMPT_UNTIL:')
+      expect(message).toContain('must be a date (2027-01-31) or a date-time with Z or an offset')
     },
   )
 
