@@ -405,9 +405,11 @@ does not hold Apple's key). It only reads `exp`.
 ## State Valkey outage
 
 The state Valkey (`STATE_REDIS_URL`, `noeviction`, AOF on) holds the budget
-counters, the per-address `/register` and `/token` limits, assertion `jti`
-replay keys, the revoked-set mirror, the `last_seen_at` counts and the outage
-registration queue. It is separate from the cache Valkey (`REDIS_URL`).
+counters, the per-address `/register` and `/token` limits, the Last.fm pace
+window (`pace:lastfm`), the MusicBrainz fleet cap windows (`fleet:musicbrainz:*`),
+the aggregate refresh marks (`aggrefresh:*`), assertion `jti` replay keys, the
+revoked-set mirror, the `last_seen_at` counts and the outage registration
+queue. It is separate from the cache Valkey (`REDIS_URL`).
 
 ### What happens
 
