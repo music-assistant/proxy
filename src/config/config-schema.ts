@@ -254,10 +254,6 @@ export class EnvironmentVariables {
   })
   MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE: string = '70'
 
-  // Workers on this node. While the state store is down, each worker allows a
-  // fleet cap divided by this number, so the node as a whole stays under it.
-  @Matches(POSITIVE_INTEGER, { message: 'WORKERS_PER_NODE must be a positive integer' })
-  WORKERS_PER_NODE: string = '4'
   // End of the rollout window: a key registered before it gets the full budget
   // at once instead of the new-key ramp. Unset keeps the ramp for every key.
   @WhenSet('BUDGET_RAMP_EXEMPT_UNTIL')

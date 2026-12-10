@@ -79,15 +79,6 @@ export function readFleetCapSettings(
 }
 
 /**
- * Reads how many workers share this node.
- * @param configService - Validated configuration.
- * @returns The count, at least 1.
- */
-export function readWorkersPerNode(configService: ConfigService): number {
-  return Number(configService.getOrThrow<string>('WORKERS_PER_NODE'))
-}
-
-/**
  * The two windows' shapes. Keyed by provider and window, so the state store
  * holds `fleet:<provider>:<window>` and `fleet:<provider>:background:<window>`.
  * @param settings - The provider's numbers.
@@ -101,52 +92,19 @@ function shapes(settings: FleetCapSettings): Record<keyof FleetLimiters, Limiter
 }
 
 /**
- * An in-memory insurance limiter that reports each time it answers, which is
- * each time the state store did not.
- */
-class ReportingMemoryLimiter extends RateLimiterMemory {
-  constructor(
-    shape: LimiterShape,
-    private readonly onUse: () => void,
-  ) {
-    super(shape)
-  }
-
-  /** @inheritdoc */
-  override consume(
-    ...args: Parameters<RateLimiterMemory['consume']>
-  ): ReturnType<RateLimiterMemory['consume']> {
-    this.onUse()
-    return super.consume(...args)
-  }
-}
-
-/**
- * Builds the fleet limiters on the state store, shared by every worker. While
- * the store is unreachable each worker counts on its own, against the cap
- * divided by the node's worker count, rounded up.
+ * Builds the fleet limiters on the state store, shared by every worker. They
+ * have no in-memory insurance limiter: workers counting on their own could go
+ * over the cap together, so while the store cannot answer every miss is refused.
  * @param redis - The state store client.
  * @param settings - The caps, by provider.
- * @param workersPerNode - How many workers share the node.
- * @param onInsurance - Called each time an insurance limiter answers.
  * @returns The limiters.
  */
 export function buildRedisFleetLimiters(
   redis: Redis,
   settings: Partial<Record<ProviderKey, FleetCapSettings>>,
-  workersPerNode: number,
-  onInsurance: () => void = (): void => undefined,
 ): FleetLimiterTable {
   const build = (shape: LimiterShape): RateLimiterAbstract =>
-    new RateLimiterRedis({
-      ...shape,
-      storeClient: redis,
-      rejectIfRedisNotReady: true,
-      insuranceLimiter: new ReportingMemoryLimiter(
-        { ...shape, points: Math.ceil(shape.points / workersPerNode) },
-        onInsurance,
-      ),
-    })
+    new RateLimiterRedis({ ...shape, storeClient: redis, rejectIfRedisNotReady: true })
   return mapSettings(settings, (shape) => ({
     all: build(shape.all),
     background: build(shape.background),
@@ -170,27 +128,19 @@ export function buildMemoryFleetLimiters(
 /** Provider for FLEET_LIMITERS. */
 export const fleetLimitersProvider: FactoryProvider<FleetLimiterTable> = {
   provide: FLEET_LIMITERS,
-  inject: [STATE_REDIS_CLIENT, ConfigService, MetricsService],
-  useFactory: (
-    redis: Redis,
-    configService: ConfigService,
-    metrics: MetricsService,
-  ): FleetLimiterTable =>
-    buildRedisFleetLimiters(
-      redis,
-      readFleetCapSettings(configService),
-      readWorkersPerNode(configService),
-      (): void => metrics.fleetInsurance(),
-    ),
+  inject: [STATE_REDIS_CLIENT, ConfigService],
+  useFactory: (redis: Redis, configService: ConfigService): FleetLimiterTable =>
+    buildRedisFleetLimiters(redis, readFleetCapSettings(configService)),
 }
 
 /**
  * Caps how many upstream misses the whole deployment sends a provider per
  * minute, whoever leads them. Only capped providers are limited.
  *
- * Fails closed: when neither the state store nor the insurance limiter gives a
- * verdict, the miss is refused, because the cap is there to protect the
- * upstream. A refusal is the caller's to answer (a stale copy, or nothing).
+ * Fails closed: while the state store cannot give a verdict, every miss is
+ * refused, because the cap is there to protect the upstream and only the
+ * shared count knows what the deployment has sent. A refusal is the caller's
+ * to answer (a stale copy, or nothing).
  */
 @Injectable()
 export class FleetCapService {

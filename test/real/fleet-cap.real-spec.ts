@@ -25,14 +25,30 @@ describe('fleet cap against a real Valkey', (): void => {
    * One worker's fleet cap: its own connection, the shared store.
    * @returns The service.
    */
-  const worker = async (): Promise<FleetCapService> => {
-    const redis = new Redis(REAL_STATE_REDIS_URL, { maxRetriesPerRequest: 0 })
+  const worker = async (): Promise<FleetCapService> => (await workerWithClient(true)).cap
+
+  /**
+   * One worker's fleet cap and its connection to the shared store.
+   * @param connected - Whether the connection is up before it is handed over.
+   * @returns The service and its connection.
+   */
+  const workerWithClient = async (
+    connected: boolean,
+  ): Promise<{ cap: FleetCapService; redis: Redis }> => {
+    const redis = new Redis(REAL_STATE_REDIS_URL, {
+      maxRetriesPerRequest: 0,
+      lazyConnect: !connected,
+      enableOfflineQueue: false,
+    })
     clients.push(redis)
-    await ready(redis)
-    return new FleetCapService(
-      buildRedisFleetLimiters(redis, { musicbrainz: { perMinute: 5, backgroundPerMinute: 3 } }, 4),
+    if (connected) {
+      await ready(redis)
+    }
+    const cap = new FleetCapService(
+      buildRedisFleetLimiters(redis, { musicbrainz: { perMinute: 5, backgroundPerMinute: 3 } }),
       new MetricsService(),
     )
+    return { cap, redis }
   }
 
   afterEach(async (): Promise<void> => {
@@ -84,5 +100,25 @@ describe('fleet cap against a real Valkey', (): void => {
     await tickets[1]?.release()
 
     expect(await two.admit('musicbrainz', false)).toBeDefined()
+  })
+
+  it('refuses while its store is down, and after recovery allows only what the shared count leaves', async (): Promise<void> => {
+    const one = await worker()
+    for (let count = 0; count < 3; count += 1) {
+      expect(await one.admit('musicbrainz', false)).toBeDefined()
+    }
+    const two = await workerWithClient(false)
+
+    // Down: nothing is admitted, and nothing is counted to make up for later.
+    expect(await two.cap.admit('musicbrainz', false)).toBeUndefined()
+    expect(await two.cap.admit('musicbrainz', false)).toBeUndefined()
+    await two.redis.connect()
+    await ready(two.redis)
+
+    const after = []
+    for (let count = 0; count < 3; count += 1) {
+      after.push((await two.cap.admit('musicbrainz', false)) !== undefined)
+    }
+    expect(after).toEqual([true, true, false])
   })
 })

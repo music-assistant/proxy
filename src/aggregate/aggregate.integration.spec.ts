@@ -1,5 +1,6 @@
 import { type INestApplication, Logger } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
+import { RateLimiterMemory } from 'rate-limiter-flexible'
 import request from 'supertest'
 import { createTestApp } from '../../test/app-factory.js'
 import { bearer, mintTestToken } from '../../test/auth-helper.js'
@@ -949,6 +950,38 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(joiner.cache).toBe('STALE')
       expect(refusals).toEqual([[{ by: 'fleet' }], [{ by: 'fleet' }]])
       expect(mirror.calls(piece.key)).toBe(1)
+    })
+
+    it('refuses mirror misses while the state store is down: a stale copy answers, nothing is charged', async (): Promise<void> => {
+      const [cached, cold] = [mbid(178), mbid(179)]
+      mirror.answer({
+        [recordingRequest(cached).key]: ok({ id: cached }),
+        [recordingRequest(cold).key]: ok({ id: cold }),
+      })
+      await get(`/v1/aggregate/track?mbid=${cached}`).expect(200)
+      clock += 8 * DAY_MS
+      // What a state-store limiter answers while the store cannot.
+      const down = new RateLimiterMemory({ points: 1, duration: 60 })
+      down.consume = (): Promise<never> =>
+        Promise.reject(new Error('Redis connection is not ready'))
+      ;(fleetCap as unknown as { limiters: FleetLimiterTable }).limiters = {
+        musicbrainz: { all: down, background: down },
+      }
+      const charge = budget.charge.bind(budget)
+      let charges = 0
+      replace(budget, 'charge', async (...args: Parameters<BudgetService['charge']>) => {
+        charges += 1
+        return charge(...args)
+      })
+
+      const stale = await get(`/v1/aggregate/track?mbid=${cached}`)
+      const missing = await get(`/v1/aggregate/track?mbid=${cold}`)
+
+      expect(stale.body).toMatchObject({ complete: true, musicbrainz: { id: cached } })
+      expect(missing.body).toMatchObject({ complete: false, retry_after: null })
+      expect(charges).toBe(0)
+      expect(mirror.calls(recordingRequest(cached).key)).toBe(1)
+      expect(mirror.calls(recordingRequest(cold).key)).toBe(0)
     })
 
     it('takes no Last.fm slot for a mirror miss, and no fleet point for a Last.fm miss', async (): Promise<void> => {

@@ -30,8 +30,8 @@ port):
     log: `Budget limiter unavailable (<error class>); miss not charged`,
     `Address limiter unavailable (<error class>); request not limited`)
   - `fleet.refused.musicbrainz.background` / `.interactive` (mirror misses the
-    fleet cap refused, cool-downs included), `fleet.insurance` and
-    `fleet.unavailable`; see "MusicBrainz fleet cap"
+    fleet cap refused, cool-downs included) and `fleet.unavailable` (refused
+    because the state Valkey gave no verdict); see "MusicBrainz fleet cap"
   - `aggregate.total.<kind>.complete` / `.incomplete` and
     `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
@@ -426,11 +426,14 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   with `Retry-After: 1`. Logged as `Upstream pacing unavailable (...); request
   refused`, counted as `paceRefused` for `lastfm` in `/metrics`. Hits are
   unaffected.
-- **The MusicBrainz fleet cap** falls back to an in-memory limiter per worker
-  too, each allowing the cap divided by `WORKERS_PER_NODE`, rounded up. Unlike
-  the budget it fails **closed**: with no verdict at all, the miss is refused
-  (`Fleet cap unavailable (<error class>); miss refused`) and the aggregate
-  answers from the cache, because the cap protects the mirror.
+- **MusicBrainz mirror misses** are refused, because the fleet cap
+  (`fleet:musicbrainz:*`) is counted only in the state Valkey and workers
+  counting on their own could together go over what the mirror allows. The
+  aggregate answers from the cache (fresh or stale); a piece it holds no copy
+  of is left out (`complete: false`, uncharged). Logged as `Fleet cap
+  unavailable (<error class>); miss refused`, counted as `fleet.unavailable`.
+  Nothing is counted during the outage, so afterwards the cap goes on from what
+  the shared windows hold.
 - **`refresh=1` aggregates** are answered as normal requests: the
   once-an-hour mark cannot be set.
 - **Assertion replay check** is skipped while the store is unreachable
@@ -469,8 +472,6 @@ deployment below that:
   background lookups (`priority=low`, Music Assistant's link runs) may take
   (`fleet:musicbrainz:background:<minute>`). The rest stays free for a user who is
   waiting.
-- `WORKERS_PER_NODE` (default 4): set it to the node's real worker count, so
-  the per-worker fallback during a state Valkey outage adds up to the cap.
 - `AGGREGATE_MAX_POINTS` (12) and `AGGREGATE_DEADLINE_MS` (5000) bound one
   aggregate; leave them unless the contract with Music Assistant changes.
 - `MUSICBRAINZ_BASE_URL`: the mirror, when it is not the OHF one.
@@ -502,8 +503,8 @@ workers one at a time to apply it.
   it, blocks the proxy: allow the proxy's address or User-Agent
   (`PROXY_USER_AGENT`) there. Meanwhile aggregates answer from the cache or
   come back `complete: false`.
-- `fleet.insurance` climbing: the state Valkey is unreachable, and each worker
-  enforces its share of the cap on its own (see "State Valkey outage").
+- `fleet.unavailable` climbing: the state Valkey is unreachable, and every
+  mirror miss is refused until it is back (see "State Valkey outage").
 
 ---
 
