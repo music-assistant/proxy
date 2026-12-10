@@ -14,24 +14,27 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
-      # A release created with the default token does not trigger the release
-      # workflow, so no image would be built and nothing would say so. Say so
-      # here, on this repository; a fork has no image to publish.
-      - name: Warn when a release would build no image
+      # A release made with the default token does not trigger the release
+      # workflow, so no image would be built. This repository mints a token
+      # from the release app instead; a fork has no app and no image to
+      # publish, and falls back to the default token.
+      - name: Mint a release app token
+        id: app-token
         if: github.repository == 'music-assistant/proxy'
-        env:
-          HAS_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
-        run: |
-          if [ "$HAS_TOKEN" != "true" ]; then
-            echo "::warning::RELEASE_PLEASE_TOKEN is not set: a release made now would not build an image."
-          fi
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          # What release-please needs: the release PR, its labels, and the
+          # tag and release.
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
 
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           config-file: .github/release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Falls back to the default GITHUB_TOKEN when the PAT is not set
-          # (e.g. on forks). Note: releases created with the default token do
-          # not trigger the release workflow; the org repo sets
-          # RELEASE_PLEASE_TOKEN for that reason.
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
