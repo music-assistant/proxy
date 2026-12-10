@@ -6,6 +6,7 @@ import { bearer, mintTestToken } from '../../test/auth-helper.js'
 import { FakeMirror, loadFixture } from '../../test/fake-mirror.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
+import { BUDGET_LIMITERS, type BudgetLimiters } from '../budget/budget-limiters.js'
 import { BudgetService } from '../budget/budget.service.js'
 import {
   buildMemoryFleetLimiters,
@@ -15,6 +16,12 @@ import {
 import { MetricsService } from '../metrics/metrics.service.js'
 import { CacheKeyService, canonicalQueryOrder } from '../proxy/cache-key.service.js'
 import { ProxyService } from '../proxy/proxy.service.js'
+import {
+  PACE_LIMITERS,
+  type PaceLimiters,
+  type PaceOutcome,
+  UpstreamPacer,
+} from '../proxy/upstream-pacer.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
 import { AggregateService } from './aggregate.service.js'
 import {
@@ -773,6 +780,83 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect((await background).status).toBe(503)
       expect(user.status).toBe(200)
       expect(mirror.calls(piece.key)).toBe(1)
+    })
+
+    it('takes no Last.fm slot for a mirror miss, and no fleet point for a Last.fm miss', async (): Promise<void> => {
+      const paceLimiters = app.get<PaceLimiters>(PACE_LIMITERS)
+      await paceLimiters.lastfm.delete('all')
+      const admit = fleetCap.admit.bind(fleetCap)
+      const admitted: string[] = []
+      replace(fleetCap, 'admit', async (provider: string, background: boolean) => {
+        admitted.push(provider)
+        return admit(provider, background)
+      })
+      const id = mbid(170)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+
+      expect(admitted).toEqual(['musicbrainz'])
+      expect(await paceLimiters.lastfm.get('all')).toBeNull()
+
+      // The fake mirror answers no Last.fm request; the slot is taken before that.
+      await get('/v1/lastfm/2.0/?method=artist.getInfo&mbid=171&format=json')
+
+      expect(admitted).toEqual(['musicbrainz'])
+      expect((await paceLimiters.lastfm.get('all'))?.consumedPoints).toBe(1)
+    })
+
+    it('hands the point back when the upstream slot is refused', async (): Promise<void> => {
+      setFleetCap(1, 1)
+      const id = mbid(172)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      const pacer = app.get(UpstreamPacer)
+      const take = pacer.take.bind(pacer)
+      let refused = false
+      replace(pacer, 'take', async (provider: string): Promise<PaceOutcome> => {
+        if (!refused) {
+          refused = true
+          return {
+            waited: false,
+            refusedForMs: 500,
+            release: (): Promise<void> => Promise.resolve(),
+          }
+        }
+        return take(provider)
+      })
+
+      const first = await get(`/v1/aggregate/track?mbid=${id}`)
+      const next = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(first.body.complete).toBe(false)
+      expect(next.body).toMatchObject({ complete: true, musicbrainz: { id } })
+    })
+
+    it('takes no point for a client its worker knows to be over its budget', async (): Promise<void> => {
+      const clientId = `aggregate-${(clientSeq += 1)}`
+      const limiters = app.get<BudgetLimiters>(BUDGET_LIMITERS)
+      await limiters.burst.block(clientId, 600)
+      await limiters.sustained.block(clientId, 600)
+      const admit = fleetCap.admit.bind(fleetCap)
+      let admits = 0
+      replace(fleetCap, 'admit', async (provider: string, background: boolean) => {
+        admits += 1
+        return admit(provider, background)
+      })
+      const [a, b] = [mbid(173), mbid(174)]
+      mirror.answer({
+        [recordingRequest(a).key]: ok({ id: a }),
+        [recordingRequest(b).key]: ok({ id: b }),
+      })
+      const token = mintTestToken({ clientId })
+
+      const charged = await get(`/v1/aggregate/track?mbid=${a}`, token)
+      const known = await get(`/v1/aggregate/track?mbid=${b}`, token)
+
+      expect(charged.body.complete).toBe(false)
+      expect(known.body.complete).toBe(false)
+      expect(admits).toBe(1)
+      expect(mirror.seen).toHaveLength(0)
     })
   })
 
