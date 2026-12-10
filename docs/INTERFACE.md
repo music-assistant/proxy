@@ -308,7 +308,7 @@ At most 4 mirror requests for an artist, 11 for an album and 10 for a track (an 
 | `not_linked` | The plan is complete and nothing links this service | — |
 | `deferred` | A piece needed to decide was not fetched | — |
 
-The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. Without an entity, every service is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them; Qobuz is classified for albums and artists only.
+The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. Without an entity, every service is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them.
 
 ### Caps, deadline and cost
 

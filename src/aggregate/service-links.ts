@@ -31,7 +31,13 @@ const DOMAINS: readonly string[] = ['spotify', 'tidal', 'deezer', 'apple_music',
 
 const SPOTIFY_ID = /^[A-Za-z0-9]{22}$/
 const DIGITS = /^[0-9]+$/
-/** The kinds a path segment names on Spotify, Tidal and Deezer. */
+/** Share hosts whose path is `/{kind}/{id}`, after an optional `intl-` segment. */
+const OPEN_HOSTS = new Map<string, ServiceDomain>([
+  ['open.spotify.com', 'spotify'],
+  ['open.qobuz.com', 'qobuz'],
+  ['play.qobuz.com', 'qobuz'],
+])
+/** The kinds a path segment names on Spotify, Qobuz, Tidal and Deezer. */
 const PATH_KINDS: Record<string, AggregateKind> = {
   artist: 'artist',
   album: 'album',
@@ -45,7 +51,6 @@ const APPLE_KINDS: Record<string, AggregateKind> = {
   artist: 'artist',
   song: 'track',
 }
-const QOBUZ_KINDS: Record<string, AggregateKind> = { album: 'album', artist: 'artist' }
 
 /** The entity a kind's links belong to, for `via`. */
 const ENTITY_OF_KIND: Record<AggregateKind, 'artist' | 'release' | 'recording'> = {
@@ -247,9 +252,10 @@ function parseByHost(
   path: string[],
   query: URLSearchParams,
 ): ServiceItem | undefined {
-  if (host === 'open.spotify.com') {
+  const service = OPEN_HOSTS.get(host)
+  if (service !== undefined) {
     const segments = path[0]?.startsWith('intl-') === true ? path.slice(1) : path
-    return byPath('spotify', segments)
+    return byPath(service, segments)
   }
   if (host === 'tidal.com' || host === 'listen.tidal.com') {
     return byPath('tidal', path[0] === 'browse' ? path.slice(1) : path)
@@ -261,18 +267,14 @@ function parseByHost(
   if (APPLE_HOSTS.has(host)) {
     return parseApple(path, query)
   }
-  if (host === 'open.qobuz.com' || host === 'play.qobuz.com') {
-    const kind = QOBUZ_KINDS[path[0] ?? '']
-    return kind === undefined || path[1] === undefined
-      ? undefined
-      : { service: 'qobuz', kind, id: path[1] }
-  }
   if (host === 'qobuz.com' || host === 'www.qobuz.com') {
     // /{locale}/album/{slug}/{id} and /{locale}/interpreter/{slug}/{id}
+    // Some artist links end in a page name, not an id, so an artist id must be digits.
     const kind = path[1] === 'album' ? 'album' : path[1] === 'interpreter' ? 'artist' : undefined
-    return kind === undefined || path[3] === undefined
+    const id = path[3]
+    return kind === undefined || id === undefined || (kind === 'artist' && !DIGITS.test(id))
       ? undefined
-      : { service: 'qobuz', kind, id: path[3] }
+      : { service: 'qobuz', kind, id }
   }
   if (host === 'music.youtube.com') {
     return parseYouTubeMusic(path, query)
@@ -337,7 +339,7 @@ function parseYouTubeMusic(path: string[], query: URLSearchParams): ServiceItem 
  * Whether an id is valid for its service, as `valid_id` checks it.
  * @param item - The item.
  * @returns True for a 22-character Spotify id, digits on Tidal, Deezer and
- *   Apple Music and for a Qobuz artist, and an `MPRE` id for a YouTube Music album.
+ *   Apple Music, any Qobuz id, and an `MPRE` id for a YouTube Music album.
  */
 function validId(item: ServiceItem): boolean {
   switch (item.service) {
@@ -348,7 +350,7 @@ function validId(item: ServiceItem): boolean {
     case 'apple_music':
       return DIGITS.test(item.id)
     case 'qobuz':
-      return item.kind !== 'artist' || DIGITS.test(item.id)
+      return true
     case 'ytmusic':
       return item.kind !== 'album' || item.id.startsWith('MPRE')
   }
