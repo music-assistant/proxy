@@ -121,6 +121,15 @@ describe('PROVIDERS', (): void => {
     ])
     expect(Object.values(PROVIDERS).filter((definition) => definition.internal)).toEqual([mirror])
   })
+
+  it('reads a mirror 200 that is not a JSON object as the mirror failing', (): void => {
+    const read = (body: string): unknown => PROVIDERS.musicbrainz.errorInBody?.(Buffer.from(body))
+    expect(read('{"id":"x"}')).toBeUndefined()
+    expect(read(' {} ')).toBeUndefined()
+    for (const body of ['<html><body>Bad gateway</body></html>', '[]', '"x"', 'null', '']) {
+      expect([body, read(body)]).toEqual([body, 'failed'])
+    }
+  })
 })
 
 describe('isProviderKey', (): void => {

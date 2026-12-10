@@ -68,6 +68,25 @@ function lastfmErrorInBody(body: Buffer): BodyError | undefined {
   return LASTFM_CREDENTIAL.has(code) ? 'credential' : 'failed'
 }
 
+/**
+ * Reads a MusicBrainz mirror body. Each of its answers is a JSON object, so a
+ * `200` with anything else (an HTML page from a proxy in front of it, a JSON
+ * array) is the mirror failing, not data to keep for a week.
+ * @param body - The response body.
+ * @returns `failed` for a body that is not a JSON object, undefined otherwise.
+ */
+function musicbrainzErrorInBody(body: Buffer): BodyError | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.toString('utf8'))
+  } catch {
+    return 'failed'
+  }
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? undefined
+    : 'failed'
+}
+
 /** A Spotify search for a recording or release code, which names one item for good. */
 const SPOTIFY_CODE_QUERY = /\b(?:isrc|upc):/i
 
@@ -647,6 +666,7 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     // Only the aggregate reaches the mirror: a public route would cache Music
     // Assistant's name searches, whose queries hold library names, fleet-wide.
     internal: true,
+    errorInBody: musicbrainzErrorInBody,
   },
 }
 

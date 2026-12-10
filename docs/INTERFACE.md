@@ -317,7 +317,7 @@ The edition step reads the release group listing only when it lists every releas
 - **Per aggregate:** at most 12 points of miss cost before the ramp (`AGGREGATE_MAX_POINTS`). Every v1 plan fits. Past the cap, the rest of the plan is answered from the cache only.
 - **Budget refused:** that piece is the stale copy, or deferred. `retry_after` becomes the largest `Retry-After` of the refusals, and the rest of the plan is answered from the cache only. There is no `429` for the budget on this route.
 - **Fleet cap:** the deployment sends the mirror at most 100 misses a minute, 70 of them for `priority=low` (both configurable). A refused piece is the stale copy, or deferred; `retry_after` stays `null`.
-- **The mirror's `429`:** the proxy cools down as for any provider and sends the mirror nothing meanwhile; pieces are their stale copy, or deferred. A `5xx`, a timeout or the proxy's `502` defers that piece.
+- **The mirror's `429`:** the proxy cools down as for any provider and sends the mirror nothing meanwhile; pieces are their stale copy, or deferred. A `403`, a `5xx`, a `200` that is not a JSON object, a timeout or the proxy's `502` is the piece's stale copy, or defers it.
 - **Deadline:** 5 seconds from arrival (`AGGREGATE_DEADLINE_MS`). At the deadline the proxy answers with what it has; pieces still in flight are deferred but finish and are stored, so the next caller gets a hit.
 - After the first deferral the rest of the plan is answered from the cache only: every hit is still used, every miss is deferred.
 

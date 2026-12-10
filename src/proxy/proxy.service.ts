@@ -205,7 +205,10 @@ export interface InternalRequest {
   background: boolean
   /** Told once a miss this request leads is charged, with the points and the miss cost. */
   onPaid?: (points: number, missCost: number) => void
-  /** Told when the caller's budget or the fleet cap refused a miss this request led. */
+  /**
+   * Told when the caller's budget refused a miss this request led, or the fleet
+   * cap refused a miss it led or waited on.
+   */
   onRefused?: (refusal: MissRefusal) => void
   /** Told the upstream's status when a miss this request led was fetched. */
   onFetched?: (status: number) => void
@@ -223,7 +226,10 @@ interface Payment {
   refresh?: boolean
   /** The miss is background work, for the fleet cap's background share. */
   background?: boolean
-  /** Told when this caller's budget or the fleet cap refused the miss it led. */
+  /**
+   * Told when this caller's budget refused the miss it led, or the fleet cap
+   * refused the miss it led or waited on.
+   */
   onRefused?: (refusal: MissRefusal) => void
   /** Told the upstream's status once the miss this request leads was fetched. */
   onFetched?: (status: number) => void
@@ -784,14 +790,15 @@ export class ProxyService {
                 ? this.serveStale(stale, request, 'paced')
                 : this.pacedRefusal(request, paced.refusedForMs)
             }
-            if (this.coolingDown(request.provider)) {
-              // A request ahead of this one was told to back off while this
-              // one waited for its slot: it is not sent, and not charged.
-              await Promise.all([paced.release(), ticket.release()])
-              return stale !== undefined
-                ? this.serveStale(stale, request, 'cool-down')
-                : this.coolDownRefusal(request)
-            }
+          }
+          if (this.coolingDown(request.provider)) {
+            // A request ahead of this one was told to back off while this one
+            // waited for its fleet point or its slot: it is not sent, and not
+            // charged.
+            await Promise.all([paced?.release(), ticket.release()])
+            return stale !== undefined
+              ? this.serveStale(stale, request, 'cool-down')
+              : this.coolDownRefusal(request)
           }
           if (chargeable) {
             let points: number
@@ -826,9 +833,7 @@ export class ProxyService {
           if (!led && error.background && payment.background !== true) {
             continue
           }
-          if (led) {
-            payment.onRefused?.({ by: 'fleet' })
-          }
+          payment.onRefused?.({ by: 'fleet' })
           return stale !== undefined
             ? this.serveStale(stale, request, 'fleet cap')
             : this.notServed(request, 'fleet cap')
@@ -1235,7 +1240,13 @@ export class ProxyService {
           storedTtl = ttl
         }
       }
-    } else if (status === 429 || status >= 500) {
+    } else if (
+      status === 429 ||
+      status >= 500 ||
+      // An internal provider's 403 is the firewall in front of it refusing the
+      // proxy, an upstream failure like a 5xx.
+      (status === 403 && resolved.internal === true)
+    ) {
       this.metrics.upstreamError(request.provider)
       if (status === 429) {
         // From the raw response: the sanitizer may already have dropped it.

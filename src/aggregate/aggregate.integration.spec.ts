@@ -15,7 +15,8 @@ import {
 } from '../budget/fleet-cap.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { CacheKeyService, canonicalQueryOrder } from '../proxy/cache-key.service.js'
-import { ProxyService } from '../proxy/proxy.service.js'
+import { type MissRefusal, ProxyService } from '../proxy/proxy.service.js'
+import { UpstreamClient } from '../proxy/upstream-client.js'
 import {
   PACE_LIMITERS,
   type PaceLimiters,
@@ -678,6 +679,84 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
       expect(warnings).toEqual([warning('ws/2/recording', 503)])
     })
+
+    it('serves the stale copy when the mirror blocks the proxy', async (): Promise<void> => {
+      const id = mbid(165)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+      clock += 8 * DAY_MS
+      mirror.answer({
+        [recordingRequest(id).key]: {
+          status: 403,
+          body: { error: 'Sorry, you have been blocked' },
+        },
+      })
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(2)
+    })
+
+    it.each([
+      ['a JSON array', ['not', 'an', 'object']],
+      ['a JSON string', '<html>Service unavailable</html>'],
+    ])(
+      'keeps a 200 that is %s out of the cache and answers with the stale copy',
+      async (_label, body): Promise<void> => {
+        const [cached, cold] = [mbid(166), mbid(167)]
+        mirror.answer({ [recordingRequest(cached).key]: ok({ id: cached }) })
+        await get(`/v1/aggregate/track?mbid=${cached}`).expect(200)
+        clock += 8 * DAY_MS
+        mirror.answer({
+          [recordingRequest(cached).key]: ok(body),
+          [recordingRequest(cold).key]: ok(body),
+        })
+
+        const stale = await get(`/v1/aggregate/track?mbid=${cached}`)
+        const missing = await get(`/v1/aggregate/track?mbid=${cold}`)
+        mirror.answer({ [recordingRequest(cold).key]: ok({ id: cold }) })
+        const recovered = await get(`/v1/aggregate/track?mbid=${cold}`)
+
+        expect(stale.body).toMatchObject({ complete: true, musicbrainz: { id: cached } })
+        expect(missing.body.complete).toBe(false)
+        expect(recovered.body).toMatchObject({ complete: true, musicbrainz: { id: cold } })
+        expect(mirror.calls(recordingRequest(cold).key)).toBe(2)
+      },
+    )
+
+    it('logs no id, ISRC or submitted URL when a mirror fetch fails', async (): Promise<void> => {
+      const lines: string[] = []
+      for (const level of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
+        replace(Logger.prototype, level, function capture(message: unknown): void {
+          lines.push(String(message))
+        })
+      }
+      // Each failure is warned about, not only the first of the minute.
+      replace(app.get(UpstreamClient), 'now', (): number => clock)
+      const id = mbid(168)
+      const isrc = 'USUM71703861'
+      const url = 'https://open.spotify.com/track/7ouMYWpwJ422jRcDASZB7P'
+      const fails = { status: 200, fails: true }
+      mirror.answer({
+        [recordingRequest(id).key]: fails,
+        [isrcRequest(isrc).key]: fails,
+        [urlRequest(url, 'recording').key]: fails,
+      })
+
+      for (const evidence of [`mbid=${id}`, `isrc=${isrc}`, `url=${url}`]) {
+        await get(`/v1/aggregate/track?${evidence}`).expect(200)
+        clock += 60_000
+      }
+
+      expect(mirror.seen).toHaveLength(3)
+      expect(lines.filter((line) => line.startsWith('Upstream fetch failed'))).toHaveLength(3)
+      for (const line of lines) {
+        for (const value of [id, isrc, isrc.toLowerCase(), 'open.spotify.com', '7ouMYWpwJ422']) {
+          expect([line, line.includes(value)]).toEqual([line, false])
+        }
+      }
+    })
   })
 
   describe('the fleet cap', (): void => {
@@ -779,6 +858,96 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(snapshot().providers.musicbrainz.coalesced).toBe(coalesced + 1)
       expect((await background).status).toBe(503)
       expect(user.status).toBe(200)
+      expect(mirror.calls(piece.key)).toBe(1)
+    })
+
+    it('sends nothing for a miss whose mirror began cooling down while it waited for its point', async (): Promise<void> => {
+      const [id, other] = [mbid(175), mbid(176)]
+      const piece = recordingRequest(id)
+      mirror.answer({
+        [piece.key]: ok({ id }),
+        [recordingRequest(other).key]: { status: 429, headers: { 'retry-after': '30' } },
+      })
+      const admit = fleetCap.admit.bind(fleetCap)
+      let admits = 0
+      let released = 0
+      replace(fleetCap, 'admit', async (provider: string, background: boolean) => {
+        admits += 1
+        if (admits === 1) {
+          // While this miss waits for its point, another is told to back off.
+          await get(`/v1/aggregate/track?mbid=${other}`).expect(200)
+          const ticket = await admit(provider, background)
+          return (
+            ticket && {
+              release: (): Promise<void> => {
+                released += 1
+                return ticket.release()
+              },
+            }
+          )
+        }
+        return admit(provider, background)
+      })
+      let paid = false
+
+      const res = await proxy.fetchInternal({
+        provider: 'musicbrainz',
+        path: piece.path,
+        query: piece.query,
+        client: { clientId: `aggregate-${(clientSeq += 1)}`, createdAt: undefined },
+        mode: 'normal',
+        background: false,
+        onPaid: (): void => {
+          paid = true
+        },
+      })
+
+      expect(res.status).toBe(429)
+      expect(paid).toBe(false)
+      expect(released).toBe(1)
+      expect(mirror.calls(piece.key)).toBe(0)
+    })
+
+    it('tells a background caller that joined a refused background fetch, so it stops fetching', async (): Promise<void> => {
+      const id = mbid(177)
+      const piece = recordingRequest(id)
+      mirror.answer({ [piece.key]: ok({ id }) })
+      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+      clock += 8 * DAY_MS
+      setFleetCap(5, 1)
+      await fleetCap.admit('musicbrainz', true)
+      // The background leader waits in admission, so the other caller joins its flight.
+      const admit = fleetCap.admit.bind(fleetCap)
+      let leaderAdmitting: () => void = (): void => undefined
+      const admitting = new Promise<void>((resolve): void => {
+        leaderAdmitting = resolve
+      })
+      replace(fleetCap, 'admit', async (provider: string, background: boolean) => {
+        leaderAdmitting()
+        await sleep(100)
+        return admit(provider, background)
+      })
+      const refusals: MissRefusal[][] = [[], []]
+      const fetch = (caller: number): ReturnType<ProxyService['fetchInternal']> =>
+        proxy.fetchInternal({
+          provider: 'musicbrainz',
+          path: piece.path,
+          query: piece.query,
+          client: { clientId: `aggregate-${(clientSeq += 1)}`, createdAt: undefined },
+          mode: 'normal',
+          background: true,
+          onRefused: (refusal: MissRefusal): void => void refusals[caller].push(refusal),
+        })
+      const coalesced = snapshot().providers.musicbrainz?.coalesced ?? 0
+
+      const leader = fetch(0)
+      await admitting
+      const joiner = await fetch(1)
+
+      expect(snapshot().providers.musicbrainz.coalesced).toBe(coalesced + 1)
+      expect((await leader).cache).toBe('STALE')
+      expect(joiner.cache).toBe('STALE')
+      expect(refusals).toEqual([[{ by: 'fleet' }], [{ by: 'fleet' }]])
       expect(mirror.calls(piece.key)).toBe(1)
     })
 
