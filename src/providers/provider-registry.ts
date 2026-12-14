@@ -88,6 +88,12 @@ export const SPOTIFY_PLAYLIST_PAGE_PATH = /^\/v1\/playlists\/([^/]+)\/(?:tracks|
 const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|images))?\/?$/i
 
 /**
+ * An Apple Music catalog playlist page, `/v1/catalog/{storefront}/playlists/{id}/tracks`.
+ * Exported for the snapshot-keyed page lookup.
+ */
+export const APPLE_PLAYLIST_PAGE_PATH = /^\/v1\/catalog\/([^/]+)\/playlists\/([^/]+)\/tracks\/?$/i
+
+/**
  * Apple's `views` parameter adds lists to an album or artist (similar artists,
  * other versions), which change; such a request keeps the default row.
  */
@@ -344,6 +350,18 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         mode: 'fixed',
         negativeTtlSec: HOUR,
         missCost: 2,
+      },
+      {
+        // Keyed by the playlist's lastModifiedDate when the lookup yields one, so
+        // a page can be kept a day and still change the moment the playlist does.
+        id: 'applemusic.playlist.page',
+        match: { pathPattern: APPLE_PLAYLIST_PAGE_PATH },
+        ttlSec: HOUR,
+        snapshotKeyedTtlSec: DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+        staleWindowSec: HOUR,
       },
       {
         id: 'applemusic.playlist',
