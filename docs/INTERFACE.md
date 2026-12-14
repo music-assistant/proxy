@@ -146,20 +146,30 @@ The token lives 15 minutes (`AUTH_TOKEN_TTL_SECONDS`). Treat it as opaque. Fetch
 
 **Per-address limit.** 120 token requests per hour from one address. One install needs about 4 an hour.
 
-**Errors** use the OAuth shape `{"error": "...", "error_description": "..."}`:
+**Errors** use the OAuth shape `{"error": "...", "error_description": "..."}`. The two `invalid_client` refusals that need their own action also carry a `reason`:
 
-| Status | `error` | Meaning | What to do |
-| --- | --- | --- | --- |
-| `400` | `invalid_request` | Missing or wrong field, wrong content type, malformed body | Fix the request |
-| `400` | `unsupported_grant_type` | `grant_type` is not `client_credentials` | Fix the request |
-| `400` | `invalid_grant` | This assertion's `jti` was already used | Sign a new assertion |
-| `400` | `invalid_client_metadata` | (`/register`) the body or key is not acceptable | Fix the request |
-| `413` | `invalid_request` | The body is over 8 kB | Fix the request |
-| `401` | `invalid_client` | "The client assertion is not valid": bad signature, claims, clock or audience | Check the clock and the claims |
-| `401` | `invalid_client` | "The client is not registered; register it again" | `POST /register`, then `/token` again |
-| `401` | `invalid_client` | "The client is not allowed": the key was revoked | Stop. Generating a new key starts again at the lowest budget. |
-| `429` | `slow_down` | Address limit reached | Wait `Retry-After` seconds |
-| `503` | `temporarily_unavailable` | A store is down or busy | Wait `Retry-After` seconds (5 or 30) and retry with a **new** assertion |
+```json
+{
+  "error": "invalid_client",
+  "error_description": "The client is not registered; register it again",
+  "reason": "not_registered"
+}
+```
+
+| Status | `error` | `reason` | Meaning | What to do |
+| --- | --- | --- | --- | --- |
+| `400` | `invalid_request` | | Missing or wrong field, wrong content type, malformed body | Fix the request |
+| `400` | `unsupported_grant_type` | | `grant_type` is not `client_credentials` | Fix the request |
+| `400` | `invalid_grant` | | This assertion's `jti` was already used | Sign a new assertion |
+| `400` | `invalid_client_metadata` | | (`/register`) the body or key is not acceptable | Fix the request |
+| `413` | `invalid_request` | | The body is over 8 kB | Fix the request |
+| `401` | `invalid_client` | | The assertion is not valid: bad signature, claims, clock or audience | Check the clock and the claims |
+| `401` | `invalid_client` | `not_registered` | The proxy does not know the key | `POST /register`, then `/token` again |
+| `401` | `invalid_client` | `revoked` | The key was revoked | Stop. Generating a new key starts again at the lowest budget. |
+| `429` | `slow_down` | | Address limit reached | Wait `Retry-After` seconds |
+| `503` | `temporarily_unavailable` | | A store is down or busy | Wait `Retry-After` seconds (5 or 30) and retry with a **new** assertion |
+
+The status, `error` and `reason` are the contract: act on them. `error_description` is text for people, for a log line; it may change, so never match on it. More `reason` values may be added later: treat a refusal with an unknown `reason` as its `error` alone.
 
 ## 3. Call a provider: `GET /v1/<provider>/...`
 
@@ -206,7 +216,7 @@ On `/v1/**`:
 | `400` | A provider credential, or a bearer that is not this proxy's token (a user's token, a malformed header) | Names the offending header, parameter or path position; never the value | Fix the client. Do not retry. |
 | `400` `Malformed request URL` | The raw URL does not begin with `/v1/<provider>/` exactly as written (for example a percent-encoded provider key) | | Fix the client |
 | `401` + `WWW-Authenticate: Bearer` | No `Authorization` header | | Get a token |
-| `401` + `WWW-Authenticate: Bearer error="invalid_token"` | The proxy token is expired, badly signed or unknown | | `POST /token` once and retry. If `/token` answers `invalid_client` "not registered", `POST /register` first. |
+| `401` + `WWW-Authenticate: Bearer error="invalid_token"` | The proxy token is expired, badly signed or unknown | | `POST /token` once and retry. If `/token` answers `invalid_client` with `reason: not_registered`, `POST /register` first. |
 | `404` `{"statusCode":404,"message":"Unknown provider",...}` | Unknown provider, provider not configured on this deployment, path not on the provider's allowlist, or `Range` to a credentialed provider | Always the same bytes | Treat as "not available through the proxy". Call the provider directly if MA can. |
 | `429` + `Retry-After` | This client's [budget](#budget) is exhausted | `{"statusCode":429,"error":"Too Many Requests","message":"Request budget exhausted"}` | Wait `Retry-After` seconds. Hits are still served while waiting, and a cached stale copy is returned instead of a `429` when there is one. |
 | `429` from upstream | The provider rate-limited the proxy and no stale copy was held, or the provider is still cooling down after such a `429` (then the proxy answers without asking it, and does not charge) | As other upstream errors; `{"error":"Upstream request failed"}` during a cool-down. For a credentialed provider `Retry-After` is the proxy's cool-down: the upstream's wait rounded up to 5, 15, 30, 60, 120 or 300 seconds, or 10 seconds when it named none. A cool-down answer carries the time left | Back off; wait `Retry-After` seconds when it is there |
@@ -294,7 +304,7 @@ Never send the user's token to the proxy as a fallback. It answers `400`, and th
 ## Client checklist
 
 1. Generate one Ed25519 key per install and persist it with MA's secrets. Compute `client_id` from it.
-2. `POST /register` once. On `401 invalid_client` "not registered" from `/token`, register again.
+2. `POST /register` once. On `401 invalid_client` with `reason: not_registered` from `/token`, register again; on `reason: revoked`, stop using the proxy.
 3. Get a token before it is needed; renew it shortly before `expires_in`. On a `/v1` `401 invalid_token`, renew once and retry once.
 4. Rewrite provider URLs to `/v1/<provider>/<path>` and **strip every provider credential** (header, query, path) on the rewrite.
 5. Send `Authorization: Bearer <proxy token>` and nothing else credential-like.
