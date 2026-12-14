@@ -198,6 +198,12 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://opml.radiotime.com',
     policies: [{ id: 'tunein.default', ttlSec: HOUR, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
+    // Search and station details only. The rest is not for the shared cache:
+    // `/Tune.ashx` answers stream URLs, and `/Browse.ashx` can name a user and
+    // picks local stations by the caller's address.
+    allowedPathPrefixes: ['/Search.ashx', '/Describe.ashx'],
+    // Each is one script: nothing below it is served.
+    deniedPathPrefixes: ['/Search.ashx/', '/Describe.ashx/'],
   },
   radioparadise: {
     key: 'radioparadise',

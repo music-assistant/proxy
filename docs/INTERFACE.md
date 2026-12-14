@@ -262,7 +262,7 @@ The provider key is the first path segment after `/v1/`. Only the listed paths a
 | `theaudiodb` | https://www.theaudiodb.com | `/api/v2/` only (v1 puts the key in the path) | 3 |
 | `fanarttv` | https://webservice.fanart.tv | `/v3/` | 1 |
 | `lrclib` | https://lrclib.net | all | 1 |
-| `tunein` | https://opml.radiotime.com | all | 1 |
+| `tunein` | https://opml.radiotime.com | `/Search.ashx`, `/Describe.ashx` (not the streams `/Tune.ashx` or the browse menus `/Browse.ashx`) | 1 |
 | `radioparadise` | https://api.radioparadise.com | all | 1 |
 | `itunes` | https://itunes.apple.com | all | 1 |
 | `archive` | https://archive.org | `/advancedsearch.php`, `/metadata/` (no files: `/download/` and `/serve/` are audio) | 1 |
