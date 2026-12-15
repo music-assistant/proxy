@@ -5,7 +5,7 @@ import type { Redis } from 'ioredis'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetService } from '../budget/budget.service.js'
 import { type AggregatePieceResult, MetricsService } from '../metrics/metrics.service.js'
-import { PROVIDERS } from '../providers/provider-registry.js'
+import { MUSICBRAINZ_MAX_BODY_BYTES, PROVIDERS } from '../providers/provider-registry.js'
 import type { ProxyResult } from '../proxy/proxy.models.js'
 import { type InternalMode, type MissRefusal, ProxyService } from '../proxy/proxy.service.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
@@ -39,10 +39,10 @@ const REFRESH_INTERVAL_SEC = 3600
 const MIRROR_WARNING_INTERVAL_MS = 60_000
 
 /**
- * The most bytes of mirror answers one aggregate holds until it is answered.
- * No real plan comes near it.
+ * The most bytes of mirror answers one aggregate holds until it is answered:
+ * one body of the largest size that is read, so a larger one is never parsed.
  */
-const MAX_HELD_BYTES = 10 * 1024 * 1024
+const MAX_HELD_BYTES = MUSICBRAINZ_MAX_BODY_BYTES
 
 /** What one mirror miss costs before the ramp: the provider's one policy row. */
 const MIRROR_MISS_COST = PROVIDERS.musicbrainz.policies[0].missCost

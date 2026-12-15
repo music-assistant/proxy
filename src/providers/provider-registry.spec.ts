@@ -3,6 +3,7 @@ import {
   injectedCredentialNames,
   isPathAllowed,
   isProviderKey,
+  MUSICBRAINZ_MAX_BODY_BYTES,
   PROVIDERS,
   TIDAL_PLAYLIST_PREFIX,
   TIDAL_PLAYLIST_ROW,
@@ -129,6 +130,13 @@ describe('PROVIDERS', (): void => {
     for (const body of ['<html><body>Bad gateway</body></html>', '[]', '"x"', 'null', '']) {
       expect([body, read(body)]).toEqual([body, 'failed'])
     }
+  })
+
+  it('does not read a mirror body past the size it reads', (): void => {
+    const tooLarge = Buffer.alloc(MUSICBRAINZ_MAX_BODY_BYTES + 1, '<')
+
+    expect(PROVIDERS.musicbrainz.errorInBody?.(tooLarge)).toBeUndefined()
+    expect(PROVIDERS.musicbrainz.errorInBody?.(tooLarge.subarray(1))).toBe('failed')
   })
 })
 

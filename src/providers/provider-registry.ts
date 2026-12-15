@@ -69,13 +69,27 @@ function lastfmErrorInBody(body: Buffer): BodyError | undefined {
 }
 
 /**
+ * The largest MusicBrainz mirror body that is read: the size the cache keeps
+ * by default. The mirror's few largest answers are past it (a 3,000-track box
+ * set whose artists carry their aliases is 24 MiB) and would hold up a worker
+ * each time they are parsed.
+ */
+export const MUSICBRAINZ_MAX_BODY_BYTES = 10 * 1024 * 1024
+
+/**
  * Reads a MusicBrainz mirror body. Each of its answers is a JSON object, so a
  * `200` with anything else (an HTML page from a proxy in front of it, a JSON
- * array) is the mirror failing, not data to keep for a week.
+ * array) is the mirror failing, not data to keep for a week. A body past
+ * MUSICBRAINZ_MAX_BODY_BYTES is not read: it is one of the mirror's largest
+ * answers, which the aggregate leaves out, not a failure.
  * @param body - The response body.
- * @returns `failed` for a body that is not a JSON object, undefined otherwise.
+ * @returns `failed` for a body that is not a JSON object, undefined for one
+ * that is and for a body too large to read.
  */
 function musicbrainzErrorInBody(body: Buffer): BodyError | undefined {
+  if (body.length > MUSICBRAINZ_MAX_BODY_BYTES) {
+    return undefined
+  }
   let parsed: unknown
   try {
     parsed = JSON.parse(body.toString('utf8'))
