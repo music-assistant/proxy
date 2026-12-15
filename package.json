@@ -1,6 +1,6 @@
 {
   "name": "music-assistant-proxy",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Caching reverse proxy for Music Assistant metadata providers",
   "author": "Open Home Foundation",
   "private": true,
