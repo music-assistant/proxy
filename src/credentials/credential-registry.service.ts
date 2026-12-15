@@ -2,13 +2,14 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { MissingSecretException } from '../shared/exceptions/app.exceptions.js'
 import { SECRETS } from './credential-catalog.js'
-import { SecretName } from './credential.types.js'
+import { MinterKey, SecretDefinition, SecretName } from './credential.types.js'
 import {
   buildEscapedValueMatcher,
   buildLiteralPattern,
   maskBufferMatches,
   maskMatches,
   collectSecretValues,
+  MIN_RESPONSE_SWEEP_LENGTH,
   PROXY_OWN_SECRET_SETTINGS,
   redactQueryParams,
   runtimeSecretValues,
@@ -20,6 +21,47 @@ import {
  * the error it throws for it.
  */
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/
+
+/**
+ * Masks, in what one upstream answered, the secrets that upstream was given.
+ * See CredentialRegistryService.responseSweep.
+ */
+export interface ResponseSweep {
+  /**
+   * Masks the values inside a response body.
+   *
+   * Works on bytes throughout. The body may be an image or an archive, and
+   * decoding one to UTF-8 to run a string replace turned every byte sequence
+   * that was not valid UTF-8 into U+FFFD - so a binary body that merely happened
+   * to contain a secret's bytes was handed to the client, and written to the
+   * cache, corrupted everywhere ELSE. Only the matched bytes change now.
+   *
+   * Returns the original buffer object untouched when nothing matched, so the
+   * proxy's byte-transparency guarantee holds for the overwhelmingly common
+   * case: a new buffer is only allocated when a replacement actually happened,
+   * and the caller can use identity to tell the two apart.
+   * @param body - The upstream response body.
+   * @returns The original buffer, or a masked copy if a value was present.
+   */
+  body(body: Buffer): Buffer
+
+  /**
+   * Masks the values inside a response header value, along with the value of
+   * every deny-listed query parameter in it.
+   * @param value - The header value.
+   * @returns The masked value.
+   */
+  header(value: string): string
+}
+
+/** A response sweep and the runtimeSecretValues version it was built for. */
+interface BuiltSweep {
+  version: number
+  sweep: ResponseSweep
+}
+
+/** The version of a sweep that holds no runtime value and so never goes stale. */
+const NO_RUNTIME_VALUES = -1
 
 /**
  * Custodian for the shared app-level secrets this deployment holds.
@@ -42,16 +84,12 @@ export class CredentialRegistryService implements OnModuleInit {
    */
   private readonly unusable: Set<SecretName> = new Set()
 
-  /** Every masked value, literally. */
-  private literalPattern: RegExp | undefined
-
   /**
-   * Byte-level counterpart of `literalPattern`, matched over a body read as
-   * latin1. Both are rebuilt only when a minted token is added (rebuildIfStale):
-   * `redact` runs for the path, the canonical string, the upstream URL and
-   * every stored header of a cache miss.
+   * Every masked value, literally. Rebuilt only when a minted token is added
+   * (rebuildIfStale): `redact` runs for the path, the canonical string and the
+   * upstream URL of a cache miss.
    */
-  private literalBytePattern: RegExp | undefined
+  private literalPattern: RegExp | undefined
 
   private maskable: string[] = []
 
@@ -66,6 +104,9 @@ export class CredentialRegistryService implements OnModuleInit {
    * undefined while no minter has issued one.
    */
   private escapedMatcher: RegExp | undefined
+
+  /** Response sweeps, by the secrets and minters they cover. One per provider. */
+  private readonly sweeps = new Map<string, BuiltSweep>()
 
   constructor(private readonly configService: ConfigService) {
     const env: Record<string, string | undefined> = {}
@@ -84,7 +125,7 @@ export class CredentialRegistryService implements OnModuleInit {
     }
     // The proxy's own secrets (signing key, address-hash salt, passwords in
     // connection URLs) are not provider credentials and so not in the catalog,
-    // but responses and cache audit fields must be swept for them too.
+    // but logs and cache audit fields must be swept for them too.
     for (const setting of PROXY_OWN_SECRET_SETTINGS) {
       env[setting] = this.configService.get<string>(setting)
     }
@@ -106,11 +147,6 @@ export class CredentialRegistryService implements OnModuleInit {
     this.builtVersion = runtimeSecretValues.version
     this.maskable = [...new Set([...this.configuredMaskable, ...runtimeSecretValues.values()])]
     this.literalPattern = buildLiteralPattern(this.maskable)
-    // Bodies are matched as latin1 (one character per byte), so each value is
-    // matched by the latin1 reading of its UTF-8 bytes.
-    this.literalBytePattern = buildLiteralPattern(
-      this.maskable.map((value) => Buffer.from(value, 'utf8').toString('latin1')),
-    )
     this.escapedMatcher = buildEscapedValueMatcher(runtimeSecretValues.active())
   }
 
@@ -118,7 +154,10 @@ export class CredentialRegistryService implements OnModuleInit {
    * Logs the credential inventory at startup: which secrets are catalogued,
    * their custody, and whether each is configured. Deliberately logs no value,
    * no prefix of a value and no length - a length is a meaningful hint about a
-   * secret, and this line goes wherever the logs go.
+   * secret, and this line goes wherever the logs go. The one exception is a
+   * secret an upstream is given that is too short for the response sweep
+   * (MIN_RESPONSE_SWEEP_LENGTH): the operator has to be able to see that its
+   * responses are not swept for it.
    */
   onModuleInit(): void {
     const injected: string[] = []
@@ -126,7 +165,7 @@ export class CredentialRegistryService implements OnModuleInit {
     const held: string[] = []
 
     for (const definition of Object.values(SECRETS)) {
-      const state = this.stateOf(definition.name)
+      const state = this.stateOf(definition)
       const entry = `${definition.name} (${state})`
       if (definition.custody === 'inject') {
         injected.push(entry)
@@ -153,15 +192,20 @@ export class CredentialRegistryService implements OnModuleInit {
 
   /**
    * The inventory word for one secret.
-   * @param name - The catalogued secret name.
+   * @param definition - The catalogued secret.
    * @returns `configured`, `not configured`, or `unusable` for a value that is
-   * set but holds a control character.
+   * set but holds a control character. A configured value that an upstream is
+   * given (injected or exchanged) and that is too short for the response sweep
+   * says so.
    */
-  private stateOf(name: SecretName): string {
-    if (this.values.has(name)) {
-      return 'configured'
+  private stateOf(definition: SecretDefinition): string {
+    const value = this.values.get(definition.name)
+    if (value === undefined) {
+      return this.unusable.has(definition.name) ? 'unusable' : 'not configured'
     }
-    return this.unusable.has(name) ? 'unusable' : 'not configured'
+    return definition.custody !== 'hold' && value.length < MIN_RESPONSE_SWEEP_LENGTH
+      ? 'configured, too short to sweep from responses'
+      : 'configured'
   }
 
   /**
@@ -190,6 +234,9 @@ export class CredentialRegistryService implements OnModuleInit {
   /**
    * Removes credential material from arbitrary text: every configured secret
    * value, plus the value of every deny-listed query parameter.
+   *
+   * For text that stays on this side: log lines and cache audit fields. What an
+   * upstream answered goes through responseSweep, because a client reads it.
    * @param text - The text to scrub.
    * @returns The scrubbed text.
    */
@@ -224,30 +271,90 @@ export class CredentialRegistryService implements OnModuleInit {
   }
 
   /**
-   * Masks configured secret values inside a response body.
+   * The sweep for what one upstream answers: it masks the secrets that upstream
+   * was given, and no others.
    *
-   * Works on bytes throughout. The body may be an image or an archive, and
-   * decoding one to UTF-8 to run a string replace turned every byte sequence
-   * that was not valid UTF-8 into U+FFFD - so a binary body that merely happened
-   * to contain a secret's bytes was handed to the client, and written to the
-   * cache, corrupted everywhere ELSE. Only the matched bytes change now.
+   * What comes back from an upstream is returned to a client and cached for the
+   * fleet, so unlike a log line it is somewhere a client can look. Swept for
+   * every secret the deployment holds, a response told a client whether text it
+   * had made the upstream repeat was one of them: the database password, another
+   * provider's key, a held secret. An upstream can only give away what it was
+   * given, so that is all its responses are swept for:
    *
-   * Returns the original buffer object untouched when nothing matched, so the
-   * proxy's byte-transparency guarantee holds for the overwhelmingly common
-   * case: a new buffer is only allocated when a replacement actually happened,
-   * and the caller can use identity to tell the two apart.
-   * @param body - The upstream response body.
-   * @returns The original buffer, or a masked copy if a secret was present.
+   * - the static secrets injected into its requests (`secrets`);
+   * - for a provider that sends a minted app token (`minters`), the exchange
+   *   secrets of those minters and the minted tokens, the active ones in any
+   *   escaped spelling.
+   *
+   * Values shorter than MIN_RESPONSE_SWEEP_LENGTH are left out (see there).
+   * @param secrets - The static secrets the provider's requests carry.
+   * @param minters - The minters whose app token the provider's requests carry.
+   * @returns The sweep, rebuilt when a minted token was added since it was built.
    */
-  redactBuffer(body: Buffer): Buffer {
-    this.rebuildIfStale()
-    if (body.length === 0 || this.maskable.length === 0) {
-      return body
+  responseSweep(secrets: readonly SecretName[], minters: readonly MinterKey[] = []): ResponseSweep {
+    const id = `${secrets.join(',')}|${minters.join(',')}`
+    const version = minters.length === 0 ? NO_RUNTIME_VALUES : runtimeSecretValues.version
+    let built = this.sweeps.get(id)
+    if (built === undefined || built.version !== version) {
+      built = { version, sweep: this.buildResponseSweep(secrets, minters) }
+      this.sweeps.set(id, built)
+    }
+    return built.sweep
+  }
+
+  /**
+   * Builds the matchers behind responseSweep.
+   * @param secrets - The static secrets the provider's requests carry.
+   * @param minters - The minters whose app token the provider's requests carry.
+   * @returns The sweep over the current values.
+   */
+  private buildResponseSweep(
+    secrets: readonly SecretName[],
+    minters: readonly MinterKey[],
+  ): ResponseSweep {
+    const given = new Set<SecretName>(secrets)
+    for (const definition of Object.values(SECRETS)) {
+      if (definition.exchangedBy !== undefined && minters.includes(definition.exchangedBy)) {
+        given.add(definition.name)
+      }
+    }
+    const sweepable = (value: string): boolean => value.length >= MIN_RESPONSE_SWEEP_LENGTH
+    const literal = new Set<string>()
+    for (const name of given) {
+      const value = this.values.get(name)
+      if (value !== undefined && sweepable(value)) {
+        literal.add(value)
+      }
+    }
+    let active: string[] = []
+    if (minters.length > 0) {
+      for (const value of runtimeSecretValues.values()) {
+        if (sweepable(value)) {
+          literal.add(value)
+        }
+      }
+      active = runtimeSecretValues.active().filter(sweepable)
     }
 
-    // One pass over the bytes for both matchers, matches merged; every byte
-    // outside a match is copied untouched, and an untouched body comes back
-    // as the same object.
-    return maskBufferMatches(body, [this.literalBytePattern, this.escapedMatcher])
+    const literalPattern = buildLiteralPattern([...literal])
+    // Bodies are matched as latin1 (one character per byte), so each value is
+    // matched by the latin1 reading of its UTF-8 bytes.
+    const literalBytePattern = buildLiteralPattern(
+      [...literal].map((value) => Buffer.from(value, 'utf8').toString('latin1')),
+    )
+    const escapedMatcher = buildEscapedValueMatcher(active)
+
+    return {
+      // One pass over the bytes for both matchers, matches merged; every byte
+      // outside a match is copied untouched, and an untouched body comes back
+      // as the same object.
+      body: (body: Buffer): Buffer => maskBufferMatches(body, [literalBytePattern, escapedMatcher]),
+      // Query parameters are masked by name, whatever their value, so that part
+      // tells a client nothing about what the secrets are.
+      header: (value: string): string =>
+        value === ''
+          ? value
+          : maskMatches(redactQueryParams(value), [literalPattern, escapedMatcher]),
+    }
   }
 }

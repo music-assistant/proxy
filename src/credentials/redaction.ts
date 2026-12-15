@@ -12,6 +12,22 @@ export const REDACTED = 'REDACTED'
 const MIN_MASKABLE_LENGTH = 4
 
 /**
+ * Values shorter than this are not swept out of an upstream's response
+ * (CredentialRegistryService.responseSweep). Logs, exceptions, Sentry events
+ * and cache audit fields keep the lower MIN_MASKABLE_LENGTH.
+ *
+ * A response is read by a client, so sweeping it answers a question: a client
+ * that gets an upstream to repeat its own text sees `REDACTED` exactly where
+ * that text is one of the values. For a long random key that question cannot be
+ * put often enough to matter. For a six-digit key it can, thousands of
+ * candidates to a request. The same six digits also turn up by chance inside
+ * ordinary ids and timestamps, where masking them breaks the body for every
+ * client and marks where the key is. The floor is the shortest app token a
+ * minter accepts (MIN_TOKEN_LENGTH).
+ */
+export const MIN_RESPONSE_SWEEP_LENGTH = 16
+
+/**
  * Escapes regular-expression metacharacters so a secret value containing them
  * is matched literally rather than compiled as a pattern.
  * @param value - The raw string to embed in a pattern.

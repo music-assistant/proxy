@@ -390,6 +390,54 @@ describe('Proxy integration', (): void => {
     expect(upstream.countForHost('lrclib.net')).toBe(1)
   })
 
+  it('e2. sweeps a 2xx body for the key its own upstream was given, and for no other secret', async (): Promise<void> => {
+    const metrics = app.get(MetricsService)
+    const echoes = (provider: string): number => {
+      const snapshot = metrics.snapshot() as {
+        providers: Record<string, { secretEcho: number } | undefined>
+      }
+      return snapshot.providers[provider]?.secretEcho ?? 0
+    }
+    // An upstream that repeats text in a 200. Artist 1 repeats TheAudioDB's own
+    // key. Artist 2 repeats Last.fm's key, which TheAudioDB was never given:
+    // swept for it too, the answer told a client that the text it had the
+    // upstream repeat is a secret this deployment holds.
+    upstream.on(
+      (u): boolean => u.hostname === 'www.theaudiodb.com',
+      (u): MockReply =>
+        json({ echo: u.pathname.endsWith('/1') ? 'theaudiodbsecretvalue' : 'lastfmsecretvalue' }),
+    )
+    const before = echoes('theaudiodb')
+
+    const own = await api().get('/v1/theaudiodb/api/v2/json/artist/1')
+    expect(own.status).toBe(200)
+    expect(own.text).toBe('{"echo":"REDACTED"}')
+    expect(echoes('theaudiodb')).toBe(before + 1)
+    // The masked copy is the one that was stored.
+    const replayed = await api().get('/v1/theaudiodb/api/v2/json/artist/1')
+    expect(replayed.headers['x-cache']).toBe('HIT')
+    expect(replayed.text).toBe('{"echo":"REDACTED"}')
+
+    const other = await api().get('/v1/theaudiodb/api/v2/json/artist/2')
+    expect(other.status).toBe(200)
+    expect(other.text).toBe('{"echo":"lastfmsecretvalue"}')
+    expect(echoes('theaudiodb')).toBe(before + 1)
+  })
+
+  it('e3. does not sweep a 2xx body for a key shorter than 16 characters', async (): Promise<void> => {
+    // The fanart.tv key of this suite is 13 characters. A value that short can
+    // be guessed through the sweep and collides with ordinary ids, so its
+    // responses are passed through as they are; the boot inventory says so.
+    upstream.on(
+      (u): boolean => u.hostname === 'webservice.fanart.tv',
+      (): MockReply => json({ echo: 'testfanartkey' }),
+    )
+
+    const res = await api().get('/v1/fanarttv/v3/music/ba853904-ae25-4ebb-89d6-c44cfbd71bd2')
+    expect(res.status).toBe(200)
+    expect(res.text).toBe('{"echo":"testfanartkey"}')
+  })
+
   it('f. honors TTL by serving a HIT on the second request (tunein)', async (): Promise<void> => {
     upstream.on(
       (u): boolean => u.hostname === 'opml.radiotime.com',

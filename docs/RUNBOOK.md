@@ -132,6 +132,19 @@ entry there holds the full request line.
 
 ---
 
+## A secret is listed as too short to sweep from responses
+
+The startup inventory lists a secret as `configured, too short to sweep from
+responses`. Nothing is wrong with the provider and it is served as usual.
+
+The value is shorter than 16 characters, so its upstream's responses are not
+searched for it before they are returned and cached (see "Upstream credential
+clues are filtered" in [DESIGN.md](DESIGN.md)). Logs, Sentry and cache audit
+fields still mask it. If the provider can issue a longer key, use that one;
+otherwise there is nothing to do.
+
+---
+
 ## Postgres outage
 
 Postgres holds one table, `registrations`. Only `/register` and `/token` use
