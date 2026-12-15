@@ -38,7 +38,7 @@ port):
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
   - `credentials.appleMusicTokenDaysToExpiry`
   - `providers.<name>.coolDownStarted` (rests started after that provider
-    answered `429`, or for `musicbrainz` also `403`, a `5xx` or a failed
+    answered `429`, or for `musicbrainz` also `401`, `403`, a `5xx` or a failed
     fetch; each counted once, by the worker that started it; log:
     `COOL   <provider> rests <n>s on every worker (upstream <status>)` or
     `(failed fetch)`, and `on this worker` while the state Valkey is down)
@@ -505,7 +505,7 @@ workers one at a time to apply it.
 - `fleet.refused.musicbrainz.background` climbing is expected while many
   installs link new libraries. `.interactive` climbing means users wait on
   the mirror: raise the cap, or lower the background share.
-- When the mirror answers `429`, `403` or a `5xx`, or does not answer at all
+- When the mirror answers `429`, `401`, `403` or a `5xx`, or does not answer at all
   (a timeout or a network error), every worker rests it and sends it nothing
   meanwhile: aggregates answer from the cache or come back `complete: false`,
   and nobody is charged for the pieces left out

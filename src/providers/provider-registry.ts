@@ -666,7 +666,7 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     // Only the aggregate reaches the mirror: a public route would cache Music
     // Assistant's name searches, whose queries hold library names, fleet-wide.
     internal: true,
-    // The mirror's 403 is the firewall in front of it refusing the proxy.
+    // The mirror's 401 or 403 is the firewall in front of it refusing the proxy.
     coolDownOnFailure: true,
     errorInBody: musicbrainzErrorInBody,
   },
