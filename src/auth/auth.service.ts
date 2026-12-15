@@ -128,6 +128,14 @@ function unavailable(description: string): OAuthError {
 }
 
 /**
+ * The 401 for a revoked key.
+ * @returns The error.
+ */
+function notAllowed(): OAuthError {
+  return new OAuthError(401, 'invalid_client', 'The client is not allowed', {}, 'revoked')
+}
+
+/**
  * Whether a Redis error is the server refusing the command (an ioredis
  * ReplyError: out of memory under `noeviction`, an invalid argument), as
  * opposed to the server not being reachable.
@@ -431,7 +439,7 @@ export class AuthService {
     // The in-memory revoked set first: free, and a revoked client should not
     // even get to spend a jti key in the state store.
     if (this.state.isRevoked(clientId)) {
-      throw new OAuthError(401, 'invalid_client', 'The client is not allowed')
+      throw notAllowed()
     }
 
     const jtiKey = await this.rememberJti(clientId, jti, exp)
@@ -648,7 +656,7 @@ export class AuthService {
 
     if (row !== undefined) {
       if (row.revokedAt !== null) {
-        throw new OAuthError(401, 'invalid_client', 'The client is not allowed')
+        throw notAllowed()
       }
       return { seconds: seconds(row.createdAt.getTime()), known: true }
     }
@@ -660,7 +668,13 @@ export class AuthService {
     if (replicaDown) {
       this.logger.debug('Registration found on neither the primary nor the queue (replica down)')
     }
-    throw new OAuthError(401, 'invalid_client', 'The client is not registered; register it again')
+    throw new OAuthError(
+      401,
+      'invalid_client',
+      'The client is not registered; register it again',
+      {},
+      'not_registered',
+    )
   }
 
   /**

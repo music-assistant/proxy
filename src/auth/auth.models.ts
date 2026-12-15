@@ -133,6 +133,12 @@ export class OAuthErrorModel {
   })
   error!: string
 
-  @ApiProperty({ description: 'Fixed text; never echoes the request' })
+  @ApiProperty({ description: 'Fixed text for people; never echoes the request' })
   error_description!: string
+
+  @ApiPropertyOptional({
+    enum: ['not_registered', 'revoked'],
+    description: 'Which invalid_client refusal it is: register again, or stop',
+  })
+  reason?: string
 }
