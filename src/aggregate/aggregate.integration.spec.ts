@@ -21,6 +21,7 @@ import {
   type FleetLimiterTable,
 } from '../budget/fleet-cap.js'
 import { MetricsService } from '../metrics/metrics.service.js'
+import { MUSICBRAINZ_MAX_BODY_BYTES } from '../providers/provider-registry.js'
 import { CacheKeyService, canonicalQueryOrder } from '../proxy/cache-key.service.js'
 import { CoolDownService } from '../proxy/cool-down.service.js'
 import { type MissRefusal, ProxyService } from '../proxy/proxy.service.js'
@@ -826,6 +827,20 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(refused.body).toMatchObject({ complete: false, musicbrainz: { responses: {} } })
       expect(answered.body).toMatchObject({ complete: true, musicbrainz: { id } })
       expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+
+    it('leaves out an answer too large to read, which is no failure of the mirror', async (): Promise<void> => {
+      const warnings = captureWarnings()
+      const id = mbid(159)
+      mirror.answer({
+        [recordingRequest(id).key]: ok('x'.repeat(MUSICBRAINZ_MAX_BODY_BYTES)),
+      })
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(res.body).toMatchObject({ complete: false, musicbrainz: { responses: {} } })
+      expect(warnings).toEqual([])
+      expect(coolDown.until('musicbrainz')).toBe(0)
     })
 
     it("rests the mirror as long as a failure's Retry-After asks", async (): Promise<void> => {

@@ -318,7 +318,7 @@ The edition step reads the release group listing only when it lists every releas
 - **Budget refused:** that piece is the stale copy, or deferred. `retry_after` becomes the largest `Retry-After` of the refusals, and the rest of the plan is answered from the cache only. There is no `429` for the budget on this route.
 - **Fleet cap:** the deployment sends the mirror at most 100 misses a minute, 70 of them for `priority=low` (both configurable). A refused piece is the stale copy, or deferred; `retry_after` stays `null`.
 - **The mirror's `429`, `401`, `403`, `5xx`, a `200` that is not a JSON object, or a failed fetch** (a timeout or a network error): the proxy rests the mirror on every worker and sends it nothing meanwhile; that piece and the pieces asked during the rest are their stale copy, or deferred. A rest lasts the mirror's `Retry-After`, or 10 seconds, doubling up to 5 minutes while the failures continue. A URL lookup carries the caller's own text, so only its `429` rests the mirror; its other failures start no rest, and that piece is the stale copy, or deferred like any other.
-- **Size:** one aggregate holds at most 10 MiB of mirror answers. No v1 plan comes near it; a piece that would pass it is deferred.
+- **Size:** one aggregate holds at most 10 MiB of mirror answers; a piece that would pass it is deferred. Only the mirror's few largest answers do (a 3,000-track box set is 24 MiB).
 - **Deadline:** 5 seconds from arrival (`AGGREGATE_DEADLINE_MS`). At the deadline the proxy answers with what it has; pieces still in flight are deferred but finish and are stored, so the next caller gets a hit.
 - After the first deferral the rest of the plan is answered from the cache only: every hit is still used, every miss is deferred.
 
