@@ -38,6 +38,12 @@ const REFRESH_INTERVAL_SEC = 3600
 /** How often the same mirror failure status is logged as a warning: once a minute. */
 const MIRROR_WARNING_INTERVAL_MS = 60_000
 
+/**
+ * The most bytes of mirror answers one aggregate holds until it is answered.
+ * No real plan comes near it.
+ */
+const MAX_HELD_BYTES = 10 * 1024 * 1024
+
 /** What one mirror miss costs before the ramp: the provider's one policy row. */
 const MIRROR_MISS_COST = PROVIDERS.musicbrainz.policies[0].missCost
 
@@ -59,6 +65,8 @@ export class AggregateService {
   maxPoints: number
   /** Milliseconds after arrival an aggregate answers with what it has; replaceable in specs. */
   deadlineMs: number
+  /** The most bytes of mirror answers one aggregate holds; replaceable in specs. */
+  maxHeldBytes = MAX_HELD_BYTES
 
   constructor(
     private readonly proxy: ProxyService,
@@ -94,7 +102,13 @@ export class AggregateService {
       this.metrics,
       client,
       this.now,
-      { deadlineAt, maxPoints: this.maxPoints, background: query.background, refresh },
+      {
+        deadlineAt,
+        maxPoints: this.maxPoints,
+        maxHeldBytes: this.maxHeldBytes,
+        background: query.background,
+        refresh,
+      },
       (status: number, path: string): void => this.warnOnMirrorFailure(status, path),
     )
     const { entity, listing } = await runPlan(query, pieces)
@@ -185,6 +199,8 @@ interface FetchLimits {
   deadlineAt: number
   /** The most miss cost to spend, before the ramp. */
   maxPoints: number
+  /** The most bytes of mirror answers to hold. */
+  maxHeldBytes: number
   background: boolean
   refresh: boolean
 }
@@ -193,6 +209,7 @@ interface FetchLimits {
  * Fetches the pieces of one aggregate through the proxy's cache and keeps
  * what was answered. After the first deferral or refusal, or once the miss
  * cost would pass the cap, every further piece is served from the cache only.
+ * An answer that would take the bytes held past their limit is deferred unparsed.
  */
 class PieceFetcher implements PieceSource {
   deferred = false
@@ -203,6 +220,8 @@ class PieceFetcher implements PieceSource {
   readonly counts: Record<AggregatePieceResult, number> = { hit: 0, miss: 0, stale: 0, deferred: 0 }
   /** Miss cost spent, before the ramp. */
   private cost = 0
+  /** Bytes of the mirror answers held so far. */
+  private heldBytes = 0
   /** A budget or fleet cap refusal was met. */
   private refused = false
   /** The deadline passed. */
@@ -253,10 +272,14 @@ class PieceFetcher implements PieceSource {
       this.expired = true
       return this.defer()
     }
-    const answer = result === 'failed' ? undefined : toMirrorAnswer(result)
-    if (result === 'failed' || answer === undefined) {
+    if (result === 'failed' || this.heldBytes + result.body.length > this.limits.maxHeldBytes) {
       return this.defer()
     }
+    const answer = toMirrorAnswer(result)
+    if (answer === undefined) {
+      return this.defer()
+    }
+    this.heldBytes += result.body.length
     this.count(resultOf(result))
     this.responses[request.key] = answer
     return answer

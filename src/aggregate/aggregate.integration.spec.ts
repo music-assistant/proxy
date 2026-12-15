@@ -116,6 +116,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     metrics = app.get(MetricsService)
     cache = app.get(RedisCacheService)
     proxy.now = (): number => clock
+    fleetCap.now = (): number => clock
   })
 
   afterAll(async (): Promise<void> => {
@@ -702,22 +703,40 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(warnings).toEqual([warning('ws/2/recording', 503)])
     })
 
-    it('serves the stale copy when the mirror blocks the proxy', async (): Promise<void> => {
-      const id = mbid(165)
+    it.each([401, 403])(
+      'serves the stale copy when the mirror blocks the proxy with a %i',
+      async (status): Promise<void> => {
+        const id = mbid(165)
+        mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+        await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
+        clock += 8 * DAY_MS
+        mirror.answer({
+          [recordingRequest(id).key]: {
+            status,
+            body: { error: 'Sorry, you have been blocked' },
+          },
+        })
+
+        const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+        expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
+        expect(mirror.calls(recordingRequest(id).key)).toBe(2)
+      },
+    )
+
+    it('defers a piece that would take the answers held past their limit', async (): Promise<void> => {
+      const id = mbid(169)
       mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
-      await get(`/v1/aggregate/track?mbid=${id}`).expect(200)
-      clock += 8 * DAY_MS
-      mirror.answer({
-        [recordingRequest(id).key]: {
-          status: 403,
-          body: { error: 'Sorry, you have been blocked' },
-        },
-      })
+      const held = aggregates.maxHeldBytes
+      replace(aggregates, 'maxHeldBytes', 10)
 
-      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+      const refused = await get(`/v1/aggregate/track?mbid=${id}`)
+      aggregates.maxHeldBytes = held
+      const answered = await get(`/v1/aggregate/track?mbid=${id}`)
 
-      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id } })
-      expect(mirror.calls(recordingRequest(id).key)).toBe(2)
+      expect(refused.body).toMatchObject({ complete: false, musicbrainz: { responses: {} } })
+      expect(answered.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
     })
 
     it.each([

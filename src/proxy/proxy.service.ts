@@ -1246,9 +1246,9 @@ export class ProxyService {
     } else if (
       status === 429 ||
       status >= 500 ||
-      // An internal provider's 403 is the firewall in front of it refusing the
-      // proxy, an upstream failure like a 5xx.
-      (status === 403 && resolved.internal === true)
+      // An internal provider's 401 or 403 is the firewall in front of it
+      // refusing the proxy, an upstream failure like a 5xx.
+      ((status === 401 || status === 403) && resolved.internal === true)
     ) {
       this.metrics.upstreamError(request.provider)
       if (status === 429) {
