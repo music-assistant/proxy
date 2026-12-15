@@ -516,7 +516,9 @@ workers one at a time to apply it.
   a quiet minute. Rests end by themselves; there is no way to end one early.
   A URL lookup (`ws/2/url`) rests the mirror only with a `429`: it carries a
   caller's own text, which the firewall may block on its own, so its other
-  failures defer that piece alone and show only in the warning below.
+  failures start no rest: they defer that piece, which leaves the rest of
+  that aggregate to the cache as any deferral does, and show only in the
+  warning below.
 - Repeated `429`s mean the cap is above what the mirror allows: lower it.
 - Any other status from the mirror than `200`, `400`, `404` or a `429` (a
   `401` or `403`, a `5xx`) is also logged by each worker, at most once a
