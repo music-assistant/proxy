@@ -125,9 +125,12 @@ This project uses [Release Please](https://github.com/googleapis/release-please)
 4. **Merge the Release PR** when ready
 5. **Automated actions** after merge:
    - Creates a GitHub Release
-   - Creates a git tag (e.g., `v1.0.0`)
+   - Creates a git tag (e.g., `v1.0.1`). The package name is left out of
+     the tag (`include-component-in-tag: false`); 1.0.0, the only release
+     before that setting, is tagged `music-assistant-proxy-v1.0.0`
    - Publishes release notes
-   - Builds and pushes the container image to GHCR
+   - Builds and pushes the container image to GHCR, tagged like the git tag
+     (`ghcr.io/music-assistant/music-assistant-proxy:v1.0.1`)
 
 ### Version Bumping Rules
 
