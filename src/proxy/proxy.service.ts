@@ -1243,7 +1243,7 @@ export class ProxyService {
     } else if (
       status === 429 ||
       status >= 500 ||
-      (status === 403 && resolved.coolDownOnFailure === true)
+      ((status === 401 || status === 403) && resolved.coolDownOnFailure === true)
     ) {
       this.metrics.upstreamError(request.provider)
       let resting: Promise<void> | undefined
@@ -1840,7 +1840,7 @@ export class ProxyService {
   }
 
   /**
-   * Whether a 403, a 5xx or a failed fetch of this request starts a cool-down:
+   * Whether a 401, a 403, a 5xx or a failed fetch of this request starts a cool-down:
    * only for a provider that rests on failures, and never for a request that
    * carries a caller's own text, which a firewall rule or a bug may refuse on
    * its own. Otherwise one caller could rest the provider for everyone.
@@ -1891,7 +1891,7 @@ export class ProxyService {
   }
 
   /**
-   * Starts a cool-down after an upstream 429, and after a 403 or a 5xx from a
+   * Starts a cool-down after an upstream 429, and after a 401, a 403 or a 5xx from a
    * provider that rests on failures (`coolDownOnFailure`): for its Retry-After,
    * capped at MAX_COOL_DOWN_SEC. Without one the proxy can read, a provider
    * that rests on failures backs off (see CoolDownService.start), and any other

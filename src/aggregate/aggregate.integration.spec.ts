@@ -127,6 +127,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     cache = app.get(RedisCacheService)
     coolDown = app.get(CoolDownService)
     proxy.now = (): number => clock
+    fleetCap.now = (): number => clock
   })
 
   afterAll(async (): Promise<void> => {
@@ -734,6 +735,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
 
     /** The failures that rest the mirror besides its 429. */
     const failures: Array<[string, MirrorReply]> = [
+      ['a 401', { status: 401 }],
       ['a 403', { status: 403, body: { error: 'Sorry, you have been blocked' } }],
       ['a 503', { status: 503 }],
       ['a failed fetch', { status: 0, fails: true }],
@@ -809,6 +811,21 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(res.body).toMatchObject({ complete: true, musicbrainz: { id, via: 'mbid' } })
       expect(res.body.musicbrainz.responses[key]).toEqual(ok({ id, title: 'old' }))
       expect(mirror.calls(key)).toBe(2)
+    })
+
+    it('defers a piece that would take the answers held past their limit', async (): Promise<void> => {
+      const id = mbid(169)
+      mirror.answer({ [recordingRequest(id).key]: ok({ id }) })
+      const held = aggregates.maxHeldBytes
+      replace(aggregates, 'maxHeldBytes', 10)
+
+      const refused = await get(`/v1/aggregate/track?mbid=${id}`)
+      aggregates.maxHeldBytes = held
+      const answered = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(refused.body).toMatchObject({ complete: false, musicbrainz: { responses: {} } })
+      expect(answered.body).toMatchObject({ complete: true, musicbrainz: { id } })
+      expect(mirror.calls(recordingRequest(id).key)).toBe(1)
     })
 
     it("rests the mirror as long as a failure's Retry-After asks", async (): Promise<void> => {
