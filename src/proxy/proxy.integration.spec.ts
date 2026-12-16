@@ -855,6 +855,30 @@ describe('Proxy integration', (): void => {
     ])
   })
 
+  it('o4. serves TuneIn searches and station details but refuses its streams and browse menus, without fetching them', async (): Promise<void> => {
+    // Tune.ashx answers stream URLs and Browse.ashx can name a user, so
+    // neither belongs in the shared cache.
+    upstream.on(
+      (u): boolean => u.hostname === 'opml.radiotime.com',
+      (): MockReply => json({ head: { status: '200' }, body: [] }),
+    )
+
+    const search = await api().get('/v1/tunein/Search.ashx?query=jazz&render=json')
+    const details = await api().get('/v1/tunein/Describe.ashx?id=s24896&render=json')
+    const stream = await api().get('/v1/tunein/Tune.ashx?id=s24896&render=json')
+    const presets = await api().get('/v1/tunein/Browse.ashx?c=presets&username=someone')
+
+    expect([search.status, details.status]).toEqual([200, 200])
+    for (const refused of [stream, presets]) {
+      expect(refused.status).toBe(404)
+      expect(refused.body.message).toBe('Unknown provider')
+    }
+    expect(upstream.calls.map((call): string => new URL(call.url).pathname)).toEqual([
+      '/Search.ashx',
+      '/Describe.ashx',
+    ])
+  })
+
   it('p. H8/D4: refuses an unconfigured provider and a disallowed path exactly like an unknown one', async (): Promise<void> => {
     const unconfigured = await api().get('/v1/qobuz/api.json/0.2/album/get?album_id=1')
     const refusedPath = await api().get('/v1/applemusic/v1/me/library/albums')

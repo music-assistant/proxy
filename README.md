@@ -89,6 +89,8 @@ The anonymous `radiobrowser` provider is limited too: it serves the directory (`
 
 Two anonymous providers are limited too, because their hosts also serve audio files and the proxy never fetches or stores audio: `archive` serves `/advancedsearch.php` and `/metadata/` only, and `phishin` serves `/api/v2/` only.
 
+The anonymous `tunein` provider serves `/Search.ashx` and `/Describe.ashx` only: searches and station details, never the stream URLs (`/Tune.ashx`) or the browse menus (`/Browse.ashx`), which can name a user.
+
 A provider whose key is not configured is treated as **unknown** and returns `404`. It never falls back to forwarding a key the client supplied.
 
 ### Operational caveats

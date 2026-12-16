@@ -227,7 +227,7 @@ model {
       }
 
       proxyService = component 'ProxyService' {
-        description 'Refuses client credentials, enforces the provider allowlist, resolves the policy row; orchestrates HIT/MISS/STALE, single-flight with leader-pays charging, Spotify playlist snapshots, TTL and storage decisions'
+        description 'Refuses client credentials, enforces the provider allowlist, resolves the policy row; orchestrates HIT/MISS/STALE, single-flight with leader-pays charging, playlist snapshots (Spotify, Apple Music), TTL and storage decisions'
         technology 'NestJS Service'
         icon https://icons.terrastruct.com/essentials%2F308-link.svg
         -> cacheKeyService 'builds cache key with'

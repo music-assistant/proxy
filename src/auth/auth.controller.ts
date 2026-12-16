@@ -107,7 +107,8 @@ export class AuthController {
   @ApiResponse({
     status: 401,
     description:
-      'invalid_client: a bad assertion, an unregistered key (register again) or a revoked one',
+      'invalid_client: a bad assertion, an unregistered key (reason not_registered: register ' +
+      'again) or a revoked one (reason revoked)',
     type: OAuthErrorModel,
   })
   @ApiResponse({ status: 429, description: 'slow_down, with Retry-After', type: OAuthErrorModel })

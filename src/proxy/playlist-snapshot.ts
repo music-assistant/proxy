@@ -1,43 +1,127 @@
-import { SPOTIFY_PLAYLIST_PAGE_PATH } from '../providers/provider-registry.js'
+import {
+  APPLE_PLAYLIST_PAGE_PATH,
+  SPOTIFY_PLAYLIST_PAGE_PATH,
+} from '../providers/provider-registry.js'
+import type { ProviderKey } from '../providers/provider.types.js'
 
-/** The query of the internal lookup: the snapshot id and nothing else. */
+/** The query of Spotify's internal lookup: the snapshot id and nothing else. */
 export const SNAPSHOT_LOOKUP_QUERY = 'fields=snapshot_id'
 
 /**
- * The largest lookup body that is parsed at all. `{"snapshot_id":"..."}` is
- * well under 200 bytes; anything much bigger is not the answer asked for.
+ * The largest Spotify lookup body that is parsed at all. `{"snapshot_id":"..."}`
+ * is well under 200 bytes; anything much bigger is not the answer asked for.
  */
 export const MAX_SNAPSHOT_BODY_BYTES = 1024
 
-/** The longest snapshot id accepted. Spotify's are around 30 to 60 characters. */
+/**
+ * The largest Apple Music playlist body that is parsed at all. The lookup is
+ * the playlist itself, which carries its first 100 tracks: about 110 KB.
+ */
+export const MAX_APPLE_PLAYLIST_BODY_BYTES = 1024 * 1024
+
+/** The longest snapshot accepted. Spotify's ids are around 30 to 60 characters. */
 export const MAX_SNAPSHOT_ID_LENGTH = 128
 
 /** Token characters only: no separator, so it cannot reshape the canonical string. */
 const SNAPSHOT_ID = /^[A-Za-z0-9+/=_-]+$/
 
-/**
- * The canonical path of the lookup for a Spotify playlist page.
- * @param normPath - The page's canonical path, with or without a leading slash.
- * @returns `v1/playlists/{id}`, or undefined when the path is not a page.
- */
-export function snapshotLookupPath(normPath: string): string | undefined {
-  const path = normPath.startsWith('/') ? normPath : `/${normPath}`
-  const id = SPOTIFY_PLAYLIST_PAGE_PATH.exec(path)?.[1]
-  return id === undefined ? undefined : `v1/playlists/${id}`
+/** An ISO 8601 UTC date-time, as Apple writes `lastModifiedDate`: `2026-12-11T05:00:44Z`. */
+const LAST_MODIFIED_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/
+
+/** The internal request that reads a playlist's current snapshot. */
+export interface SnapshotLookup {
+  /** The playlist's canonical path, without a leading slash. */
+  path: string
+  /** The lookup's canonical query. */
+  query: string
 }
 
 /**
- * Reads `snapshot_id` from the lookup's body, and nothing else.
- *
- * The first place the proxy parses an upstream payload, so it is narrow on
- * purpose: a small JSON object whose `snapshot_id` is a short token-shaped
- * string. Anything else is undefined, and the page falls back to the unkeyed
- * page and its row TTL.
- * @param body - The lookup's 200 body.
- * @returns The snapshot id, or undefined.
+ * How one provider keys its playlist pages: the lookup that reads the
+ * playlist's current snapshot (a version marker that moves whenever its
+ * contents change), and how the snapshot is read from the lookup's answer.
  */
-export function parseSnapshotId(body: Buffer): string | undefined {
-  if (body.length === 0 || body.length > MAX_SNAPSHOT_BODY_BYTES) {
+export interface SnapshotSource {
+  /**
+   * The lookup for a page.
+   * @param normPath - The page's canonical path, with or without a leading slash.
+   * @param query - The page's canonical query.
+   * @returns The lookup, or undefined when the path is not a page.
+   */
+  lookup(normPath: string, query: string): SnapshotLookup | undefined
+  /**
+   * Reads the snapshot from the lookup's 2xx body, and nothing else.
+   * @param body - The lookup's body.
+   * @returns The snapshot, or undefined when the body holds none.
+   */
+  parse(body: Buffer): string | undefined
+}
+
+/**
+ * The providers whose playlist pages are keyed by a snapshot, for the rows
+ * that set `snapshotKeyedTtlSec`.
+ *
+ * - Spotify: `snapshot_id`, read from the proxy's own small lookup
+ *   `/v1/playlists/{id}?fields=snapshot_id`.
+ * - Apple Music: `lastModifiedDate`, read from the playlist exactly as Music
+ *   Assistant requests it for its own change check (the path and `l`), so
+ *   both share one cache entry. Apple accepts `fields[playlists]`, but still
+ *   sends the playlist's tracks with it, so a lookup of its own would only
+ *   add upstream calls.
+ */
+export const SNAPSHOT_SOURCES: Readonly<Partial<Record<ProviderKey, SnapshotSource>>> = {
+  spotify: {
+    lookup: (normPath) => {
+      const id = SPOTIFY_PLAYLIST_PAGE_PATH.exec(withLeadingSlash(normPath))?.[1]
+      return id === undefined
+        ? undefined
+        : { path: `v1/playlists/${id}`, query: SNAPSHOT_LOOKUP_QUERY }
+    },
+    parse: (body) =>
+      readSnapshot(body, MAX_SNAPSHOT_BODY_BYTES, SNAPSHOT_ID, (json) => json.snapshot_id),
+  },
+  applemusic: {
+    lookup: (normPath, query) => {
+      const match = APPLE_PLAYLIST_PAGE_PATH.exec(withLeadingSlash(normPath))
+      if (match === null) {
+        return undefined
+      }
+      const language = [...new URLSearchParams(query)].filter(([name]) => name === 'l')
+      return {
+        path: `v1/catalog/${match[1]}/playlists/${match[2]}`,
+        query: new URLSearchParams(language).toString(),
+      }
+    },
+    parse: (body) =>
+      readSnapshot(body, MAX_APPLE_PLAYLIST_BODY_BYTES, LAST_MODIFIED_DATE, (json) => {
+        const data = json.data
+        const first: unknown = Array.isArray(data) ? data[0] : undefined
+        const attributes = isObject(first) ? first.attributes : undefined
+        return isObject(attributes) ? attributes.lastModifiedDate : undefined
+      }),
+  },
+}
+
+/**
+ * Reads one snapshot value from a JSON body.
+ *
+ * Narrow on purpose, as it parses an upstream payload: a JSON object no
+ * larger than `maxBytes`, whose value is a short string of the given shape.
+ * Anything else is undefined, and the page falls back to the unkeyed page and
+ * its row TTL.
+ * @param body - The lookup's body.
+ * @param maxBytes - The largest body parsed.
+ * @param shape - What the value must look like; it must admit no separator.
+ * @param pick - Takes the value from the parsed object.
+ * @returns The snapshot, or undefined.
+ */
+function readSnapshot(
+  body: Buffer,
+  maxBytes: number,
+  shape: RegExp,
+  pick: (json: Record<string, unknown>) => unknown,
+): string | undefined {
+  if (body.length === 0 || body.length > maxBytes) {
     return undefined
   }
   let parsed: unknown
@@ -46,13 +130,21 @@ export function parseSnapshotId(body: Buffer): string | undefined {
   } catch {
     return undefined
   }
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (!isObject(parsed)) {
     return undefined
   }
-  const snapshot = (parsed as Record<string, unknown>).snapshot_id
+  const snapshot = pick(parsed)
   return typeof snapshot === 'string' &&
     snapshot.length <= MAX_SNAPSHOT_ID_LENGTH &&
-    SNAPSHOT_ID.test(snapshot)
+    shape.test(snapshot)
     ? snapshot
     : undefined
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function withLeadingSlash(path: string): string {
+  return path.startsWith('/') ? path : `/${path}`
 }

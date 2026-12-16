@@ -121,6 +121,12 @@ export const SPOTIFY_PLAYLIST_PAGE_PATH = /^\/v1\/playlists\/([^/]+)\/(?:tracks|
 const SPOTIFY_PLAYLIST_PATH = /^\/v1\/playlists\/[^/]+(?:\/(?:tracks|items|images))?\/?$/i
 
 /**
+ * An Apple Music catalog playlist page, `/v1/catalog/{storefront}/playlists/{id}/tracks`.
+ * Exported for the snapshot-keyed page lookup.
+ */
+export const APPLE_PLAYLIST_PAGE_PATH = /^\/v1\/catalog\/([^/]+)\/playlists\/([^/]+)\/tracks\/?$/i
+
+/**
  * Apple's `views` parameter adds lists to an album or artist (similar artists,
  * other versions), which change; such a request keeps the default row.
  */
@@ -234,6 +240,12 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     baseUrl: 'https://opml.radiotime.com',
     policies: [{ id: 'tunein.default', ttlSec: HOUR, mode: 'floor', missCost: 1 }],
     errorTtlSec: 60,
+    // Search and station details only. The rest is not for the shared cache:
+    // `/Tune.ashx` answers stream URLs, and `/Browse.ashx` can name a user and
+    // picks local stations by the caller's address.
+    allowedPathPrefixes: ['/Search.ashx', '/Describe.ashx'],
+    // Each is one script: nothing below it is served.
+    deniedPathPrefixes: ['/Search.ashx/', '/Describe.ashx/'],
   },
   radioparadise: {
     key: 'radioparadise',
@@ -380,6 +392,18 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
         mode: 'fixed',
         negativeTtlSec: HOUR,
         missCost: 2,
+      },
+      {
+        // Keyed by the playlist's lastModifiedDate when the lookup yields one, so
+        // a page can be kept a day and still change the moment the playlist does.
+        id: 'applemusic.playlist.page',
+        match: { pathPattern: APPLE_PLAYLIST_PAGE_PATH },
+        ttlSec: HOUR,
+        snapshotKeyedTtlSec: DAY,
+        mode: 'fixed',
+        negativeTtlSec: HOUR,
+        missCost: 2,
+        staleWindowSec: HOUR,
       },
       {
         id: 'applemusic.playlist',
