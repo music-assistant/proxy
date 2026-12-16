@@ -484,6 +484,13 @@ it, keeping about a third of headroom (an allowance of 1,800 a minute carries a
 cap of 1,200), and keep the background share well below the cap. Restart the
 workers one at a time to apply it.
 
+The windows are fixed, so around a minute boundary up to twice the cap can
+leave within seconds (the end of one window and the start of the next). The
+mirror answers what is over its allowance with `429`, and the proxy cools down.
+If that happens often while the mirror still limits the proxy's address, set
+the cap to 60 and the background share to 42, so that two windows together
+stay within 120.
+
 ### What you will see
 
 - A refused miss costs nobody anything: the aggregate answers with the cached
