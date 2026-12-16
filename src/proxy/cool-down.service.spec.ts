@@ -288,7 +288,7 @@ describe('CoolDownService', (): void => {
         await one.start('tidal', Date.now(), 60_000, 'upstream 429')
         await eventually((): boolean => two.until('tidal') > 0)
       } finally {
-        two.onModuleDestroy()
+        two.onApplicationShutdown()
       }
 
       await one.start('lrclib', Date.now(), 60_000, 'upstream 429')

@@ -141,7 +141,7 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   await app.init()
   // Specs call sync() when they need another worker's cool-downs: a tick
   // racing a spec's reset of the stores could carry a rest into the next test.
-  app.get(CoolDownService).onModuleDestroy()
+  app.get(CoolDownService).onApplicationShutdown()
   await mintersSettled(app.get(MinterRegistry))
 
   return { app, moduleRef, redis, stateRedis, registrations, storePort }

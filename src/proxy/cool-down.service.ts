@@ -3,7 +3,7 @@ import {
   Injectable,
   Logger,
   type OnApplicationBootstrap,
-  type OnModuleDestroy,
+  type OnApplicationShutdown,
 } from '@nestjs/common'
 import type { Redis } from 'ioredis'
 import { MetricsService } from '../metrics/metrics.service.js'
@@ -95,7 +95,7 @@ function keyOf(provider: string): string {
  * No clock of its own: callers pass the time, in epoch ms.
  */
 @Injectable()
-export class CoolDownService implements OnApplicationBootstrap, OnModuleDestroy {
+export class CoolDownService implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly logger = new Logger(CoolDownService.name)
 
   /** Per provider, when (epoch ms) its rest ends as this worker knows it. */
@@ -114,8 +114,12 @@ export class CoolDownService implements OnApplicationBootstrap, OnModuleDestroy 
     this.syncTimer = setInterval((): void => void this.sync(), SYNC_INTERVAL_MS).unref()
   }
 
-  /** Stops reading them. */
-  onModuleDestroy(): void {
+  /**
+   * Stops reading them. In `onApplicationShutdown`, not `onModuleDestroy`:
+   * that is after the HTTP server has drained (HttpDrainService), so a request
+   * still in progress keeps to a rest another worker starts meanwhile.
+   */
+  onApplicationShutdown(): void {
     clearInterval(this.syncTimer)
   }
 
