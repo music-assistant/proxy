@@ -8,6 +8,7 @@ import {
   TIDAL_PLAYLIST_ROW,
   withTidalPlaylists,
 } from './provider-registry.js'
+import { SNAPSHOT_SOURCES } from '../proxy/playlist-snapshot.js'
 import { resolvePolicy, staleWindowOf } from './policy.types.js'
 import { ProviderDefinition, ProviderKey } from './provider.types.js'
 
@@ -510,6 +511,7 @@ describe('spotify and tidal', (): void => {
     const oneHour = [...windows].filter(([, window]) => window === hour).map(([id]) => id)
     expect(oneHour.sort()).toEqual([
       'applemusic.playlist',
+      'applemusic.playlist.page',
       'applemusic.search',
       'spotify.playlist.head',
       'spotify.playlist.page',
@@ -589,12 +591,32 @@ describe('allowlist matching at a segment boundary', (): void => {
     }
   })
 
-  it('sets snapshotKeyedTtlSec on the Spotify page row only, which the proxy reads for spotify only', (): void => {
+  it('sets snapshotKeyedTtlSec on the Apple Music and Spotify page rows only, each with a snapshot source', (): void => {
     const keyed = Object.values(PROVIDERS).flatMap((definition) =>
       definition.policies
         .filter((row) => row.snapshotKeyedTtlSec !== undefined)
         .map((row) => row.id),
     )
-    expect(keyed).toEqual(['spotify.playlist.page'])
+    expect(keyed.sort()).toEqual(['applemusic.playlist.page', 'spotify.playlist.page'])
+    expect(Object.keys(SNAPSHOT_SOURCES).sort()).toEqual(['applemusic', 'spotify'])
   })
+
+  it.each([
+    ['applemusic', '/v1/catalog/us/playlists/pl.abc/tracks', 'l=en-US&limit=100&offset=0'],
+    ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items', 'limit=100&offset=0'],
+  ] as const)(
+    'gives a %s page a lookup on an allowed path, under a row as long-lived as the page row',
+    (provider, path, query): void => {
+      const definition = PROVIDERS[provider]
+      const page = resolvePolicy(definition.policies, path, query)
+      const lookup = SNAPSHOT_SOURCES[provider]?.lookup(path, query)
+      expect(lookup).toBeDefined()
+      expect(isPathAllowed(definition, `/${lookup?.path}`)).toBe(true)
+      const head = resolvePolicy(definition.policies, lookup?.path ?? '', lookup?.query ?? '')
+      expect(head.snapshotKeyedTtlSec).toBeUndefined()
+      // The client is told the page lasts as long as the lookup behind it; an
+      // unkeyed page should not outlive that either.
+      expect(page.ttlSec).toBe(head.ttlSec)
+    },
+  )
 })

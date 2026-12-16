@@ -232,12 +232,14 @@ A request served from the cache never fails because the provider is down: see `S
 | --- | --- |
 | `X-Cache` | `HIT`: from the cache. `MISS`: fetched now, or a `429` answered without a fetch while the provider cools down (also for a `Range` request). `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |
 | `Cache-Control` | Stored answers: `private, max-age=<seconds the entry is fresh in total>`. Everything else: `no-store`. Never the provider's own header. |
-| `Age` | On `HIT` and `STALE`: seconds since the entry was stored. On a `STALE` answer it is larger than `max-age`. Also on a Spotify playlist page `MISS` whose freshness is vouched for by an older cached snapshot. |
+| `Age` | On `HIT` and `STALE`: seconds since the entry was stored. On a `STALE` answer it is larger than `max-age`. Also on a Spotify or Apple Music playlist page `MISS` whose freshness is vouched for by an older cached snapshot. |
 | `Vary` | `Accept, Accept-Language` on stored answers |
 
 A client cache may reuse a stored answer while `Age` is below `max-age`. Freshness per provider is listed in the [README](../README.md#provider-allowlist-v1) and in "TTL Policy" in [DESIGN.md](DESIGN.md). Not-found answers (`404`/`410`) are cached too, for between a minute and a week depending on the endpoint (an hour for most catalog lookups, 10 minutes for searches). So are the `200` answers fanart.tv (`{}`) and TheAudioDB (`{"Message":"No data found"}`) give when they have nothing: a day on fanart.tv and a week for a TheAudioDB lookup. A Last.fm error in a `200` that says the data is missing (`{"error":6,…}`) is cached the same way, 24 hours (6 for a list). Its other errors in a `200` are not stored: the rate limit (error `29`) is answered as a `429`, any other error as a `502` or `503` with the generic body. Other errors are not stored.
 
 Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 30 minutes, so a changed playlist shows up within 30 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=1800`.
+
+Apple Music playlist pages (`/v1/catalog/{storefront}/playlists/{id}/tracks`) are cached for a day per playlist `lastModifiedDate`. The proxy reads that date from the playlist itself, the same request (path and `l`) Music Assistant makes for its own check, so both share one cache entry. It checks the date every hour, so a changed playlist shows up within the hour, and once the proxy has seen a new date it no longer answers a page fetched before it. These answers carry `max-age=3600`. A playlist without `lastModifiedDate` keeps its pages for an hour.
 
 ## Budget
 
@@ -252,7 +254,7 @@ Each client has a budget of points. What is charged is **leading a provider fetc
 | No fetch was made: the provider is cooling down after a `429` and no stale copy is held (answered `429`) | 0 |
 | Led a fetch: `MISS`, `BYPASS`, and also a `STALE` served because that fetch failed | The provider's miss cost (see [Providers and paths](#providers-and-paths)) × the ramp multiplier |
 
-Two less obvious cases are charged too: a Spotify playlist page whose snapshot lookup this request led (the lookup is the fetch; the page itself may then be a `HIT`), and, rarely, a request whose entry another worker stored while it was being charged (answered `HIT`, not refunded).
+Two less obvious cases are charged too: a Spotify or Apple Music playlist page whose snapshot lookup this request led (the lookup is the fetch; the page itself may then be a `HIT`), and, rarely, a request whose entry another worker stored while it was being charged (answered `HIT`, not refunded).
 
 - **Sustained:** 60 points per 60 seconds.
 - **Burst:** a further 300 points per 600 seconds, used once the sustained window is spent. Spending it all blocks the client for 600 seconds.
