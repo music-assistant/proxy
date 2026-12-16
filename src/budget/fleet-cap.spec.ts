@@ -39,6 +39,19 @@ async function admitted(cap: FleetCapService, background: boolean): Promise<numb
   throw new Error('never refused')
 }
 
+/**
+ * The fleet counters.
+ * @param metrics - The metrics.
+ * @returns Misses refused by the cap per provider and class, and those refused
+ *   without a verdict.
+ */
+function fleetCounters(metrics: MetricsService): {
+  unavailable: number
+  refused: Record<string, { background: number; interactive: number }>
+} {
+  return (metrics.snapshot() as { fleet: ReturnType<typeof fleetCounters> }).fleet
+}
+
 /** A whole minute since the epoch, where a fleet cap window starts. */
 const MINUTE = 29_500_000
 /** That minute in epoch ms. */
@@ -110,6 +123,19 @@ describe('FleetCapService', (): void => {
     expect(admittedCounts).toEqual([1, 1, 2, 1, 1])
   })
 
+  it('counts a miss the cap refused, by its class', async (): Promise<void> => {
+    const { cap, metrics } = memoryCap(1, 1)
+    await cap.admit('musicbrainz', false)
+
+    await cap.admit('musicbrainz', false)
+    await cap.admit('musicbrainz', true)
+
+    expect(fleetCounters(metrics)).toEqual({
+      unavailable: 0,
+      refused: { musicbrainz: { background: 1, interactive: 1 } },
+    })
+  })
+
   it('gives a point back only within the window it was taken in', async (): Promise<void> => {
     const { cap } = memoryCap(1, 1)
     cap.now = (): number => MINUTE_MS + 59_000
@@ -131,7 +157,8 @@ describe('FleetCapService', (): void => {
     const cap = new FleetCapService({ musicbrainz: { all: broken, background: broken } }, metrics)
 
     expect(await cap.admit('musicbrainz', false)).toBeUndefined()
-    expect((metrics.snapshot() as { fleet: { unavailable: number } }).fleet.unavailable).toBe(1)
+    // Not a refusal of the cap: that counter is what the cap is sized by.
+    expect(fleetCounters(metrics)).toEqual({ unavailable: 1, refused: {} })
   })
 
   it('rethrows a programming error instead of refusing quietly', async (): Promise<void> => {
@@ -159,7 +186,7 @@ describe('FleetCapService', (): void => {
     try {
       expect(await admitted(cap, true)).toBe(0)
       expect(await admitted(cap, false)).toBe(0)
-      expect((metrics.snapshot() as { fleet: { unavailable: number } }).fleet.unavailable).toBe(2)
+      expect(fleetCounters(metrics)).toEqual({ unavailable: 2, refused: {} })
     } finally {
       redis.disconnect()
     }

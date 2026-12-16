@@ -782,7 +782,7 @@ export class ProxyService {
           // so a miss refused at either costs the caller nothing; whatever was
           // taken goes back when a later step refuses or finds a hit.
           const ticket: FleetTicket | undefined = this.fleetCap.caps(request.provider)
-            ? await this.admitToFleet(request, payment.background === true)
+            ? await this.fleetCap.admit(request.provider, payment.background === true)
             : UNCAPPED_TICKET
           if (ticket === undefined) {
             throw new FleetRefusal(payment.background === true)
@@ -869,23 +869,6 @@ export class ProxyService {
       return this.serveStale(stale, request, 'flights refused')
     }
     return this.notServed(request, 'flights refused')
-  }
-
-  /**
-   * Takes a fleet cap point for a miss of a capped provider.
-   * @param request - The guarded request.
-   * @param background - Whether the miss is background work.
-   * @returns The ticket, or undefined when the miss is refused.
-   */
-  private async admitToFleet(
-    request: GuardedRequest,
-    background: boolean,
-  ): Promise<FleetTicket | undefined> {
-    const ticket = await this.fleetCap.admit(request.provider, background)
-    if (ticket === undefined) {
-      this.metrics.fleetRefused(request.provider, background ? 'background' : 'interactive')
-    }
-    return ticket
   }
 
   /**
