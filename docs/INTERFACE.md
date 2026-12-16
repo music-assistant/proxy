@@ -239,7 +239,7 @@ A client cache may reuse a stored answer while `Age` is below `max-age`. Freshne
 
 Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 30 minutes, so a changed playlist shows up within 30 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=1800`.
 
-Apple Music playlist pages (`/v1/catalog/{storefront}/playlists/{id}/tracks`) are cached for a day per playlist `lastModifiedDate`. The proxy reads that date from the playlist itself, the same request (path and `l`) Music Assistant makes for its own check, so both share one cache entry. It checks the date every hour, so a changed playlist shows up within the hour, and once the proxy has seen a new date it no longer answers a page fetched before it. These answers carry `max-age=3600`. A playlist without `lastModifiedDate` keeps its pages for an hour.
+Apple Music playlist pages (`/v1/catalog/{storefront}/playlists/{id}/tracks`) are cached for a day per playlist `lastModifiedDate`. The proxy reads that date from the playlist itself, the same request (path, `l`, and the page's `Accept` and `Accept-Language`) Music Assistant makes for its own check, so both share one cache entry. It checks the date every hour, so a changed playlist shows up within the hour, and once the proxy has seen a new date it no longer answers a page fetched before it. These answers carry `max-age=3600`. A playlist without `lastModifiedDate` keeps its pages for an hour.
 
 ## Budget
 

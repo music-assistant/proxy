@@ -43,6 +43,12 @@ export interface SnapshotLookup {
  */
 export interface SnapshotSource {
   /**
+   * Whether the lookup is a request clients make themselves. It then carries
+   * the page's bounded negotiation, so it shares their cache entry whatever
+   * they negotiate. Otherwise it carries none: one entry serves every caller.
+   */
+  sharedWithClients: boolean
+  /**
    * The lookup for a page.
    * @param normPath - The page's canonical path, with or without a leading slash.
    * @param query - The page's canonical query.
@@ -64,13 +70,14 @@ export interface SnapshotSource {
  * - Spotify: `snapshot_id`, read from the proxy's own small lookup
  *   `/v1/playlists/{id}?fields=snapshot_id`.
  * - Apple Music: `lastModifiedDate`, read from the playlist exactly as Music
- *   Assistant requests it for its own change check (the path and `l`), so
- *   both share one cache entry. Apple accepts `fields[playlists]`, but still
+ *   Assistant requests it for its own change check (the path, `l` and the
+ *   page's negotiation), so both share one cache entry. Apple accepts `fields[playlists]`, but still
  *   sends the playlist's tracks with it, so a lookup of its own would only
  *   add upstream calls.
  */
 export const SNAPSHOT_SOURCES: Readonly<Partial<Record<ProviderKey, SnapshotSource>>> = {
   spotify: {
+    sharedWithClients: false,
     lookup: (normPath) => {
       const id = SPOTIFY_PLAYLIST_PAGE_PATH.exec(withLeadingSlash(normPath))?.[1]
       return id === undefined
@@ -81,6 +88,7 @@ export const SNAPSHOT_SOURCES: Readonly<Partial<Record<ProviderKey, SnapshotSour
       readSnapshot(body, MAX_SNAPSHOT_BODY_BYTES, SNAPSHOT_ID, (json) => json.snapshot_id),
   },
   applemusic: {
+    sharedWithClients: true,
     lookup: (normPath, query) => {
       const match = APPLE_PLAYLIST_PAGE_PATH.exec(withLeadingSlash(normPath))
       if (match === null) {
