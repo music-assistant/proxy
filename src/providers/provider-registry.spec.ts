@@ -72,11 +72,12 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.theaudiodb.noDataBodies).toEqual(['{"Message":"No data found"}'])
   })
 
-  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except the three with a reason', (): void => {
+  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except the ones with a reason', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
     // requests for nothing in return. archive.org and phish.in also serve
     // audio files, which the proxy never fetches or stores. RadioBrowser's host
     // also counts clicks per caller address, which the proxy must not relay.
+    // TuneIn's host also answers stream URLs and per-user listings.
     const scoped: Partial<Record<ProviderKey, string[]>> = {
       archive: ['/advancedsearch.php', '/metadata/'],
       phishin: ['/api/v2/'],
@@ -87,6 +88,7 @@ describe('PROVIDERS', (): void => {
         '/json/stats',
         '/json/tags',
       ],
+      tunein: ['/Search.ashx', '/Describe.ashx'],
     }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
@@ -257,6 +259,18 @@ describe('isPathAllowed', (): void => {
     expect(isPathAllowed(PROVIDERS.phishin, '/api/v2/search/tweezer')).toBe(true)
     expect(isPathAllowed(PROVIDERS.phishin, '/blob/v4wjm3bxxd7mntc7ccs4f9gh8ymg.mp3')).toBe(false)
     expect(isPathAllowed(PROVIDERS.phishin, '/api/v1/shows')).toBe(false)
+  })
+
+  it('serves the TuneIn searches and station details Music Assistant reads, and nothing else', (): void => {
+    expect(isPathAllowed(PROVIDERS.tunein, '/Search.ashx')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Describe.ashx')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.tunein, '/search.ashx')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Tune.ashx')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Browse.ashx')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Search.ashxX')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Search.ashx/anything')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Describe.ashx/anything')).toBe(false)
   })
 
   it('allows anything for a provider with no constraints', (): void => {
