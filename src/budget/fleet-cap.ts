@@ -169,7 +169,7 @@ export class FleetCapService {
    * @param provider - The provider key.
    * @param background - Whether the miss is background work (`priority=low`).
    * @returns A ticket whose release gives the points back, or undefined when the
-   *   cap refused the miss.
+   *   miss is refused: by the cap, or because the state store gave no verdict.
    * @throws A programming error a limiter rejected with.
    */
   async admit(provider: string, background: boolean): Promise<FleetTicket | undefined> {
@@ -191,13 +191,15 @@ export class FleetCapService {
       taken.push(await this.take(limiters.all, `${provider}:${window}`, windowEndsAt))
     } catch (refusal) {
       await releaseAll(taken)
-      if (!isLimiterRes(refusal)) {
-        if (isProgrammingError(refusal)) {
-          throw refusal
-        }
-        this.metrics.fleetUnavailable()
-        this.logger.warn(`Fleet cap unavailable (${errorClass(refusal)}); miss refused`)
+      if (isLimiterRes(refusal)) {
+        this.metrics.fleetRefused(provider, background ? 'background' : 'interactive')
+        return undefined
       }
+      if (isProgrammingError(refusal)) {
+        throw refusal
+      }
+      this.metrics.fleetUnavailable()
+      this.logger.warn(`Fleet cap unavailable (${errorClass(refusal)}); miss refused`)
       return undefined
     }
     return { release: (): Promise<void> => releaseAll(taken) }
