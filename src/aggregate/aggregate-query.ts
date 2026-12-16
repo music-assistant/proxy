@@ -200,7 +200,14 @@ function carriesCredentials(url: URL): boolean {
   if (url.username !== '' || url.password !== '') {
     return true
   }
-  const names = [...url.searchParams.keys(), ...new URLSearchParams(url.hash.slice(1)).keys()]
+  // A fragment carries its parameters bare (`#access_token=`) or after a
+  // route (`#/callback?access_token=`).
+  const fragment = url.hash.slice(1)
+  const names = [
+    ...url.searchParams.keys(),
+    ...new URLSearchParams(fragment).keys(),
+    ...new URLSearchParams(fragment.slice(fragment.indexOf('?') + 1)).keys(),
+  ]
   return names.some((name) => isDeniedQueryParam(name))
 }
 

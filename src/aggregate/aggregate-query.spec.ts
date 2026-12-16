@@ -167,6 +167,7 @@ describe('parseAggregateQuery', (): void => {
     'https://open.spotify.com/album/1?si=x&API_KEY=secret',
     'https://open.spotify.com/album/1?api%5Fkey=secret',
     'https://open.spotify.com/album/1#access_token=secret',
+    'https://open.spotify.com/album/1#/callback?access_token=secret',
   ])('refuses a URL carrying credentials, naming only the parameter: %s', (url): void => {
     const message = refusal('album', `url=${encodeURIComponent(url)}`)
 
