@@ -615,6 +615,230 @@ describe('Spotify playlist pages keyed by snapshot_id', (): void => {
   })
 })
 
+describe('Apple Music playlist pages keyed by lastModifiedDate', (): void => {
+  let app: INestApplication
+  let proxy: ProxyService
+  let clock = Date.now()
+  let seq = 0
+  /** What the playlist answers: a lastModifiedDate, or a whole scripted response. */
+  let lookupAnswer: () => Response
+  /** Bumped per page fetch, so a refetched page is told apart from a cached one. */
+  let pageVersion = 0
+  const lookups: string[] = []
+  const pages: string[] = []
+
+  /**
+   * The playlist as Apple answers it.
+   * @param date - Its lastModifiedDate; undefined leaves it out.
+   * @param tracks - How many tracks it carries, as Apple sends the first 100.
+   * @returns The scripted answer.
+   */
+  const modifiedAt = (date: string | undefined, tracks = 0): (() => Response) => {
+    const attributes = date === undefined ? { name: 'x' } : { name: 'x', lastModifiedDate: date }
+    const songs = Array.from({ length: tracks }, (_, i) => ({
+      id: String(i),
+      type: 'songs',
+      attributes: { name: 'x'.repeat(1000) },
+    }))
+    const playlist = { data: [{ attributes, relationships: { tracks: { data: songs } } }] }
+    return (): Response =>
+      new Response(JSON.stringify(playlist), {
+        status: 200,
+        headers: { 'content-type': 'application/json;charset=utf-8' },
+      })
+  }
+
+  const fetch: FetchFn = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (!new URL(url).pathname.endsWith('/tracks')) {
+      lookups.push(url)
+      // Lets concurrent requests meet in one flight.
+      await new Promise((resolve): void => void setImmediate(resolve))
+      return lookupAnswer()
+    }
+    pages.push(url)
+    pageVersion += 1
+    return new Response(JSON.stringify({ page: pageVersion }), {
+      status: 200,
+      headers: { 'content-type': 'application/json;charset=utf-8' },
+    })
+  }
+
+  beforeAll(async (): Promise<void> => {
+    ;({ app } = await createTestApp({ upstreamFetch: fetch }))
+    proxy = app.get(ProxyService)
+    proxy.now = (): number => clock
+  })
+
+  afterAll(async (): Promise<void> => {
+    proxy.now = (): number => Date.now()
+    if (app) await app.close()
+  })
+
+  beforeEach(async (): Promise<void> => {
+    clock = Date.now()
+    // A cool-down is per provider and outlives a test; start each one without.
+    await clearCoolDowns(app)
+    lookups.length = 0
+    pages.length = 0
+    lookupAnswer = modifiedAt('2026-12-11T05:00:44Z')
+  })
+
+  /** A fresh catalog playlist id. */
+  const playlistId = (): string => `pl.${(seq += 1)}`
+  /** The playlist as Music Assistant requests it for its change check. */
+  const head = (id: string): string => `/v1/applemusic/v1/catalog/us/playlists/${id}?l=en-US`
+  /** A page of the playlist as Music Assistant requests it. */
+  const pageOf = (id: string, offset = 0): string =>
+    `/v1/applemusic/v1/catalog/us/playlists/${id}/tracks?include=artists,catalog&limit=100&offset=${offset}&l=en-US`
+  const page = (): string => pageOf(playlistId())
+  const minutes = (count: number): void => {
+    clock += count * 60_000
+  }
+  /** A client of its own, so its budget starts untouched. */
+  const freshClient = (): string => `apple-client-${(seq += 1)}-${Math.random().toString(36)}`
+  const getAs = (client: string, path: string): request.Test =>
+    request(app.getHttpServer() as Parameters<typeof request>[0])
+      .get(path)
+      .set('Authorization', bearer(mintTestToken({ clientId: client })))
+  const spent = async (client: string): Promise<number> =>
+    (await app.get<BudgetLimiters>(BUDGET_LIMITERS).sustained.get(client))?.consumedPoints ?? 0
+
+  it('keeps a page past the hourly lookup while lastModifiedDate holds, fetching the page once', async (): Promise<void> => {
+    const path = page()
+    const first = await authedRequest(app).get(path)
+    minutes(61)
+    const second = await authedRequest(app).get(path)
+
+    expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'HIT'])
+    expect(second.body).toEqual(first.body)
+    expect(pages).toHaveLength(1)
+    expect(lookups).toHaveLength(2)
+    expect(first.headers['cache-control']).toBe('private, max-age=3600')
+    // The upstream URL is the page as asked: the date is in the key only.
+    expect(new URL(pages[0]).searchParams.toString()).toBe(
+      'include=artists%2Ccatalog&l=en-US&limit=100&offset=0',
+    )
+  })
+
+  it('fetches the page again once lastModifiedDate moves', async (): Promise<void> => {
+    const path = page()
+    const first = await authedRequest(app).get(path)
+    minutes(61)
+    lookupAnswer = modifiedAt('2026-12-12T05:00:12Z')
+    const second = await authedRequest(app).get(path)
+
+    expect(second.headers['x-cache']).toBe('MISS')
+    expect(second.body).not.toEqual(first.body)
+    expect(pages).toHaveLength(2)
+  })
+
+  it('never answers a page fetched before the date Music Assistant was just given', async (): Promise<void> => {
+    const id = playlistId()
+    await authedRequest(app).get(head(id)).set('Accept', '*/*').expect(200)
+    minutes(30)
+    const before = await authedRequest(app).get(pageOf(id)).expect(200)
+    // The playlist changes; the next check of Music Assistant sees the new
+    // date while the page from before is still within its own hour.
+    minutes(31)
+    lookupAnswer = modifiedAt('2026-12-12T05:00:12Z')
+    const check = await authedRequest(app).get(head(id)).set('Accept', '*/*')
+    const after = await authedRequest(app).get(pageOf(id))
+
+    expect(check.text).toContain('2026-12-12T05:00:12Z')
+    expect(after.headers['x-cache']).toBe('MISS')
+    expect(after.body).not.toEqual(before.body)
+    expect(pages).toHaveLength(2)
+  })
+
+  it("shares one entry with Music Assistant's own request for the playlist", async (): Promise<void> => {
+    const id = playlistId()
+    await authedRequest(app).get(head(id)).set('Accept', '*/*').expect(200)
+    await authedRequest(app).get(pageOf(id)).expect(200)
+    await authedRequest(app).get(pageOf(id, 100)).expect(200)
+
+    const other = playlistId()
+    await authedRequest(app).get(pageOf(other)).expect(200)
+    const check = await authedRequest(app).get(head(other)).set('Accept', '*/*')
+
+    expect(check.headers['x-cache']).toBe('HIT')
+    expect(lookups).toEqual([
+      `https://api.music.apple.com/v1/catalog/us/playlists/${id}?l=en-US`,
+      `https://api.music.apple.com/v1/catalog/us/playlists/${other}?l=en-US`,
+    ])
+  })
+
+  it('reads the date from a playlist that carries a full first page of tracks', async (): Promise<void> => {
+    lookupAnswer = modifiedAt('2026-12-11T05:00:44Z', 100)
+    const path = page()
+    await authedRequest(app).get(path).expect(200)
+    minutes(61)
+    const second = await authedRequest(app).get(path)
+
+    expect(second.headers['x-cache']).toBe('HIT')
+    expect(pages).toHaveLength(1)
+  })
+
+  it('falls back to the unkeyed hour page for a playlist without lastModifiedDate', async (): Promise<void> => {
+    lookupAnswer = modifiedAt(undefined)
+    const path = page()
+
+    await authedRequest(app).get(path).expect(200)
+    minutes(59)
+    const within = await authedRequest(app).get(path)
+    minutes(2)
+    const after = await authedRequest(app).get(path)
+
+    expect([within.headers['x-cache'], after.headers['x-cache']]).toEqual(['HIT', 'MISS'])
+    expect(pages).toHaveLength(2)
+  })
+
+  it('answers a missing playlist with the lookup 404, never fetching the page', async (): Promise<void> => {
+    lookupAnswer = (): Response => new Response('{"errors":[{"status":"404"}]}', { status: 404 })
+    const path = page()
+
+    const first = await authedRequest(app).get(path)
+    const second = await authedRequest(app).get(path)
+
+    expect([first.status, second.status]).toEqual([404, 404])
+    expect(second.headers['x-cache']).toBe('HIT')
+    expect(pages).toEqual([])
+    expect(lookups).toHaveLength(1)
+  })
+
+  it("answers Apple's capacity 429 itself, and a cached page STALE behind it", async (): Promise<void> => {
+    const path = page()
+    await authedRequest(app).get(path).expect(200)
+    minutes(61)
+    lookupAnswer = (): Response => new Response('API capacity exceeded', { status: 429 })
+
+    const cached = await authedRequest(app).get(path)
+    const uncached = await authedRequest(app).get(page())
+
+    expect(cached.status).toBe(200)
+    expect(cached.headers['x-cache']).toBe('STALE')
+    expect(uncached.status).toBe(429)
+    expect(pages).toHaveLength(1)
+  })
+
+  it('charges a cold page once and a page behind a cached date nothing', async (): Promise<void> => {
+    const path = page()
+    const cold = freshClient()
+    await getAs(cold, path).expect(200)
+    expect(await spent(cold)).toBe(2)
+
+    const warm = freshClient()
+    await getAs(warm, path).expect(200)
+    expect(await spent(warm)).toBe(0)
+
+    // A page behind an expired lookup costs the lookup, not the page too.
+    minutes(61)
+    const later = freshClient()
+    await getAs(later, path).expect(200)
+    expect(await spent(later)).toBe(2)
+  })
+})
+
 describe('Tidal playlists, on by default', (): void => {
   let app: INestApplication
   const upstream = new Upstream()

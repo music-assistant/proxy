@@ -1,8 +1,10 @@
 {
+  "last-release-sha": "0c259d4c01d66e18329ebfe4ff7ea22741750a16",
   "packages": {
     ".": {
       "release-type": "node",
       "package-name": "music-assistant-proxy",
+      "include-component-in-tag": false,
       "changelog-sections": [
         { "type": "feat", "section": "Features" },
         { "type": "fix", "section": "Bug Fixes" },

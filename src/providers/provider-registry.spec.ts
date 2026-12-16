@@ -9,6 +9,7 @@ import {
   TIDAL_PLAYLIST_ROW,
   withTidalPlaylists,
 } from './provider-registry.js'
+import { SNAPSHOT_SOURCES } from '../proxy/playlist-snapshot.js'
 import { resolvePolicy, staleWindowOf } from './policy.types.js'
 import { ProviderDefinition, ProviderKey } from './provider.types.js'
 
@@ -74,11 +75,12 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.theaudiodb.noDataBodies).toEqual(['{"Message":"No data found"}'])
   })
 
-  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except the four with a reason', (): void => {
+  it('C4 (allowlist oracle): leaves the anonymous providers unconstrained, except the ones with a reason', (): void => {
     // They carry no credential to protect, so an allowlist there would refuse
     // requests for nothing in return. archive.org and phish.in also serve
     // audio files, which the proxy never fetches or stores. RadioBrowser's host
     // also counts clicks per caller address, which the proxy must not relay.
+    // TuneIn's host also answers stream URLs and per-user listings.
     // The MusicBrainz mirror is reached only by paths the aggregate builds,
     // and its allowlist bounds those to the web service.
     const scoped: Partial<Record<ProviderKey, string[]>> = {
@@ -92,6 +94,7 @@ describe('PROVIDERS', (): void => {
         '/json/stats',
         '/json/tags',
       ],
+      tunein: ['/Search.ashx', '/Describe.ashx'],
     }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
@@ -307,6 +310,18 @@ describe('isPathAllowed', (): void => {
     expect(isPathAllowed(PROVIDERS.phishin, '/api/v2/search/tweezer')).toBe(true)
     expect(isPathAllowed(PROVIDERS.phishin, '/blob/v4wjm3bxxd7mntc7ccs4f9gh8ymg.mp3')).toBe(false)
     expect(isPathAllowed(PROVIDERS.phishin, '/api/v1/shows')).toBe(false)
+  })
+
+  it('serves the TuneIn searches and station details Music Assistant reads, and nothing else', (): void => {
+    expect(isPathAllowed(PROVIDERS.tunein, '/Search.ashx')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Describe.ashx')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.tunein, '/search.ashx')).toBe(true)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Tune.ashx')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Browse.ashx')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Search.ashxX')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Search.ashx/anything')).toBe(false)
+    expect(isPathAllowed(PROVIDERS.tunein, '/Describe.ashx/anything')).toBe(false)
   })
 
   it('allows anything for a provider with no constraints', (): void => {
@@ -546,6 +561,7 @@ describe('spotify and tidal', (): void => {
     const oneHour = [...windows].filter(([, window]) => window === hour).map(([id]) => id)
     expect(oneHour.sort()).toEqual([
       'applemusic.playlist',
+      'applemusic.playlist.page',
       'applemusic.search',
       'spotify.playlist.head',
       'spotify.playlist.page',
@@ -625,12 +641,32 @@ describe('allowlist matching at a segment boundary', (): void => {
     }
   })
 
-  it('sets snapshotKeyedTtlSec on the Spotify page row only, which the proxy reads for spotify only', (): void => {
+  it('sets snapshotKeyedTtlSec on the Apple Music and Spotify page rows only, each with a snapshot source', (): void => {
     const keyed = Object.values(PROVIDERS).flatMap((definition) =>
       definition.policies
         .filter((row) => row.snapshotKeyedTtlSec !== undefined)
         .map((row) => row.id),
     )
-    expect(keyed).toEqual(['spotify.playlist.page'])
+    expect(keyed.sort()).toEqual(['applemusic.playlist.page', 'spotify.playlist.page'])
+    expect(Object.keys(SNAPSHOT_SOURCES).sort()).toEqual(['applemusic', 'spotify'])
   })
+
+  it.each([
+    ['applemusic', '/v1/catalog/us/playlists/pl.abc/tracks', 'l=en-US&limit=100&offset=0'],
+    ['spotify', '/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items', 'limit=100&offset=0'],
+  ] as const)(
+    'gives a %s page a lookup on an allowed path, under a row as long-lived as the page row',
+    (provider, path, query): void => {
+      const definition = PROVIDERS[provider]
+      const page = resolvePolicy(definition.policies, path, query)
+      const lookup = SNAPSHOT_SOURCES[provider]?.lookup(path, query)
+      expect(lookup).toBeDefined()
+      expect(isPathAllowed(definition, `/${lookup?.path}`)).toBe(true)
+      const head = resolvePolicy(definition.policies, lookup?.path ?? '', lookup?.query ?? '')
+      expect(head.snapshotKeyedTtlSec).toBeUndefined()
+      // The client is told the page lasts as long as the lookup behind it; an
+      // unkeyed page should not outlive that either.
+      expect(page.ttlSec).toBe(head.ttlSec)
+    },
+  )
 })

@@ -65,12 +65,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # The image is tagged with the git tag as it is (v1.2.3). Release Please
+      # puts the package name in front of it unless `include-component-in-tag`
+      # is false in .github/release-please-config.json, which is how 1.0.0 was
+      # pushed as `music-assistant-proxy-v1.0.0`. Refuse any other shape
+      # rather than publish an image under a tag nobody deploys.
       - name: Get version number
         id: version
         env:
           GH_REF: ${{ github.ref }}
         run: |
           version=$(echo "$GH_REF" | awk -F"/" '{print $NF}' )
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '$version' is not of the form v1.2.3; not publishing an image."
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Get lowercase owner

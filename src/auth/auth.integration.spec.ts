@@ -52,6 +52,19 @@ function flipSpareBits(x: string): string {
 const upstream: FetchFn = async (): Promise<Response> =>
   new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
 
+// The two refusals a client acts on: the description stays as it was, for
+// clients that still match it, and `reason` is the code to read.
+const NOT_REGISTERED = {
+  error: 'invalid_client',
+  error_description: 'The client is not registered; register it again',
+  reason: 'not_registered',
+}
+const REVOKED = {
+  error: 'invalid_client',
+  error_description: 'The client is not allowed',
+  reason: 'revoked',
+}
+
 describe('/register and /token', (): void => {
   let testApp: TestApp
   let auth: AuthService
@@ -622,7 +635,10 @@ describe('/register and /token', (): void => {
 
       const res = await token(tokenForm(mintAssertion(await registered())), address).expect(429)
 
-      expect(res.body.error).toBe('slow_down')
+      expect(res.body).toEqual({
+        error: 'slow_down',
+        error_description: 'Too many requests from this address',
+      })
       expect(Number(res.headers['retry-after'])).toBeGreaterThan(0)
     })
 
@@ -658,7 +674,10 @@ describe('/register and /token', (): void => {
       const res = await token(tokenForm(mintAssertion(client, { iat, lifetimeSec: 300 }))).expect(
         401,
       )
-      expect(res.body.error).toBe('invalid_client')
+      expect(res.body).toEqual({
+        error: 'invalid_client',
+        error_description: 'The client assertion is not valid',
+      })
     })
 
     it('refuses a replayed assertion with 400 invalid_grant', async (): Promise<void> => {
@@ -695,7 +714,7 @@ describe('/register and /token', (): void => {
 
       const res = await token(tokenForm(mintAssertion(client))).expect(401)
 
-      expect(res.body.error).toBe('invalid_client')
+      expect(res.body).toEqual(REVOKED)
     })
 
     it('refuses a client on the synced revoked set without spending a jti', async (): Promise<void> => {
@@ -703,7 +722,11 @@ describe('/register and /token', (): void => {
       testApp.registrations.revoke(client.clientId)
       await state.syncRevoked()
 
-      await token(tokenForm(mintAssertion(client, { claims: { jti: 'revoked-jti' } }))).expect(401)
+      const res = await token(
+        tokenForm(mintAssertion(client, { claims: { jti: 'revoked-jti' } })),
+      ).expect(401)
+
+      expect(res.body).toEqual(REVOKED)
 
       expect(await testApp.stateRedis.exists(`auth:jti:${client.clientId}:revoked-jti`)).toBe(0)
     })
@@ -743,8 +766,7 @@ describe('/register and /token', (): void => {
     it('refuses a key that never registered', async (): Promise<void> => {
       const res = await token(tokenForm(mintAssertion(newTestClient()))).expect(401)
 
-      expect(res.body.error).toBe('invalid_client')
-      expect(res.body.error_description).toMatch(/register/)
+      expect(res.body).toEqual(NOT_REGISTERED)
     })
 
     it('finds a registration the replica has not caught up with on the primary', async (): Promise<void> => {
@@ -818,7 +840,9 @@ describe('/register and /token', (): void => {
       await state.syncRevoked()
       testApp.registrations.failure = 'unavailable'
 
-      await token(tokenForm(mintAssertion(client))).expect(401)
+      const res = await token(tokenForm(mintAssertion(client))).expect(401)
+
+      expect(res.body).toEqual(REVOKED)
     })
 
     it('fails closed with 503 while Postgres is overloaded', async (): Promise<void> => {

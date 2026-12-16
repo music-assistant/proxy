@@ -54,7 +54,7 @@ import {
 import { computeTtl, DEFAULT_MAX_SEC } from './ttl.js'
 import { type PolicyRow, resolvePolicy, staleWindowOf } from '../providers/policy.types.js'
 import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
-import { parseSnapshotId, SNAPSHOT_LOOKUP_QUERY, snapshotLookupPath } from './playlist-snapshot.js'
+import { SNAPSHOT_SOURCES, type SnapshotSource } from './playlist-snapshot.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
 
@@ -445,8 +445,9 @@ export class ProxyService {
 
     const negotiation: Negotiation = { accept, acceptLanguage, ignoreParams: injectedNames.query }
     const keyedTtlSec = request.policy.snapshotKeyedTtlSec
-    if (keyedTtlSec !== undefined && request.provider === 'spotify') {
-      return this.servePlaylistPage(resolved, request, negotiation, keyedTtlSec)
+    const snapshots = SNAPSHOT_SOURCES[resolved.key]
+    if (keyedTtlSec !== undefined && snapshots !== undefined) {
+      return this.servePlaylistPage(resolved, request, negotiation, snapshots, keyedTtlSec)
     }
     return this.serveCached(resolved, request, negotiation)
   }
@@ -509,18 +510,17 @@ export class ProxyService {
   }
 
   /**
-   * Serves a Spotify playlist page keyed by the playlist's current
-   * `snapshot_id`, so it can be stored a day and still change the moment the
-   * playlist does.
+   * Serves a playlist page keyed by the playlist's current snapshot (Spotify's
+   * `snapshot_id`, Apple Music's `lastModifiedDate`), so it can be stored a day
+   * and still change the moment the playlist does.
    *
-   * The snapshot comes from an internal lookup, `GET /v1/playlists/{id}?fields=snapshot_id`,
-   * served through the same cache as any request: its own entry under the
-   * playlist-head row, single-flighted. Then:
-   * - a 2xx with a snapshot id appends it to the page's key (never its URL),
+   * The snapshot comes from an internal lookup of the playlist (see
+   * `SNAPSHOT_SOURCES`), served through the same cache as any request: its own
+   * entry under the playlist's row, single-flighted. Then:
+   * - a 2xx with a snapshot appends it to the page's key (never its URL),
    *   and the page is stored for the keyed TTL;
-   * - a 2xx without one (a body that is not a small JSON object with a
-   *   token-shaped `snapshot_id`) falls back to the unkeyed page and its
-   *   row TTL;
+   * - a 2xx without one (a body the source cannot read a well-formed
+   *   snapshot from) falls back to the unkeyed page and its row TTL;
    * - any other answer is the page's answer too: a 404 or 410 (a private or
    *   deleted playlist), and a failure (429, 5xx, the proxy-owned 502, a
    *   refusal), which the page would only repeat with a second upstream call,
@@ -537,6 +537,7 @@ export class ProxyService {
    * @param resolved - The resolved provider.
    * @param request - The page request.
    * @param negotiation - The bounded negotiation headers and ignored names.
+   * @param snapshots - The provider's snapshot lookup.
    * @param keyedTtlSec - How long a snapshot-keyed page is stored.
    * @returns The page, or the lookup's negative answer.
    */
@@ -544,28 +545,31 @@ export class ProxyService {
     resolved: ResolvedProvider,
     request: GuardedRequest,
     negotiation: Negotiation,
+    snapshots: SnapshotSource,
     keyedTtlSec: number,
   ): Promise<ProxyResult> {
-    const lookupPath = snapshotLookupPath(request.normPath)
+    const lookupTarget = snapshots.lookup(request.normPath, request.query)
     // The lookup is a second path built here, so it passes the same allowlist
     // as anything a client sends.
-    if (lookupPath === undefined || !isPathAllowed(resolved, lookupPath)) {
+    if (lookupTarget === undefined || !isPathAllowed(resolved, lookupTarget.path)) {
       return this.serveCached(resolved, request, negotiation)
     }
+    const { path: lookupPath, query: lookupQuery } = lookupTarget
 
     let paid = false
     const lookupRequest: GuardedRequest = {
       provider: request.provider,
       client: request.client,
       method: 'GET',
-      // No negotiation: the lookup is the proxy's own request, and one entry
-      // serves every caller whatever they asked for.
+      // No negotiation: one entry serves every caller whatever they asked for.
+      // Music Assistant's own Apple Music playlist request bounds to none as
+      // well (it sends `Accept: */*`), so it shares that entry.
       headers: {},
       normPath: lookupPath,
       safePath: this.safePath(lookupPath, []),
-      query: SNAPSHOT_LOOKUP_QUERY,
+      query: lookupQuery,
       policy: {
-        ...resolvePolicy(resolved.policies, lookupPath, SNAPSHOT_LOOKUP_QUERY),
+        ...resolvePolicy(resolved.policies, lookupPath, lookupQuery),
         missCost: request.policy.missCost,
       },
     }
@@ -585,7 +589,7 @@ export class ProxyService {
       this.logger.debug(`SNAPSHOT ${request.provider} ${request.safePath} <- ${lookup.status}`)
       return lookup
     }
-    const snapshotId = parseSnapshotId(lookup.body)
+    const snapshotId = snapshots.parse(lookup.body)
     if (snapshotId === undefined) {
       this.logger.debug(`SNAPSHOT ${request.provider} ${request.safePath} unreadable, unkeyed`)
       return this.serveCached(resolved, request, negotiation, { prepaid: paid })
@@ -608,16 +612,16 @@ export class ProxyService {
       return page
     }
     // The client may keep the page only as long as the snapshot that vouches
-    // for it: the unkeyed row's lifetime, aged from when the snapshot was
+    // for it: the lookup row's lifetime, aged from when the snapshot was
     // fetched, as a revalidated response would be. A stale snapshot (the
     // lookup's upstream failing or cooling down) still picks the page, so a
-    // Spotify outage does not turn into page fetches, but a page it picks from
-    // the cache is answered as the STALE answer it is.
+    // provider outage does not turn into page fetches, but a page it picks
+    // from the cache is answered as the STALE answer it is.
     const warrantStale = lookup.cache === 'STALE'
     return {
       ...page,
       cache: warrantStale && page.cache === 'HIT' ? 'STALE' : page.cache,
-      maxAgeSec: request.policy.ttlSec,
+      maxAgeSec: lookupRequest.policy.ttlSec,
       ageSec: lookup.ageSec,
     }
   }

@@ -142,8 +142,16 @@ describe('the shipped policy tables', (): void => {
       'applemusic',
       '/v1/catalog/us/playlists/pl.f4d106fed2bd41149aaacabb233eb5eb/tracks',
       'limit=100&offset=100',
+      'applemusic.playlist.page',
+    ],
+    // Only the tracks page is keyed; the playlist's other relationships are not.
+    [
+      'applemusic',
+      '/v1/catalog/us/playlists/pl.f4d106fed2bd41149aaacabb233eb5eb/curator',
+      '',
       'applemusic.playlist',
     ],
+    ['applemusic', '/v1/catalog/us/playlists', 'ids=pl.abc', 'applemusic.playlist'],
     ['applemusic', '/v1/catalog/us/SEARCH', 'term=x', 'applemusic.search'],
     ['applemusic', '/v1/catalog/us/searchhints', 'term=x', 'applemusic.default'],
     ['theaudiodb', '/api/v2/json/search/artist/coldplay', '', 'theaudiodb.search'],
