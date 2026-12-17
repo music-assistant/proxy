@@ -1107,8 +1107,8 @@ export class ProxyService {
     // The token this attempt carries: fetchUpstream reads the same current()
     // synchronously as it starts, before anything can replace it.
     const sent = minter === undefined ? undefined : this.minters.current(minter)
-    if (sent !== undefined) {
-      holds.push(runtimeSecretValues.hold(sent))
+    if (minter !== undefined && sent !== undefined) {
+      holds.push(runtimeSecretValues.hold(sent, minter))
     }
     let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
 
@@ -1131,7 +1131,7 @@ export class ProxyService {
         this.logger.debug(
           `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, newer token)`,
         )
-        holds.push(runtimeSecretValues.hold(current))
+        holds.push(runtimeSecretValues.hold(current, minter))
         raw = await this.fetchUpstream(resolved, request, upstreamUrl)
       }
     }

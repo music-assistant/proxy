@@ -22,8 +22,9 @@ const MIN_MASKABLE_LENGTH = 4
  * put often enough to matter. For a six-digit key it can, thousands of
  * candidates to a request. The same six digits also turn up by chance inside
  * ordinary ids and timestamps, where masking them breaks the body for every
- * client and marks where the key is. The floor is the shortest app token a
- * minter accepts (MIN_TOKEN_LENGTH).
+ * client and marks where the key is. A minter accepts no token shorter than
+ * this (MIN_TOKEN_LENGTH is defined as this value), so every minted token is
+ * swept.
  */
 export const MIN_RESPONSE_SWEEP_LENGTH = 16
 
@@ -67,14 +68,17 @@ export function collectSecretValues(env: Record<string, string | undefined>): st
  * stays masked long after it stopped being valid, so a token that turns up in
  * a late log line is still caught. Each minter's current token is pinned and
  * never evicted; the retired ones form a history bounded by
- * MAX_RUNTIME_SECRET_VALUES, oldest dropped first. Every redactor scans for every value on the response
- * path, so an unbounded set would grow that cost for the life of the process;
- * the oldest of 64 tokens is a day or more past its expiry at normal lifetimes.
+ * MAX_RUNTIME_SECRET_VALUES, oldest dropped first. A redactor scans for every
+ * value it covers, so an unbounded set would grow that cost for the life of the
+ * process; the oldest of 64 tokens is a day or more past its expiry at normal
+ * lifetimes.
  *
- * Every redactor reads it: `scrubText` (logs, exceptions, Sentry) and
- * CredentialRegistryService (responses, cache audit fields). Each rebuilds its
- * matcher when `version` moves, so adding a value is enough to mask it
- * everywhere from then on.
+ * Every value belongs to the slot (the minter) that sends it. The redactors for
+ * text no client reads cover every slot: `scrubText` (logs, exceptions, Sentry)
+ * and CredentialRegistryService.redact (logs, cache audit fields). A response
+ * sweep (CredentialRegistryService.responseSweep) asks for the slots its
+ * upstream is sent and gets those values only. Each rebuilds its matcher when
+ * `version` moves, so adding a value is enough to mask it from then on.
  */
 export class SecretValueSet {
   /**
@@ -82,31 +86,42 @@ export class SecretValueSet {
    */
   constructor(private readonly limit: number = MAX_RUNTIME_SECRET_VALUES) {}
 
-  /** Retired values, oldest first; bounded by `limit`. */
-  private readonly entries = new Set<string>()
+  /** Retired values and the slots that sent each, oldest first; bounded by `limit`. */
+  private readonly entries = new Map<string, Set<string>>()
   /** The current value of each slot (one per minter); never evicted. */
   private readonly pinned = new Map<string, string>()
-  /** Values in use by an in-flight request, with how many requests hold each. */
-  private readonly held = new Map<string, number>()
+  /**
+   * Values in use by an in-flight request: for each, how many requests of each
+   * slot hold it.
+   */
+  private readonly held = new Map<string, Map<string, number>>()
   private changes = 0
 
   /**
-   * Adds a value to mask. Values too short to mask safely are ignored.
+   * Adds a retired value of `slot` to mask. Values too short to mask safely are
+   * ignored.
    * @param value - The secret value.
+   * @param slot - The owner, e.g. a minter key.
    * @returns True when the value is now masked, false when it was too short.
    */
-  add(value: string): boolean {
+  add(value: string, slot: string): boolean {
     if (value.length < MIN_MASKABLE_LENGTH) {
       return false
     }
-    if (!this.entries.has(value)) {
-      this.entries.add(value)
-      if (this.entries.size > this.limit) {
-        // A Set iterates in insertion order: the first is the oldest.
-        this.entries.delete(this.entries.values().next().value as string)
+    const owners = this.entries.get(value)
+    if (owners !== undefined) {
+      if (!owners.has(slot)) {
+        owners.add(slot)
+        this.changes += 1
       }
-      this.changes += 1
+      return true
     }
+    this.entries.set(value, new Set([slot]))
+    if (this.entries.size > this.limit) {
+      // A Map iterates in insertion order: the first is the oldest.
+      this.entries.delete(this.entries.keys().next().value as string)
+    }
+    this.changes += 1
     return true
   }
 
@@ -130,31 +145,45 @@ export class SecretValueSet {
     }
     this.pinned.set(slot, value)
     this.changes += 1
-    if (previous !== undefined && ![...this.pinned.values()].includes(previous)) {
-      this.add(previous)
+    if (previous !== undefined) {
+      this.add(previous, slot)
     }
     return true
   }
 
   /**
-   * Every masked value: the retired history, oldest first, then the current
+   * The masked values: the retired history, oldest first, then the current
    * value of each slot.
+   * @param slots - The owners to answer for; every value when omitted.
    * @returns A snapshot.
    */
-  values(): string[] {
-    return [...new Set([...this.entries, ...this.pinned.values()])]
+  values(slots?: readonly string[]): string[] {
+    return [...new Set([...this.retired(slots), ...this.current(slots)])]
   }
 
   /**
-   * The values an upstream can still have been sent: each slot's current value
-   * and the few most recently retired (a request may have gone out just before
-   * a refresh). These are also matched in escaped spellings (see
-   * buildEscapedValueMatcher), which is too costly to do for the whole history.
+   * The values an upstream can still have been sent: each slot's current value,
+   * the few most recently retired (a request may have gone out just before a
+   * refresh) and those an in-flight request holds. These are also matched in
+   * escaped spellings (see buildEscapedValueMatcher), which is too costly to do
+   * for the whole history.
+   * @param slots - The owners to answer for; every value when omitted.
    * @returns A snapshot.
    */
-  active(): string[] {
-    const retired = [...this.entries].slice(-ACTIVE_RETIRED_VALUES)
-    return [...new Set([...retired, ...this.pinned.values(), ...this.held.keys()])]
+  active(slots?: readonly string[]): string[] {
+    const held: string[] = []
+    for (const [value, holders] of this.held) {
+      if (slots === undefined || slots.some((slot): boolean => holders.has(slot))) {
+        held.push(value)
+      }
+    }
+    return [
+      ...new Set([
+        ...this.retired(slots).slice(-ACTIVE_RETIRED_VALUES),
+        ...this.current(slots),
+        ...held,
+      ]),
+    ]
   }
 
   /**
@@ -163,12 +192,18 @@ export class SecretValueSet {
    * rotations, its own minter's or another's. The usual held value is the current
    * one, already active, so holding it changes nothing and costs no rebuild.
    * @param value - The value the request sent.
+   * @param slot - The owner whose request sent it, e.g. a minter key.
    * @returns Releases the hold; call it once, when the response is sanitized.
    */
-  hold(value: string): () => void {
-    const count = this.held.get(value) ?? 0
-    this.held.set(value, count + 1)
-    if (count === 0 && ![...this.pinned.values()].includes(value)) {
+  hold(value: string, slot: string): () => void {
+    let holders = this.held.get(value)
+    if (holders === undefined) {
+      holders = new Map<string, number>()
+      this.held.set(value, holders)
+    }
+    const count = holders.get(slot) ?? 0
+    holders.set(slot, count + 1)
+    if (count === 0 && this.pinned.get(slot) !== value) {
       this.changes += 1
     }
     let released = false
@@ -177,13 +212,17 @@ export class SecretValueSet {
         return
       }
       released = true
-      const remaining = (this.held.get(value) ?? 1) - 1
+      const live = this.held.get(value)
+      const remaining = (live?.get(slot) ?? 1) - 1
       if (remaining > 0) {
-        this.held.set(value, remaining)
+        live?.set(slot, remaining)
         return
       }
-      this.held.delete(value)
-      if (![...this.pinned.values()].includes(value)) {
+      live?.delete(slot)
+      if (live?.size === 0) {
+        this.held.delete(value)
+      }
+      if (this.pinned.get(slot) !== value) {
         this.changes += 1
       }
     }
@@ -196,6 +235,43 @@ export class SecretValueSet {
    */
   get version(): number {
     return this.changes
+  }
+
+  /**
+   * The retired values, oldest first.
+   * @param slots - The owners to answer for; every value when omitted.
+   * @returns A snapshot.
+   */
+  private retired(slots?: readonly string[]): string[] {
+    if (slots === undefined) {
+      return [...this.entries.keys()]
+    }
+    const out: string[] = []
+    for (const [value, owners] of this.entries) {
+      if (slots.some((slot): boolean => owners.has(slot))) {
+        out.push(value)
+      }
+    }
+    return out
+  }
+
+  /**
+   * The current value of each slot.
+   * @param slots - The owners to answer for; every slot when omitted.
+   * @returns A snapshot.
+   */
+  private current(slots?: readonly string[]): string[] {
+    if (slots === undefined) {
+      return [...this.pinned.values()]
+    }
+    const out: string[] = []
+    for (const slot of slots) {
+      const value = this.pinned.get(slot)
+      if (value !== undefined) {
+        out.push(value)
+      }
+    }
+    return out
   }
 }
 
@@ -265,8 +341,8 @@ const CONNECTION_URL_SETTINGS = [
 /**
  * Every setting `collectProxyOwnSecretValues` reads. Exported so a caller that
  * builds the env-like input from ConfigService, rather than process.env, passes
- * all of them: CredentialRegistryService does, and its redactors are the ones
- * the request path uses on responses and cache audit fields.
+ * all of them: CredentialRegistryService does, and its `redact` is the one the
+ * request path uses on log lines and cache audit fields.
  */
 export const PROXY_OWN_SECRET_SETTINGS: readonly string[] = [
   'AUTH_SIGNING_JWK',

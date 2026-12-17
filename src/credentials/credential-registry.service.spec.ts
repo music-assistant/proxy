@@ -461,7 +461,7 @@ describe('runtime secret values (minted tokens)', (): void => {
     // Built now, before the token exists, and rebuilt once it does.
     expect(registry.responseSweep([], ['spotify']).body(body)).toBe(body)
 
-    runtimeSecretValues.add(token)
+    runtimeSecretValues.add(token, 'spotify')
 
     expect(registry.redact(`Bearer ${token}`)).toBe(`Bearer ${REDACTED}`)
     expect(registry.responseSweep([], ['spotify']).body(body).toString()).toBe(
@@ -473,18 +473,74 @@ describe('runtime secret values (minted tokens)', (): void => {
   it('is swept only from the response of a provider that sends a minted token', (): void => {
     const registry = registryFor({ [LASTFM]: 'lastfm-configured-value' })
     const token = unique('scoped')
-    runtimeSecretValues.add(token)
+    runtimeSecretValues.add(token, 'tidal')
     const body = Buffer.from(`{"t":"${token}"}`)
 
     expect(registry.responseSweep(['lastfm_api_key']).body(body)).toBe(body)
     expect(registry.responseSweep([], ['tidal']).body(body).toString()).toBe(`{"t":"${REDACTED}"}`)
   })
 
+  it("is swept from its own minter's responses and left alone in another minter's", (): void => {
+    // Spotify is never sent Tidal's token, so it cannot give it away. Swept for
+    // it anyway, a Spotify response would tell a client whether text it had
+    // Spotify repeat is Tidal's token.
+    const registry = registryFor({})
+    const spotify = unique('spotify')
+    const tidal = unique('tidal')
+    runtimeSecretValues.pin('spotify', spotify)
+    runtimeSecretValues.pin('tidal', tidal)
+    // The current token of a minter is also matched in escaped spellings.
+    const escaped = (token: string): string => token.replace('-', '%2D')
+    const text = `{"s":"${spotify}","se":"${escaped(spotify)}","t":"${tidal}","te":"${escaped(tidal)}"}`
+    const body = Buffer.from(text)
+
+    const forSpotify = registry.responseSweep([], ['spotify'])
+    const forTidal = registry.responseSweep([], ['tidal'])
+
+    expect(forSpotify.body(body).toString()).toBe(
+      `{"s":"${REDACTED}","se":"${REDACTED}","t":"${tidal}","te":"${escaped(tidal)}"}`,
+    )
+    expect(forTidal.body(body).toString()).toBe(
+      `{"s":"${spotify}","se":"${escaped(spotify)}","t":"${REDACTED}","te":"${REDACTED}"}`,
+    )
+    expect(forSpotify.header(`attachment; filename="${spotify}-${tidal}"`)).toBe(
+      `attachment; filename="${REDACTED}-${tidal}"`,
+    )
+    expect(forTidal.header(`attachment; filename="${spotify}-${escaped(tidal)}"`)).toBe(
+      `attachment; filename="${spotify}-${REDACTED}"`,
+    )
+    // A provider that sent both would be swept for both.
+    expect(registry.responseSweep([], ['spotify', 'tidal']).body(body).toString()).toBe(
+      `{"s":"${REDACTED}","se":"${REDACTED}","t":"${REDACTED}","te":"${REDACTED}"}`,
+    )
+    // Still masked for both where no client reads it.
+    expect(registry.redact(text)).toBe(
+      `{"s":"${REDACTED}","se":"${REDACTED}","t":"${REDACTED}","te":"${REDACTED}"}`,
+    )
+  })
+
+  it("keeps a minter's retired and in-flight tokens out of another minter's sweep", (): void => {
+    const registry = registryFor({})
+    const retired = unique('tidal-retired')
+    const inFlight = unique('tidal-in-flight')
+    runtimeSecretValues.pin('tidal', retired)
+    runtimeSecretValues.pin('tidal', unique('tidal-current'))
+    // Held by a Tidal request that is still in flight, past any rotation.
+    const release = runtimeSecretValues.hold(inFlight, 'tidal')
+    const body = Buffer.from(`{"r":"${retired}","f":"${inFlight.replace('-', '\\u002d')}"}`)
+
+    expect(registry.responseSweep([], ['spotify']).body(body)).toBe(body)
+    expect(registry.responseSweep([], ['tidal']).body(body).toString()).toBe(
+      `{"r":"${REDACTED}","f":"${REDACTED}"}`,
+    )
+    release()
+  })
+
   it('masks it in scrubText, the logger and Sentry path, without a registry', (): void => {
     const token = unique('scrub')
     expect(scrubText(`token ${token}`, {})).toBe(`token ${token}`)
 
-    runtimeSecretValues.add(token)
+    runtimeSecretValues.add(token, 'spotify')
 
     expect(scrubText(`token ${token}`, {})).toBe(`token ${REDACTED}`)
   })
@@ -493,24 +549,24 @@ describe('runtime secret values (minted tokens)', (): void => {
     const registry = registryFor({})
     const first = unique('first')
     const second = unique('second')
-    runtimeSecretValues.add(first)
-    runtimeSecretValues.add(second)
+    runtimeSecretValues.add(first, 'spotify')
+    runtimeSecretValues.add(second, 'tidal')
 
     expect(registry.redact(`${first} ${second}`)).toBe(`${REDACTED} ${REDACTED}`)
   })
 
   it('ignores a value too short to mask safely', (): void => {
     const before = runtimeSecretValues.version
-    expect(runtimeSecretValues.add('abc')).toBe(false)
+    expect(runtimeSecretValues.add('abc', 'spotify')).toBe(false)
     expect(runtimeSecretValues.version).toBe(before)
   })
 
   it('does not rebuild when nothing was added', (): void => {
     const token = unique('stable')
-    runtimeSecretValues.add(token)
+    runtimeSecretValues.add(token, 'spotify')
     const before = runtimeSecretValues.version
 
-    expect(runtimeSecretValues.add(token)).toBe(true)
+    expect(runtimeSecretValues.add(token, 'spotify')).toBe(true)
     expect(runtimeSecretValues.version).toBe(before)
   })
 })
@@ -522,7 +578,7 @@ describe('escaped echoes of an active minted token', (): void => {
     [...value].map((char) => as(char.charCodeAt(0).toString(16).padStart(2, '0'))).join('')
 
   beforeAll((): void => {
-    runtimeSecretValues.pin('escaped-spec', token)
+    runtimeSecretValues.pin('spotify', token)
   })
 
   it.each([
@@ -570,7 +626,7 @@ describe('overlapping matches', (): void => {
   const echoed = `%${'o'.charCodeAt(0).toString(16)}${token.slice(1)}`
 
   beforeAll((): void => {
-    runtimeSecretValues.pin('overlap-spec', token)
+    runtimeSecretValues.pin('tidal', token)
   })
 
   it('masks the whole token in text', (): void => {
@@ -585,7 +641,7 @@ describe('overlapping matches', (): void => {
     const registry = registryFor({ [LASTFM]: inner })
 
     const out = registry
-      .responseSweep(['lastfm_api_key'], ['spotify'])
+      .responseSweep(['lastfm_api_key'], ['tidal'])
       .body(Buffer.from(`{"t":"${echoed}"}`))
 
     expect(out.toString()).toBe(`{"t":"${REDACTED}"}`)

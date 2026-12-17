@@ -278,13 +278,13 @@ export class CredentialRegistryService implements OnModuleInit {
    * fleet, so unlike a log line it is somewhere a client can look. Swept for
    * every secret the deployment holds, a response told a client whether text it
    * had made the upstream repeat was one of them: the database password, another
-   * provider's key, a held secret. An upstream can only give away what it was
-   * given, so that is all its responses are swept for:
+   * provider's key, a held secret. An upstream can only repeat what it was
+   * sent, so that is all its responses are swept for:
    *
    * - the static secrets injected into its requests (`secrets`);
    * - for a provider that sends a minted app token (`minters`), the exchange
-   *   secrets of those minters and the minted tokens, the active ones in any
-   *   escaped spelling.
+   *   secrets of those minters and the tokens those minters minted, the active
+   *   ones in any escaped spelling. Another minter's tokens are left out.
    *
    * Values shorter than MIN_RESPONSE_SWEEP_LENGTH are left out (see there).
    * @param secrets - The static secrets the provider's requests carry.
@@ -326,14 +326,17 @@ export class CredentialRegistryService implements OnModuleInit {
         literal.add(value)
       }
     }
+    // Only the tokens of these minters. With every minter's tokens in it, a
+    // Spotify response would be swept for Tidal's token, which Spotify was
+    // never given.
     let active: string[] = []
     if (minters.length > 0) {
-      for (const value of runtimeSecretValues.values()) {
+      for (const value of runtimeSecretValues.values(minters)) {
         if (sweepable(value)) {
           literal.add(value)
         }
       }
-      active = runtimeSecretValues.active().filter(sweepable)
+      active = runtimeSecretValues.active(minters).filter(sweepable)
     }
 
     const literalPattern = buildLiteralPattern([...literal])
