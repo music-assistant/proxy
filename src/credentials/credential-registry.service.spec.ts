@@ -284,16 +284,24 @@ describe('CredentialRegistryService', (): void => {
       expect(registry.responseSweep(['lastfm_api_key']).body(body).toString()).toBe(`x${REDACTED}x`)
     })
 
-    it("sweeps a minted provider's response for its own minter's exchange secrets", (): void => {
+    it("does not sweep a minted provider's response for its minter's exchange secrets", (): void => {
+      // The client id and secret go to the token endpoint, never to the API
+      // whose answer this is. Swept for, an API that repeats a client's text
+      // would tell that client whether the text is one of them.
       const registry = registryFor({
+        SPOTIFY_CLIENT_ID: 'spotify-client-id-value',
         SPOTIFY_CLIENT_SECRET: 'spotify-client-secret-value',
         TIDAL_APP_CLIENT_SECRET: 'tidal-app-client-secret-value',
       })
-      const body = Buffer.from('spotify-client-secret-value tidal-app-client-secret-value')
+      const text =
+        'spotify-client-id-value spotify-client-secret-value tidal-app-client-secret-value'
+      const body = Buffer.from(text)
+      const sweep = registry.responseSweep([], ['spotify'])
 
-      expect(registry.responseSweep([], ['spotify']).body(body).toString()).toBe(
-        `${REDACTED} tidal-app-client-secret-value`,
-      )
+      expect(sweep.body(body)).toBe(body)
+      expect(sweep.header(text)).toBe(text)
+      // Still masked where no client reads it.
+      expect(registry.redact(text)).toBe(`${REDACTED} ${REDACTED} ${REDACTED}`)
     })
 
     it('masks a secret in a header value, and a deny-listed parameter by its name', (): void => {
@@ -408,7 +416,7 @@ describe('CredentialRegistryService', (): void => {
       expect(joined).not.toContain(String('lastfm-configured-value'.length))
     })
 
-    it('says when a secret an upstream is given is too short for the response sweep', (): void => {
+    it('says when an injected secret is too short for the response sweep', (): void => {
       const registry = registryFor({
         [SECRETS.theaudiodb_api_key.envVar]: '523532',
         SPOTIFY_CLIENT_ID: 'short-client-id',
@@ -418,11 +426,10 @@ describe('CredentialRegistryService', (): void => {
 
       const joined = captureLogs((): void => registry.onModuleInit()).join('\n')
       expect(joined).toContain('theaudiodb_api_key (configured, too short to sweep from responses)')
-      expect(joined).toContain(
-        'spotify_client_id -> spotify minter (configured, too short to sweep from responses)',
-      )
       expect(joined).toContain('lastfm_api_key (configured)')
-      // A held secret is given to no upstream, so no response is swept for it.
+      // No response is swept for an exchanged or a held secret, whatever its
+      // length: the first goes to a token endpoint only, the second nowhere.
+      expect(joined).toContain('spotify_client_id -> spotify minter (configured)')
       expect(joined).toContain('deezer_decrypt_key (configured)')
       expect(joined).not.toContain('523532')
       expect(joined).not.toContain('short-client-id')

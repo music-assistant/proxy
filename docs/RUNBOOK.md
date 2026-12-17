@@ -134,8 +134,9 @@ entry there holds the full request line.
 
 ## A secret is listed as too short to sweep from responses
 
-The startup inventory lists a secret as `configured, too short to sweep from
-responses`. Nothing is wrong with the provider and it is served as usual.
+The startup inventory lists an injected secret as `configured, too short to
+sweep from responses`. Nothing is wrong with the provider and it is served as
+usual.
 
 The value is shorter than 16 characters, so its upstream's responses are not
 searched for it before they are returned and cached (see "Upstream credential

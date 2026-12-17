@@ -154,10 +154,10 @@ export class CredentialRegistryService implements OnModuleInit {
    * Logs the credential inventory at startup: which secrets are catalogued,
    * their custody, and whether each is configured. Deliberately logs no value,
    * no prefix of a value and no length - a length is a meaningful hint about a
-   * secret, and this line goes wherever the logs go. The one exception is a
-   * secret an upstream is given that is too short for the response sweep
+   * secret, and this line goes wherever the logs go. The one exception is an
+   * injected secret that is too short for the response sweep
    * (MIN_RESPONSE_SWEEP_LENGTH): the operator has to be able to see that its
-   * responses are not swept for it.
+   * upstream's responses are not swept for it.
    */
   onModuleInit(): void {
     const injected: string[] = []
@@ -194,16 +194,16 @@ export class CredentialRegistryService implements OnModuleInit {
    * The inventory word for one secret.
    * @param definition - The catalogued secret.
    * @returns `configured`, `not configured`, or `unusable` for a value that is
-   * set but holds a control character. A configured value that an upstream is
-   * given (injected or exchanged) and that is too short for the response sweep
-   * says so.
+   * set but holds a control character. A configured value that is injected
+   * into requests and is too short for the response sweep says so. No other
+   * custody is swept from a response, whatever its length.
    */
   private stateOf(definition: SecretDefinition): string {
     const value = this.values.get(definition.name)
     if (value === undefined) {
       return this.unusable.has(definition.name) ? 'unusable' : 'not configured'
     }
-    return definition.custody !== 'hold' && value.length < MIN_RESPONSE_SWEEP_LENGTH
+    return definition.custody === 'inject' && value.length < MIN_RESPONSE_SWEEP_LENGTH
       ? 'configured, too short to sweep from responses'
       : 'configured'
   }
@@ -271,8 +271,8 @@ export class CredentialRegistryService implements OnModuleInit {
   }
 
   /**
-   * The sweep for what one upstream answers: it masks the secrets that upstream
-   * was given, and no others.
+   * The sweep for what one upstream answers: it masks the secrets that
+   * upstream's requests carried, and no others.
    *
    * What comes back from an upstream is returned to a client and cached for the
    * fleet, so unlike a log line it is somewhere a client can look. Swept for
@@ -282,9 +282,14 @@ export class CredentialRegistryService implements OnModuleInit {
    * sent, so that is all its responses are swept for:
    *
    * - the static secrets injected into its requests (`secrets`);
-   * - for a provider that sends a minted app token (`minters`), the exchange
-   *   secrets of those minters and the tokens those minters minted, the active
-   *   ones in any escaped spelling. Another minter's tokens are left out.
+   * - for a provider that sends a minted app token (`minters`), the tokens
+   *   those minters minted, the active ones in any escaped spelling. Another
+   *   minter's tokens are left out.
+   *
+   * A minter's exchange secrets (client id and secret) are not in it. They go
+   * to the token endpoint, whose answer no client reads, and never to the API
+   * whose answer this sweeps. The client id is often public as well: swept for,
+   * anyone could have the API repeat it and set off the echo alarm at will.
    *
    * Values shorter than MIN_RESPONSE_SWEEP_LENGTH are left out (see there).
    * @param secrets - The static secrets the provider's requests carry.
@@ -312,15 +317,9 @@ export class CredentialRegistryService implements OnModuleInit {
     secrets: readonly SecretName[],
     minters: readonly MinterKey[],
   ): ResponseSweep {
-    const given = new Set<SecretName>(secrets)
-    for (const definition of Object.values(SECRETS)) {
-      if (definition.exchangedBy !== undefined && minters.includes(definition.exchangedBy)) {
-        given.add(definition.name)
-      }
-    }
     const sweepable = (value: string): boolean => value.length >= MIN_RESPONSE_SWEEP_LENGTH
     const literal = new Set<string>()
-    for (const name of given) {
+    for (const name of new Set(secrets)) {
       const value = this.values.get(name)
       if (value !== undefined && sweepable(value)) {
         literal.add(value)

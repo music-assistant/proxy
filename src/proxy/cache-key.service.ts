@@ -378,7 +378,7 @@ export function canonicalize(input: CacheKeyInput): string {
  * abandons them rather than relying on an operator remembering to flush.
  *
  * It moved from v3 to v4 when the response sweep was narrowed to the secrets
- * an upstream was given (CredentialRegistryService.responseSweep). A v3 entry
+ * a request carried (CredentialRegistryService.responseSweep). A v3 entry
  * was masked under the old rule, every secret from four characters up, so it
  * may read `REDACTED` where another provider's key or a short key matched:
  * broken for every client, and a mark of where that value is. A hit replays an
