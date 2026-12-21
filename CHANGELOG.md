@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/music-assistant/proxy/compare/v1.1.0...v1.1.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** update node.js to v26.15.1 (CVE-2026-143945) ([#223](https://github.com/music-assistant/proxy/issues/223)) ([b1bd25d](https://github.com/music-assistant/proxy/commit/b1bd25df3ed784392f5efa6076802c4f535900d8))
+
 ## [1.1.0](https://github.com/music-assistant/proxy/compare/v1.0.0...v1.1.0) (2026-12-21)
 
 
