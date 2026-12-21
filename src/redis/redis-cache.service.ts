@@ -58,7 +58,7 @@ return 0
  * logged. A read fault is a `warn`: it is indistinguishable from a miss to the
  * caller and the request still succeeds. A write fault is an `error`: nothing
  * downstream notices, the entry silently is not there, and the next identical
- * request pays for another upstream fetch. Keys are `mapx:v3:<sha256>` hashes,
+ * request pays for another upstream fetch. Keys are `mapx:v4:<sha256>` hashes,
  * so naming one in a log leaks nothing about the request behind it. The error's
  * own name is logged too, so a `SyntaxError` from a poisoned entry is
  * distinguishable at a glance from a `ReplyError` out of Redis.

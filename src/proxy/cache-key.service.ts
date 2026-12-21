@@ -376,12 +376,19 @@ export function canonicalize(input: CacheKeyInput): string {
  * parameters were stripped, so a v1 entry may have been fetched with a
  * caller's own key and cached for the whole fleet. Bumping the prefix
  * abandons them rather than relying on an operator remembering to flush.
+ *
+ * It moved from v3 to v4 when the response sweep was narrowed to the secrets
+ * a request carried (CredentialRegistryService.responseSweep). A v3 entry
+ * was masked under the old rule, every secret from four characters up, so it
+ * may read `REDACTED` where another provider's key or a short key matched:
+ * broken for every client, and a mark of where that value is. A hit replays an
+ * entry as it was stored, so only a new prefix stops those from being served.
  * @param canon - The canonical request string.
- * @returns The `mapx:v3:`-prefixed SHA-256 cache key.
+ * @returns The `mapx:v4:`-prefixed SHA-256 cache key.
  */
 export function cacheKeyFromCanon(canon: string): string {
   const hash = createHash('sha256').update(canon).digest('hex')
-  return `mapx:v3:${hash}`
+  return `mapx:v4:${hash}`
 }
 
 @Injectable()

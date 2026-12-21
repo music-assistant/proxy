@@ -133,7 +133,7 @@ describe('cache policy through the proxy', (): void => {
       expect(hit.headers['x-cache']).toBe('HIT')
       expect(hit.headers['cache-control']).toBe(`private, max-age=${DAY}`)
       expect(upstream.calls).toBe(1)
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       const ttl = await redis.ttl(key)
       // Fresh for a day, then kept a week as a stale fallback.
       expect(ttl).toBeGreaterThan(DAY + 7 * DAY - 5)
@@ -147,7 +147,7 @@ describe('cache policy through the proxy', (): void => {
 
       expect(res.headers['x-cache']).toBe('MISS')
       expect(res.headers['cache-control']).toBe('no-store')
-      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
     })
 
     it('keeps a phish.in show list an hour despite its private', async (): Promise<void> => {
@@ -172,7 +172,7 @@ describe('cache policy through the proxy', (): void => {
       expect([first.headers['x-cache'], second.headers['x-cache']]).toEqual(['MISS', 'MISS'])
       expect(second.headers['cache-control']).toBe('no-store')
       expect(upstream.calls).toBe(2)
-      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
     })
   })
 
@@ -231,7 +231,7 @@ describe('cache policy through the proxy', (): void => {
       expect(again.status).toBe(404)
       expect(again.headers['x-cache']).toBe('HIT')
       // A negative entry has no stale window: it expires with its TTL.
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       const ttl = await redis.ttl(key)
       expect(ttl).toBeGreaterThan(0)
       expect(ttl).toBeLessThanOrEqual(60)
@@ -256,13 +256,13 @@ describe('cache policy through the proxy', (): void => {
       // Not the old 200, which the upstream has since replaced.
       expect(res.status).toBe(503)
       expect(res.headers['x-cache']).toBe('MISS')
-      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
     })
 
     it('drops a superseded fallback whose freshUntil was missing', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       await redis.hdel(key, 'freshUntil')
       upstream.answer({ status: 404, body: '{}', headers: { 'cache-control': 'no-store' } })
       await api().get(path)
@@ -271,7 +271,7 @@ describe('cache policy through the proxy', (): void => {
       const res = await api().get(path)
 
       expect(res.status).toBe(503)
-      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
     })
 
     it('answers no-store and drops the fallback when the refresh cannot be written', async (): Promise<void> => {
@@ -392,7 +392,7 @@ describe('cache policy through the proxy', (): void => {
       expect(after.status).toBe(200)
       expect(after.headers['x-cache']).toBe('MISS')
       expect(charged('lrclib')).toBe(before + 1)
-      expect(await redis.keys('mapx:v3:*')).toHaveLength(1)
+      expect(await redis.keys('mapx:v4:*')).toHaveLength(1)
     })
 
     it('answers a credentialed provider cooling down like its upstream 429, with the rounded wait', async (): Promise<void> => {
@@ -463,7 +463,7 @@ describe('cache policy through the proxy', (): void => {
     it('treats an entry without freshUntil (written before v3 fields) as stale', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       await redis.hdel(key, 'freshUntil')
       upstream.answer({ status: 503, body: '{}' })
 
@@ -621,7 +621,7 @@ describe('cache policy through the proxy', (): void => {
     it('sets the hard expiry from the row stale window', async (): Promise<void> => {
       await api().get('/v1/theaudiodb/api/v2/json/search/artist/coldplay').expect(200)
 
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       const ttl = await redis.ttl(key)
 
       // Search rows: fresh a day, kept one more hour as a fallback.
@@ -635,7 +635,7 @@ describe('cache policy through the proxy', (): void => {
       const miss = await api().get('/v1/radioparadise/api/now_playing?chan=0')
 
       expect(miss.headers['cache-control']).toBe('private, max-age=30')
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       // The hard expiry is the freshness itself: nothing is kept to serve stale.
       const ttl = await redis.ttl(key)
       expect(ttl).toBeGreaterThan(25)
@@ -686,7 +686,7 @@ describe('cache policy through the proxy', (): void => {
     it('serves STALE when every flight it joined was led by a refused client', async (): Promise<void> => {
       const path = lrclib()
       await api().get(path).expect(200)
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       const entry = (await app.get(RedisCacheService).get(key)) as CachedEntry
       advance(LRCLIB_TTL + HOUR)
       // Every flight this caller joins is someone else's, and is refused.
@@ -743,7 +743,7 @@ describe('cache policy through the proxy', (): void => {
       expect(miss.headers['cache-control']).toBe(`private, max-age=${DAY}`)
       expect(hit.headers['x-cache']).toBe('HIT')
       expect(hit.text).toBe('{}\n')
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       // Fresh for a day, and nothing kept past that to serve stale.
       const ttl = await redis.ttl(key)
       expect(ttl).toBeGreaterThan(DAY - 5)
@@ -800,7 +800,7 @@ describe('cache policy through the proxy', (): void => {
       expect(res.status).toBe(200)
       expect(res.text).toBe(body)
       expect(res.headers['cache-control']).toBe(`private, max-age=${DAY}`)
-      const [key] = await redis.keys('mapx:v3:*')
+      const [key] = await redis.keys('mapx:v4:*')
       expect(await redis.ttl(key)).toBeLessThanOrEqual(DAY)
     })
 
@@ -811,7 +811,7 @@ describe('cache policy through the proxy', (): void => {
 
       expect(res.status).toBe(429)
       expect(res.text).toBe('{"error":"Upstream request failed"}')
-      expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+      expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
     })
 
     it.each([8, 11, 16])(
@@ -823,7 +823,7 @@ describe('cache policy through the proxy', (): void => {
 
         expect(res.status).toBe(503)
         expect(res.text).toBe('{"error":"Upstream request failed"}')
-        expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+        expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
       },
     )
 
@@ -856,7 +856,7 @@ describe('cache policy through the proxy', (): void => {
         expect(res.status).toBe(502)
         expect(res.text).toBe('{"error":"Upstream request failed"}')
         expect(authFailures()).toBe(before + 1)
-        expect(await redis.keys('mapx:v3:*')).toHaveLength(0)
+        expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
       },
     )
 
@@ -962,7 +962,7 @@ describe('cache policy through the proxy', (): void => {
       async (_label, verdict): Promise<void> => {
         const path = lastfm()
         await api().get(path).expect(200)
-        const [key] = await redis.keys('mapx:v3:*')
+        const [key] = await redis.keys('mapx:v4:*')
         // Another worker stores the entry while this request waits.
         await redis.rename(key, `${key}:held`)
         let released = 0
