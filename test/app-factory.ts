@@ -13,8 +13,14 @@ import {
   buildMemoryBudgetLimiters,
   readBudgetSettings,
 } from '../src/budget/budget-limiters.js'
+import {
+  buildMemoryFleetLimiters,
+  FLEET_LIMITERS,
+  readFleetCapSettings,
+} from '../src/budget/fleet-cap.js'
 import { InMemoryRegistrationsRepository } from '../src/db/in-memory-registrations.repository.js'
 import { REGISTRATIONS_REPOSITORY } from '../src/db/registrations.repository.js'
+import { CoolDownService } from '../src/proxy/cool-down.service.js'
 import type { FetchFn } from '../src/proxy/upstream-client.js'
 import { UPSTREAM_FETCH } from '../src/proxy/upstream-client.js'
 import { buildMemoryPaceLimiters, PACE_LIMITERS } from '../src/proxy/upstream-pacer.js'
@@ -119,6 +125,12 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
           buildMemoryBudgetLimiters(readBudgetSettings(configService)),
         inject: [ConfigService],
       })
+      .overrideProvider(FLEET_LIMITERS)
+      .useFactory({
+        factory: (configService: ConfigService) =>
+          buildMemoryFleetLimiters(readFleetCapSettings(configService)),
+        inject: [ConfigService],
+      })
       .overrideProvider(PACE_LIMITERS)
       .useFactory({ factory: buildMemoryPaceLimiters }),
   ).compile()
@@ -127,9 +139,27 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   // (case-sensitive), not Express's default.
   const app = moduleRef.createNestApplication(createHttpAdapter(), HTTP_APP_OPTIONS)
   await app.init()
+  // Specs call sync() when they need another worker's cool-downs: a tick
+  // racing a spec's reset of the stores could carry a rest into the next test.
+  app.get(CoolDownService).onApplicationShutdown()
   await mintersSettled(app.get(MinterRegistry))
 
   return { app, moduleRef, redis, stateRedis, registrations, storePort }
+}
+
+/**
+ * Ends every provider's cool-down, in the state store and in this app's own
+ * view, so a rest one test started cannot hold back the next.
+ * @param app - The app.
+ * @returns Nothing.
+ */
+export async function clearCoolDowns(app: INestApplication): Promise<void> {
+  const stateRedis: InstanceType<typeof RedisMock> = app.get(STATE_REDIS_CLIENT)
+  const keys = await stateRedis.keys('cooldown:*')
+  if (keys.length > 0) {
+    await stateRedis.del(...keys)
+  }
+  ;(app.get(CoolDownService) as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
 }
 
 /** How long createTestApp waits for the boot-time token exchanges. */

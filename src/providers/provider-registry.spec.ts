@@ -3,6 +3,7 @@ import {
   injectedCredentialNames,
   isPathAllowed,
   isProviderKey,
+  MUSICBRAINZ_MAX_BODY_BYTES,
   PROVIDERS,
   TIDAL_PLAYLIST_PREFIX,
   TIDAL_PLAYLIST_ROW,
@@ -33,6 +34,7 @@ const UNION_KEYS: Record<ProviderKey, true> = {
   qobuz: true,
   spotify: true,
   tidal: true,
+  musicbrainz: true,
 }
 
 describe('PROVIDERS', (): void => {
@@ -79,8 +81,11 @@ describe('PROVIDERS', (): void => {
     // audio files, which the proxy never fetches or stores. RadioBrowser's host
     // also counts clicks per caller address, which the proxy must not relay.
     // TuneIn's host also answers stream URLs and per-user listings.
+    // The MusicBrainz mirror is reached only by paths the aggregate builds,
+    // and its allowlist bounds those to the web service.
     const scoped: Partial<Record<ProviderKey, string[]>> = {
       archive: ['/advancedsearch.php', '/metadata/'],
+      musicbrainz: ['/ws/2/'],
       phishin: ['/api/v2/'],
       radiobrowser: [
         '/json/countrycodes',
@@ -101,6 +106,76 @@ describe('PROVIDERS', (): void => {
       ])
     }
   })
+
+  it('serves MusicBrainz to the aggregate only: anonymous, internal, one fixed row', (): void => {
+    const mirror = PROVIDERS.musicbrainz
+    expect(mirror.baseUrl).toBe('https://musicbrainz-mirror.music-assistant.io')
+    expect(mirror.credentials).toBeUndefined()
+    expect(mirror.internal).toBe(true)
+    expect(mirror.errorTtlSec).toBe(60)
+    expect(mirror.policies).toEqual([
+      {
+        id: 'musicbrainz.default',
+        ttlSec: 7 * 86_400,
+        mode: 'fixed',
+        negativeTtlSec: 86_400,
+        missCost: 1,
+        staleWindowSec: 7 * 86_400,
+      },
+    ])
+    expect(Object.values(PROVIDERS).filter((definition) => definition.internal)).toEqual([mirror])
+  })
+
+  it('rests only anonymous providers on a failure, the mirror among them', (): void => {
+    // A credentialed provider's 403 is about our key: resting on it would let
+    // any caller watch the key's state turn requests away.
+    const resting = Object.values(PROVIDERS).filter((definition) => definition.coolDownOnFailure)
+    for (const definition of resting) {
+      expect([definition.key, definition.credentials]).toEqual([definition.key, undefined])
+    }
+    expect(PROVIDERS.musicbrainz.coolDownOnFailure).toBe(true)
+  })
+
+  it('reads a mirror 200 that is not a JSON object as the mirror failing', (): void => {
+    const read = (body: string): unknown => PROVIDERS.musicbrainz.errorInBody?.(Buffer.from(body))
+    expect(read('{"id":"x"}')).toBeUndefined()
+    expect(read(' {} ')).toBeUndefined()
+    for (const body of ['<html><body>Bad gateway</body></html>', '[]', '"x"', 'null', '']) {
+      expect([body, read(body)]).toEqual([body, 'failed'])
+    }
+  })
+
+  it('does not read a mirror body past the size it reads', (): void => {
+    const tooLarge = Buffer.alloc(MUSICBRAINZ_MAX_BODY_BYTES + 1, '<')
+
+    expect(PROVIDERS.musicbrainz.errorInBody?.(tooLarge)).toBeUndefined()
+    expect(PROVIDERS.musicbrainz.errorInBody?.(tooLarge.subarray(1))).toBe('failed')
+  })
+
+  it("takes the mirror's redirect for an answer only when it is a merged id's", (): void => {
+    const [merged, target] = [
+      'aaaaaaaa-0000-4000-8000-000000000001',
+      'BBBBBBBB-0000-4000-8000-000000000002',
+    ]
+    const mirror = 'https://mirror.example.test/ws/2'
+    const isAnswer = (location: string, body: string): boolean | undefined =>
+      PROVIDERS.musicbrainz.redirectIsAnswer?.(
+        new URL(`${mirror}/recording/${merged}?inc=url-rels&fmt=json`),
+        new URL(location),
+        Buffer.from(body),
+      )
+    const entity = JSON.stringify({ id: target.toLowerCase(), title: 'T' })
+
+    // The mirror writes the query in its own order.
+    expect(isAnswer(`${mirror}/recording/${target}?fmt=json&inc=url-rels`, entity)).toBe(true)
+    expect(isAnswer(`${mirror}/release/${target}?fmt=json`, entity)).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}/`, entity)).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}`, JSON.stringify({ id: merged }))).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}`, JSON.stringify([entity]))).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}`, '<html>Sign in</html>')).toBe(false)
+    const padding = ' '.repeat(MUSICBRAINZ_MAX_BODY_BYTES)
+    expect(isAnswer(`${mirror}/recording/${target}`, entity + padding)).toBe(false)
+  })
 })
 
 describe('isProviderKey', (): void => {
@@ -110,7 +185,7 @@ describe('isProviderKey', (): void => {
   })
 
   it('rejects an unregistered provider', (): void => {
-    expect(isProviderKey('musicbrainz')).toBe(false)
+    expect(isProviderKey('coverartarchive')).toBe(false)
   })
 
   it('rejects prototype-chain properties', (): void => {
@@ -525,7 +600,7 @@ describe('spotify and tidal', (): void => {
     const none = [...windows].filter(([, window]) => window === 0).map(([id]) => id)
     expect(none).toEqual(['radioparadise.live'])
     const others = [...windows].filter(([, window]) => window !== hour && window !== 0)
-    expect(others.length).toBe(29)
+    expect(others.length).toBe(30)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }

@@ -19,6 +19,7 @@ export type ProviderKey =
   | 'qobuz'
   | 'spotify'
   | 'tidal'
+  | 'musicbrainz'
 
 /**
  * How one shared secret is attached to an outbound upstream request.
@@ -112,6 +113,32 @@ export interface ProviderDefinition {
    * position can tell a credential from an id, so only a provider declares one.
    */
   credentialPathPrefixes?: string[]
+  /**
+   * Served only to the proxy's own composed endpoints (the aggregate), never on
+   * `/v1/<provider>/...`, where it answers the shared 404 like an unknown key.
+   */
+  internal?: boolean
+  /**
+   * A 401, a 403, a 5xx or a failed fetch (the proxy's own 502, such as a timeout or a
+   * network error) also starts a cool-down, and without a readable Retry-After
+   * the rest doubles while the failures continue. For an upstream whose 401 or 403
+   * is a firewall refusing the proxy and whose 5xx is an outage. Not for a request
+   * that carries a caller's own text (InternalRequest.callerText). Anonymous
+   * providers only: a credentialed provider's 401 or 403 is about our key.
+   */
+  coolDownOnFailure?: boolean
+  /**
+   * For an upstream that answers a moved item with a redirect that already
+   * carries the item it moved to (MusicBrainz for a merged id). A redirect
+   * within the upstream's own origin is then never followed: when this returns
+   * true its body is the answer, as a `200`, so the move costs no second
+   * request; otherwise the redirect is refused.
+   * @param from - The URL that was requested.
+   * @param target - The URL the redirect names.
+   * @param body - The redirect's own body.
+   * @returns True when the redirect is such a move and the body is its item.
+   */
+  redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
 }
 
 /**

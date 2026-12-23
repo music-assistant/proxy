@@ -7,8 +7,11 @@ import { ProviderConfigService } from '../config/provider-config.js'
 import { ProxyController } from './proxy.controller.js'
 import { ProxyService } from './proxy.service.js'
 import { CacheKeyService } from './cache-key.service.js'
+import { CoolDownService } from './cool-down.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
+import { AggregateController } from '../aggregate/aggregate.controller.js'
+import { AggregateService } from '../aggregate/aggregate.service.js'
 import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
 
 @Module({
@@ -16,10 +19,14 @@ import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
   // explicitly so the proxy never depends on some other module having pulled
   // them in first.
   imports: [RedisModule, CredentialsModule, BudgetModule, MintingModule],
-  controllers: [ProxyController],
+  // The aggregate first: its route must be matched before the catch-all
+  // `:provider/*path`, and routes are matched in the order they are registered.
+  controllers: [AggregateController, ProxyController],
   providers: [
     ProxyService,
+    AggregateService,
     CacheKeyService,
+    CoolDownService,
     SingleFlightService,
     UpstreamClient,
     UpstreamPacer,

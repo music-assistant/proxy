@@ -1,6 +1,9 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { scrubText } from '../credentials/redaction.js'
-import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
+import {
+  DownloadCapacityException,
+  UpstreamException,
+} from '../shared/exceptions/app.exceptions.js'
 import { errorClass } from '../shared/limiter-errors.js'
 import { redactUrlForLog } from './log-url.js'
 import { UpstreamResponse } from './proxy.models.js'
@@ -46,6 +49,9 @@ export class UpstreamClient {
    * ones at once can exhaust memory.
    *
    * Redirects are followed here rather than by fetch (see followRedirects).
+   * With redirectIsAnswer, a redirect within the upstream's own origin is never
+   * followed: it is returned as a 200 with the redirect's own body when that
+   * says the body is the answer, and refused otherwise.
    *
    * Only `safeUrl` (never the real, possibly secret-bearing `url`) appears in
    * exceptions, and in warnings only with its ids and query values removed. It
@@ -57,7 +63,8 @@ export class UpstreamClient {
    * and limits.
    * @returns The upstream status, lower-cased headers, body buffer and tooLarge flag.
    * @throws UpstreamException on network failure, timeout, a refused redirect
-   * or an oversized body.
+   * or an oversized body; DownloadCapacityException when the downloads in
+   * progress are what dropped the body.
    */
   async fetch(input: {
     /** The provider key, named in the warnings. */
@@ -75,6 +82,8 @@ export class UpstreamClient {
     maxDownloadingBytes?: number
     /** How many redirects to follow; MAX_REDIRECTS when absent. */
     maxRedirects?: number
+    /** Whether a redirect within the upstream's origin already is the answer. */
+    redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
   }): Promise<UpstreamResponse> {
     const safeUrl = input.safeUrl
     const controller = new AbortController()
@@ -82,7 +91,7 @@ export class UpstreamClient {
     const held = { bytes: 0 }
 
     try {
-      const { res, crossOrigin } = await this.followRedirects(input, controller.signal)
+      const { res, crossOrigin, unfollowed } = await this.followRedirects(input, controller.signal)
 
       const headers: Record<string, string> = {}
       res.headers.forEach((value, name) => {
@@ -90,9 +99,18 @@ export class UpstreamClient {
       })
 
       const body = await this.readBody(res, input, held)
+      if (unfollowed !== undefined) {
+        if (input.redirectIsAnswer?.(new URL(input.url), unfollowed, body) !== true) {
+          const refusal = 'it does not carry its answer'
+          this.warnOncePerMinute(input.provider, 'redirect refused', safeUrl, refusal)
+          throw new UpstreamException(safeUrl, undefined, `Upstream redirect refused: ${refusal}`)
+        }
+        delete headers.location
+      }
       const tooLarge = body.length > input.maxBytes
+      const status = unfollowed === undefined ? res.status : 200
 
-      return { status: res.status, headers, body, tooLarge, crossOrigin }
+      return { status, headers, body, tooLarge, crossOrigin }
     } catch (error) {
       if (error instanceof UpstreamException) {
         throw error
@@ -127,8 +145,11 @@ export class UpstreamClient {
    * @param input.headers - The outbound headers.
    * @param input.credentialHeaders - Header names carrying an injected credential.
    * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
+   * @param input.redirectIsAnswer - When given, a redirect within the original
+   * origin is returned, not followed.
    * @param signal - Aborts the whole chain at the request's deadline.
-   * @returns The final response, and whether it came from another origin.
+   * @returns The final response, whether it came from another origin, and the
+   * target of a redirect that was returned instead of followed.
    * @throws UpstreamException for a refused redirect or too many of them.
    */
   private async followRedirects(
@@ -140,9 +161,10 @@ export class UpstreamClient {
       headers: Record<string, string>
       credentialHeaders?: readonly string[]
       maxRedirects?: number
+      redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
     },
     signal: AbortSignal,
-  ): Promise<{ res: Response; crossOrigin: boolean }> {
+  ): Promise<{ res: Response; crossOrigin: boolean; unfollowed?: URL }> {
     const original = new URL(input.url)
     let url = input.url
     let headers = input.headers
@@ -159,7 +181,14 @@ export class UpstreamClient {
       if (target === undefined) {
         return { res, crossOrigin }
       }
-      // The redirect's own body is never used; release the connection.
+      if (
+        input.redirectIsAnswer !== undefined &&
+        !crossOrigin &&
+        target.origin === original.origin
+      ) {
+        return { res, crossOrigin, unfollowed: target }
+      }
+      // The redirect's own body is not used; release the connection.
       await res.body?.cancel()
 
       // Reasons are fixed text: the target itself may carry anything.
@@ -249,7 +278,7 @@ export class UpstreamClient {
           safeUrl,
           `downloads in progress exceeded MAX_DOWNLOADING_BYTES (${maxDownloading})`,
         )
-        throw new UpstreamException(
+        throw new DownloadCapacityException(
           safeUrl,
           undefined,
           'Downloads in progress exceeded the memory limit',

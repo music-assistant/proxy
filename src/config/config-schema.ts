@@ -226,6 +226,34 @@ export class EnvironmentVariables {
   @Matches(POSITIVE_INTEGER, { message: 'BUDGET_BLOCK_SECONDS must be a positive integer' })
   BUDGET_BLOCK_SECONDS: string = '600'
 
+  // The aggregate (GET /v1/aggregate/{kind}): the most miss cost one answer may
+  // spend before the ramp, and how long after arrival it answers with what it has.
+  @Matches(POSITIVE_INTEGER, { message: 'AGGREGATE_MAX_POINTS must be a positive integer' })
+  AGGREGATE_MAX_POINTS: string = '12'
+
+  @Matches(POSITIVE_INTEGER, { message: 'AGGREGATE_DEADLINE_MS must be a positive integer' })
+  AGGREGATE_DEADLINE_MS: string = '5000'
+
+  // The MusicBrainz mirror the aggregate reads. Unset: the OHF mirror.
+  @WhenSet('MUSICBRAINZ_BASE_URL')
+  @IsUrl(
+    { protocols: ['http', 'https'], require_protocol: true, require_tld: false },
+    { message: 'MUSICBRAINZ_BASE_URL must be an http:// or https:// URL' },
+  )
+  MUSICBRAINZ_BASE_URL?: string
+
+  // Fleet cap on MusicBrainz misses: per minute for the whole deployment, and
+  // the share of it background lookups (priority=low) may take.
+  @Matches(POSITIVE_INTEGER, {
+    message: 'MUSICBRAINZ_FLEET_MISSES_PER_MINUTE must be a positive integer',
+  })
+  MUSICBRAINZ_FLEET_MISSES_PER_MINUTE: string = '100'
+
+  @Matches(POSITIVE_INTEGER, {
+    message: 'MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE must be a positive integer',
+  })
+  MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE: string = '70'
+
   // End of the rollout window: a key registered before it gets the full budget
   // at once instead of the new-key ramp. Unset keeps the ramp for every key.
   @WhenSet('BUDGET_RAMP_EXEMPT_UNTIL')
@@ -482,4 +510,10 @@ export class EnvironmentVariables {
   @IsOptional()
   @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_TIDAL must be whole seconds, at most 8 digits' })
   TTL_FLOOR_TIDAL?: string
+
+  @IsOptional()
+  @Matches(TTL_SECONDS, {
+    message: 'TTL_FLOOR_MUSICBRAINZ must be whole seconds, at most 8 digits',
+  })
+  TTL_FLOOR_MUSICBRAINZ?: string
 }

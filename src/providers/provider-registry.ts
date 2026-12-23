@@ -68,6 +68,71 @@ function lastfmErrorInBody(body: Buffer): BodyError | undefined {
   return LASTFM_CREDENTIAL.has(code) ? 'credential' : 'failed'
 }
 
+/**
+ * The largest MusicBrainz mirror body that is read: the size the cache keeps
+ * by default. The mirror's few largest answers are past it (a 3,000-track box
+ * set whose artists carry their aliases is 24 MiB) and would hold up a worker
+ * each time they are parsed.
+ */
+export const MUSICBRAINZ_MAX_BODY_BYTES = 10 * 1024 * 1024
+
+/**
+ * Reads a MusicBrainz mirror body. Each of its answers is a JSON object, so a
+ * `200` with anything else (an HTML page from a proxy in front of it, a JSON
+ * array) is the mirror failing, not data to keep for a week. A body past
+ * MUSICBRAINZ_MAX_BODY_BYTES is not read: it is one of the mirror's largest
+ * answers, which the aggregate leaves out, not a failure.
+ * @param body - The response body.
+ * @returns `failed` for a body that is not a JSON object, undefined for one
+ * that is and for a body too large to read.
+ */
+function musicbrainzErrorInBody(body: Buffer): BodyError | undefined {
+  if (body.length > MUSICBRAINZ_MAX_BODY_BYTES) {
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.toString('utf8'))
+  } catch {
+    return 'failed'
+  }
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? undefined
+    : 'failed'
+}
+
+/** A MusicBrainz id. */
+const MUSICBRAINZ_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Whether a redirect of the MusicBrainz mirror is its answer to a merged id:
+ * the same lookup under the id it was merged into, with that entity as its body.
+ * @param from - The URL that was requested.
+ * @param target - The URL the redirect names.
+ * @param body - The redirect's own body.
+ * @returns True for a merged id's redirect; false for any other redirect and
+ * for a body too large to read.
+ */
+function musicbrainzRedirectIsAnswer(from: URL, target: URL, body: Buffer): boolean {
+  const idAt = target.pathname.lastIndexOf('/') + 1
+  const id = target.pathname.slice(idAt)
+  const lookup = from.pathname.slice(0, from.pathname.lastIndexOf('/') + 1)
+  if (!MUSICBRAINZ_ID.test(id) || lookup !== target.pathname.slice(0, idAt)) {
+    return false
+  }
+  if (body.length > MUSICBRAINZ_MAX_BODY_BYTES) {
+    return false
+  }
+  try {
+    const entity: unknown = JSON.parse(body.toString('utf8'))
+    const entityId =
+      typeof entity === 'object' && entity !== null && 'id' in entity ? entity.id : ''
+    return typeof entityId === 'string' && entityId.toLowerCase() === id.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
 /** A Spotify search for a recording or release code, which names one item for good. */
 const SPOTIFY_CODE_QUERY = /\b(?:isrc|upc):/i
 
@@ -118,6 +183,9 @@ export const TIDAL_PLAYLIST_ROW: PolicyRow = {
   missCost: 2,
   staleWindowSec: HOUR,
 }
+
+/** The OHF MusicBrainz mirror, unless MUSICBRAINZ_BASE_URL names another. */
+export const MUSICBRAINZ_DEFAULT_BASE_URL = 'https://musicbrainz-mirror.music-assistant.io'
 
 /**
  * Static registry of supported upstream providers.
@@ -646,6 +714,33 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
       '/v2/searchResults',
       '/v2/searchSuggestions',
     ],
+  },
+  musicbrainz: {
+    key: 'musicbrainz',
+    // The OHF mirror; MUSICBRAINZ_BASE_URL points a deployment elsewhere.
+    baseUrl: MUSICBRAINZ_DEFAULT_BASE_URL,
+    // One row: ids are stable, an editor's change should reach the fleet within
+    // a week, and an unknown URL, ISRC or id is asked again the next day.
+    policies: [
+      {
+        id: 'musicbrainz.default',
+        ttlSec: 7 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: DAY,
+        missCost: 1,
+        staleWindowSec: 7 * DAY,
+      },
+    ],
+    errorTtlSec: 60,
+    allowedPathPrefixes: ['/ws/2/'],
+    // Only the aggregate reaches the mirror: a public route would cache Music
+    // Assistant's name searches, whose queries hold library names, fleet-wide.
+    internal: true,
+    // The mirror's 401 or 403 is the firewall in front of it refusing the proxy.
+    coolDownOnFailure: true,
+    // A merged id is answered with a 301 that carries the entity it went into.
+    redirectIsAnswer: musicbrainzRedirectIsAnswer,
+    errorInBody: musicbrainzErrorInBody,
   },
 }
 

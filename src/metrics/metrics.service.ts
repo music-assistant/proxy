@@ -12,6 +12,7 @@ interface ProviderCounters {
   pathRejected: number
   bypassRefused: number
   coolDownRefused: number
+  coolDownStarted: number
   upstreamAuthFailure: number
   secretEcho: number
   budgetPointsCharged: number
@@ -21,6 +22,12 @@ interface ProviderCounters {
 }
 
 type CounterName = keyof ProviderCounters
+
+/** Whether a fleet-capped miss was background work (`priority=low`) or a user's. */
+export type FleetClass = 'background' | 'interactive'
+
+/** How one piece of an aggregate was answered; `deferred` pieces are left out of it. */
+export type AggregatePieceResult = 'hit' | 'miss' | 'stale' | 'deferred'
 
 /**
  * In-memory per-provider counters for proxy observability.
@@ -37,6 +44,18 @@ export class MetricsService {
   private readonly authGauges = new Map<string, () => number>()
   private readonly credentialGauges = new Map<string, () => number | null>()
   private readonly budgetCounters = { insurance: 0, unavailable: 0 }
+  private readonly fleetCounters = { unavailable: 0 }
+  /** Fleet cap refusals by provider, then by class (background or interactive). */
+  private readonly fleetRefusals = new Map<string, Record<FleetClass, number>>()
+  /** Aggregates answered, by kind, complete or not. */
+  private readonly aggregates = new Map<string, { complete: number; incomplete: number }>()
+  /** Pieces of aggregates, by how each was answered. */
+  private readonly aggregatePieces: Record<AggregatePieceResult, number> = {
+    hit: 0,
+    miss: 0,
+    stale: 0,
+    deferred: 0,
+  }
   private readonly minterCounters = new Map<
     string,
     { minterRefreshOk: number; minterRefreshFailed: number }
@@ -71,6 +90,7 @@ export class MetricsService {
       pathRejected: 0,
       bypassRefused: 0,
       coolDownRefused: 0,
+      coolDownStarted: 0,
       upstreamAuthFailure: 0,
       secretEcho: 0,
       budgetPointsCharged: 0,
@@ -118,7 +138,8 @@ export class MetricsService {
   }
 
   /**
-   * Records an upstream error (429 or 5xx).
+   * Records an upstream error: a 429, a 5xx, a failed fetch, or the 401 or 403 of
+   * a provider that rests on failures.
    * @param provider - The provider key.
    */
   upstreamError(provider: string): void {
@@ -173,6 +194,15 @@ export class MetricsService {
    */
   coolDownRefused(provider: string): void {
     this.bump(provider, 'coolDownRefused')
+  }
+
+  /**
+   * Records a cool-down started for a provider, on the worker that started it:
+   * the other workers keep to it without counting it again.
+   * @param provider - The provider key.
+   */
+  coolDownStarted(provider: string): void {
+    this.bump(provider, 'coolDownStarted')
   }
 
   /**
@@ -234,6 +264,44 @@ export class MetricsService {
    */
   budgetUnavailable(): void {
     this.budgetCounters.unavailable += 1
+  }
+
+  /**
+   * Records a miss refused because the state store gave the fleet cap no
+   * verdict.
+   */
+  fleetUnavailable(): void {
+    this.fleetCounters.unavailable += 1
+  }
+
+  /**
+   * Records a miss the fleet cap refused, including during an upstream cool-down.
+   * @param provider - The provider key.
+   * @param fleetClass - Whether the miss was background work or a user's.
+   */
+  fleetRefused(provider: string, fleetClass: FleetClass): void {
+    const counters = this.fleetRefusals.get(provider) ?? { background: 0, interactive: 0 }
+    counters[fleetClass] += 1
+    this.fleetRefusals.set(provider, counters)
+  }
+
+  /**
+   * Records an aggregate answered.
+   * @param kind - artist, album or track (bounded: the route refuses any other).
+   * @param complete - Whether every piece its plan needed was answered.
+   */
+  aggregate(kind: string, complete: boolean): void {
+    const counters = this.aggregates.get(kind) ?? { complete: 0, incomplete: 0 }
+    counters[complete ? 'complete' : 'incomplete'] += 1
+    this.aggregates.set(kind, counters)
+  }
+
+  /**
+   * Records how one piece of an aggregate was answered.
+   * @param result - hit, miss, stale or deferred.
+   */
+  aggregatePiece(result: AggregatePieceResult): void {
+    this.aggregatePieces[result] += 1
   }
 
   /**
@@ -307,8 +375,8 @@ export class MetricsService {
   /**
    * Aggregates all counters for the metrics endpoint.
    * @returns A JSON snapshot of per-provider counters plus aggregated totals, and the
-   *   auth counters and gauges, the budget counters, the minter counters and the
-   *   credential gauges.
+   *   auth counters and gauges, the budget and fleet cap counters, the aggregate
+   *   counters, the minter counters and the credential gauges.
    */
   snapshot(): Record<string, unknown> {
     const totals = this.empty()
@@ -339,6 +407,28 @@ export class MetricsService {
       credentials[name] = read()
     }
 
-    return { totals, providers, auth, budget: { ...this.budgetCounters }, minters, credentials }
+    const refused: Record<string, Record<FleetClass, number>> = {}
+    for (const [provider, counters] of this.fleetRefusals) {
+      refused[provider] = { ...counters }
+    }
+    const fleet = { ...this.fleetCounters, refused }
+
+    const aggregate = {
+      total: Object.fromEntries(
+        [...this.aggregates].map(([kind, counters]) => [kind, { ...counters }]),
+      ),
+      pieces: { ...this.aggregatePieces },
+    }
+
+    return {
+      totals,
+      providers,
+      auth,
+      budget: { ...this.budgetCounters },
+      fleet,
+      aggregate,
+      minters,
+      credentials,
+    }
   }
 }

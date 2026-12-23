@@ -1,5 +1,5 @@
 import request from 'supertest'
-import { createTestApp, type TestApp } from '../test/app-factory.js'
+import { clearCoolDowns, createTestApp, type TestApp } from '../test/app-factory.js'
 import {
   bearer,
   mintAssertion,
@@ -9,6 +9,8 @@ import {
   tokenForm,
 } from '../test/auth-helper.js'
 import { setupTestEnv } from '../test/setup-env.js'
+import { MetricsService } from './metrics/metrics.service.js'
+import { CoolDownService } from './proxy/cool-down.service.js'
 import type { FetchFn } from './proxy/upstream-client.js'
 
 setupTestEnv()
@@ -23,8 +25,12 @@ describe('two workers sharing the stores', (): void => {
   let a: TestApp
   let b: TestApp
   let upstreamCalls = 0
-  const upstream: FetchFn = async (): Promise<Response> => {
+  const upstream: FetchFn = async (input): Promise<Response> => {
     upstreamCalls += 1
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url.includes('rate-limited')) {
+      return new Response('{}', { status: 429, headers: { 'retry-after': '60' } })
+    }
     return new Response(JSON.stringify({ served: upstreamCalls }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -41,6 +47,12 @@ describe('two workers sharing the stores', (): void => {
   afterAll(async (): Promise<void> => {
     await a?.app.close()
     await b?.app.close()
+  })
+
+  beforeEach(async (): Promise<void> => {
+    // A cool-down outlives a test; start each one without.
+    await clearCoolDowns(a.app)
+    await clearCoolDowns(b.app)
   })
 
   const server = (worker: TestApp): Parameters<typeof request>[0] =>
@@ -115,6 +127,37 @@ describe('two workers sharing the stores', (): void => {
     expect(second.headers['x-cache']).toBe('HIT')
     expect(second.body).toEqual(first.body)
     expect(upstreamCalls).toBe(before + 1)
+  })
+
+  it('rest a provider on both after one was rate-limited, once the other has synced', async (): Promise<void> => {
+    const calls = upstreamCalls
+    // Worker b's counters for the provider.
+    const counters = (): { charged: number; refused: number } => {
+      const lrclib = (
+        b.app.get(MetricsService).snapshot() as {
+          providers: Record<
+            string,
+            { budgetPointsCharged: number; coolDownRefused: number } | undefined
+          >
+        }
+      ).providers.lrclib
+      return { charged: lrclib?.budgetPointsCharged ?? 0, refused: lrclib?.coolDownRefused ?? 0 }
+    }
+    const coolDown = b.app.get(CoolDownService)
+
+    await get(a, '/v1/lrclib/api/get?track=rate-limited').expect(429)
+    const restingBeforeSync = coolDown.until('lrclib')
+    const before = counters()
+    await coolDown.sync()
+    const res = await get(b, '/v1/lrclib/api/get?track=after-sync')
+
+    expect(restingBeforeSync).toBe(0)
+    // The cool-down's own 429: nothing asked, nothing charged.
+    expect(res.status).toBe(429)
+    expect(res.headers['x-cache']).toBe('MISS')
+    expect(Number(res.headers['retry-after'])).toBeGreaterThan(0)
+    expect(upstreamCalls).toBe(calls + 1)
+    expect(counters()).toEqual({ charged: before.charged, refused: before.refused + 1 })
   })
 
   it('answer a replayed registration with what the other worker stored', async (): Promise<void> => {

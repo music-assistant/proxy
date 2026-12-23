@@ -29,8 +29,19 @@ port):
     through because no limiter gave a verdict at all; both should stay at 0,
     log: `Budget limiter unavailable (<error class>); miss not charged`,
     `Address limiter unavailable (<error class>); request not limited`)
+  - `fleet.refused.musicbrainz.background` / `.interactive` (mirror misses the
+    fleet cap refused; those a cool-down kept back are
+    `providers.musicbrainz.coolDownRefused`) and `fleet.unavailable` (refused
+    because the state Valkey gave no verdict); see "MusicBrainz fleet cap"
+  - `aggregate.total.<kind>.complete` / `.incomplete` and
+    `aggregate.pieces.hit|miss|stale|deferred`
   - `minters.<name>.minterRefreshOk` / `minterRefreshFailed`
   - `credentials.appleMusicTokenDaysToExpiry`
+  - `providers.<name>.coolDownStarted` (rests started after that provider
+    answered `429`, or for `musicbrainz` also `401`, `403`, a `5xx` or a failed
+    fetch; each counted once, by the worker that started it; log:
+    `COOL   <provider> rests <n>s on every worker (upstream <status>)` or
+    `(failed fetch)`, and `on this worker` while the state Valkey is down)
   - per-provider counters under `providers.<name>`, summed under `totals`
 - Logs. Messages quoted below are the exact text the app writes. A production
   worker (`NODE_ENV=production`) writes `error`, `warn` and `log` lines as
@@ -56,8 +67,11 @@ port):
     provider)`, where `<failure>` is `timeout` or an error class with its
     system code, such as `TypeError (ECONNREFUSED)`; or `Upstream redirect
     refused`, `Upstream body too large` or `Upstream body dropped` in the same
-    shape. Each is logged at most once a minute per provider;
-    `/metrics` `providers.<name>.upstreamError` counts every failure.
+    shape. For `musicbrainz`, `Upstream redirect refused ...: it does not
+    carry its answer` is a redirect of the mirror that is not a merged id's:
+    something in front of the mirror sends the proxy elsewhere. Each is logged
+    at most once a minute per provider; `/metrics`
+    `providers.<name>.upstreamError` counts every failure.
 
 Commands below never put a password on the command line, where `ps` and the
 shell history would keep it: `valkey-cli --askpass` prompts for it, and
@@ -439,9 +453,12 @@ does not hold Apple's key). It only reads `exp`.
 ## State Valkey outage
 
 The state Valkey (`STATE_REDIS_URL`, `noeviction`, AOF on) holds the budget
-counters, the per-address `/register` and `/token` limits, assertion `jti`
-replay keys, the revoked-set mirror, the `last_seen_at` counts and the outage
-registration queue. It is separate from the cache Valkey (`REDIS_URL`).
+counters, the per-address `/register` and `/token` limits, the Last.fm pace
+window (`pace:lastfm`), the MusicBrainz fleet cap windows (`fleet:musicbrainz:*`),
+the provider cool-downs (`cooldown:<provider>`), the aggregate refresh marks
+(`aggrefresh:*`), assertion `jti` replay keys, the revoked-set mirror, the
+`last_seen_at` counts and the outage registration queue. It is separate from
+the cache Valkey (`REDIS_URL`).
 
 ### What happens
 
@@ -460,6 +477,21 @@ registration queue. It is separate from the cache Valkey (`REDIS_URL`).
   with `Retry-After: 1`. Logged as `Upstream pacing unavailable (...); request
   refused`, counted as `paceRefused` for `lastfm` in `/metrics`. Hits are
   unaffected.
+- **MusicBrainz mirror misses** are refused, because the fleet cap
+  (`fleet:musicbrainz:*`) is counted only in the state Valkey and workers
+  counting on their own could together go over what the mirror allows. The
+  aggregate answers from the cache (fresh or stale); a piece it holds no copy
+  of is left out (`complete: false`, uncharged). Logged as `Fleet cap
+  unavailable (<error class>); miss refused`, counted as `fleet.unavailable`.
+  Nothing is counted during the outage, so afterwards the cap goes on from what
+  the shared windows hold.
+- **Provider cool-downs** are kept by each worker on its own, without
+  backoff: a `429` (or a failure of the mirror) rests that provider only on
+  the worker that got it
+  (`COOL   <provider> rests <n>s on this worker (upstream 429)`), and the
+  other workers keep asking it until they get one of their own.
+- **`refresh=1` aggregates** are answered as normal requests: the
+  once-an-hour mark cannot be set.
 - **Assertion replay check** is skipped while the store is unreachable
   (`Assertion replay check skipped: state store unavailable (...)`, once per
   worker). An assertion lives at most five minutes, so the exposure is small.
@@ -479,6 +511,78 @@ registration queue.
 - Heartbeat `stateRedis: down`; `budget.insurance` climbing.
 - Nothing to replay when it returns. The limiters resume from what the store
   held; with AOF the store keeps its data across a restart.
+
+---
+
+## MusicBrainz fleet cap
+
+The aggregate (`GET /v1/aggregate/{kind}`) is the only way to the MusicBrainz
+mirror, and every one of its misses leaves from the proxy's address, which the
+mirror rate-limits like a single client. The fleet cap keeps the whole
+deployment below that:
+
+- `MUSICBRAINZ_FLEET_MISSES_PER_MINUTE` (default 100): mirror misses per
+  minute, all workers and nodes together (fixed 60-second windows on the state
+  Valkey, starting on the minute, `fleet:musicbrainz:<minute>`).
+- `MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE` (default 70): how many of them
+  background lookups (`priority=low`, Music Assistant's link runs) may take
+  (`fleet:musicbrainz:background:<minute>`). The rest stays free for a user who is
+  waiting.
+- `AGGREGATE_MAX_POINTS` (12) and `AGGREGATE_DEADLINE_MS` (5000) bound one
+  aggregate; leave them unless the contract with Music Assistant changes.
+- `MUSICBRAINZ_BASE_URL`: the mirror, when it is not the OHF one.
+
+The defaults sit below the mirror's 120 requests a minute per address. When
+the mirror's allowance for the proxy's address is raised, raise the cap with
+it, keeping about a third of headroom (an allowance of 1,800 a minute carries a
+cap of 1,200), and keep the background share well below the cap. Restart the
+workers one at a time to apply it.
+
+The windows are fixed, so around a minute boundary up to twice the cap can
+leave within seconds (the end of one window and the start of the next). The
+mirror answers what is over its allowance with `429`, and the proxy cools down.
+If that happens often while the mirror still limits the proxy's address, set
+the cap to 60 and the background share to 42, so that two windows together
+stay within 120.
+
+### What you will see
+
+- A refused miss costs nobody anything: the aggregate answers with the cached
+  or stale copy, or leaves the piece out (`complete: false`), and Music
+  Assistant asks the mirror itself from its own address. A cap set too low
+  costs speed, never correctness.
+- `fleet.refused.musicbrainz.background` climbing is expected while many
+  installs link new libraries. `.interactive` climbing means users wait on
+  the mirror: raise the cap, or lower the background share.
+- When the mirror answers `429`, `401`, `403` or a `5xx`, answers `200` with a
+  body that is not a JSON object, or does not answer at all
+  (a timeout or a network error), every worker rests it and sends it nothing
+  meanwhile: aggregates answer from the cache or come back `complete: false`,
+  and nobody is charged for the pieces left out
+  (`providers.musicbrainz.coolDownRefused`). Each rest is logged once:
+  `COOL   musicbrainz rests <n>s on every worker (upstream <status>)`, or
+  `(failed fetch)`; a `200` that is not a JSON object is logged as `503`, here
+  and in the warning below. A rest lasts the mirror's `Retry-After`, or 10 s, doubling
+  up to 5 minutes while the failures continue, and starts again at 10 s after
+  a quiet minute. Rests end by themselves; there is no way to end one early.
+  A URL lookup (`ws/2/url`) rests the mirror only with a `429`: it carries a
+  caller's own text, which the firewall may block on its own, so its other
+  failures start no rest: they defer that piece, which leaves the rest of
+  that aggregate to the cache as any deferral does, and show only in a
+  warning: a status in the `MIRROR` warning below, a timeout or a network error in
+  `Upstream fetch failed for musicbrainz <url>: <what failed> (logged at most once a minute per provider)`.
+- Repeated `429`s mean the cap is above what the mirror allows: lower it.
+- Any other status from the mirror than `200`, `400`, `404` or a `429` (a
+  `401` or `403`, a `5xx`; the `301` of a merged id counts as the `200` it is
+  taken for) is also logged by each worker, at most once a
+  minute per status:
+  `MIRROR musicbrainz GET ws/2/<entity> <- <status>: the mirror refused or failed an aggregate's request (logged at most once a minute per status)`
+  (warning). A `401` or `403` means the mirror, or the firewall in front of
+  it, blocks the proxy: allow the proxy's address or User-Agent
+  (`PROXY_USER_AGENT`) there. Meanwhile aggregates answer from the cache or
+  come back `complete: false`.
+- `fleet.unavailable` climbing: the state Valkey is unreachable, and every
+  mirror miss is refused until it is back (see "State Valkey outage").
 
 ---
 

@@ -114,6 +114,17 @@ export class BudgetService {
   }
 
   /**
+   * Whether this worker remembers refusing the client, without asking the
+   * state store.
+   * @param client - The caller.
+   * @returns True while a refusal this worker gave the client lasts.
+   */
+  refuses(client: ProxyClient): boolean {
+    const refusedUntil = this.refusedUntil.get(client.clientId)
+    return refusedUntil !== undefined && refusedUntil > this.now()
+  }
+
+  /**
    * Refuses a client this worker already knows to be over its budget, without
    * charging it or asking the state store.
    * @param client - The caller, as the proxy token identified it.
