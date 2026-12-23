@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2](https://github.com/music-assistant/proxy/compare/v1.2.1...v1.2.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **musicbrainz:** keep a merged id from resting the mirror for everyone ([#230](https://github.com/music-assistant/proxy/issues/230)) ([b8b28d8](https://github.com/music-assistant/proxy/commit/b8b28d86a3b09937f55a2b3a8121553edbdc2dd6))
+
 ## [1.2.1](https://github.com/music-assistant/proxy/compare/v1.2.0...v1.2.1) (2026-12-23)
 
 
