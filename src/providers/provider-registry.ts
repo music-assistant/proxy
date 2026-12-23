@@ -706,6 +706,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     internal: true,
     // The mirror's 401 or 403 is the firewall in front of it refusing the proxy.
     coolDownOnFailure: true,
+    // A merged id is answered with a 301 that carries the entity it went into.
+    redirectBodyIsAnswer: true,
     errorInBody: musicbrainzErrorInBody,
   },
 }

@@ -374,6 +374,54 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(res.body.musicbrainz).toMatchObject({ id: target, via: 'mbid' })
     })
 
+    it("takes the mirror's redirect of a merged id as the answer, without following it", async (): Promise<void> => {
+      const merged = mbid(176)
+      const target = mbid(177)
+      mirror.answer({
+        [recordingRequest(merged).key]: {
+          status: 301,
+          headers: { location: `/ws/2/recording/${target}?fmt=json` },
+          body: { id: target, title: 'T' },
+        },
+      })
+
+      const res = await get(`/v1/aggregate/track?mbid=${merged}`)
+      const again = await get(`/v1/aggregate/track?mbid=${merged}`)
+
+      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id: target, via: 'mbid' } })
+      expect(res.body.musicbrainz.responses[recordingRequest(merged).key]).toEqual(
+        ok({ id: target, title: 'T' }),
+      )
+      expect(again.body).toMatchObject({ complete: true, musicbrainz: { id: target } })
+      // Asked once and stored; the entity it went into was never requested.
+      expect(mirror.seen).toHaveLength(1)
+      expect(mirror.unexpected).toEqual([])
+      expect(coolDown.until('musicbrainz')).toBe(0)
+    })
+
+    it.each([
+      ['within the mirror that carries no entity', '/login'],
+      ['to another host', 'https://elsewhere.example/ws/2/recording/x'],
+    ])('defers the piece and rests the mirror for a redirect %s', async (_label, location) => {
+      const id = mbid(178)
+      mirror.answer({
+        [recordingRequest(id).key]: {
+          status: 302,
+          headers: { location },
+          body: '<html>Sign in</html>',
+        },
+      })
+
+      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+
+      expect(res.body).toMatchObject({
+        complete: false,
+        musicbrainz: { id: null, responses: {} },
+      })
+      expect(mirror.seen).toHaveLength(1)
+      expect(coolDown.until('musicbrainz')).toBeGreaterThan(clock)
+    })
+
     it("ranks a barcode's releases as Music Assistant does and fetches the first two", async (): Promise<void> => {
       const barcode = '00602547924094'
       const [cd, digital, bootleg] = [mbid(10), mbid(11), mbid(12)]

@@ -127,6 +127,13 @@ export interface ProviderDefinition {
    * providers only: a credentialed provider's 401 or 403 is about our key.
    */
   coolDownOnFailure?: boolean
+  /**
+   * The upstream answers a moved item with a redirect that already carries the
+   * item it moved to (MusicBrainz for a merged id). A redirect within the
+   * upstream's own origin is then not followed: its body is the answer, as a
+   * `200`, so the move costs no second request.
+   */
+  redirectBodyIsAnswer?: boolean
 }
 
 /**

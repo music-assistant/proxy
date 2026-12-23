@@ -49,6 +49,8 @@ export class UpstreamClient {
    * ones at once can exhaust memory.
    *
    * Redirects are followed here rather than by fetch (see followRedirects).
+   * With redirectBodyIsAnswer, a redirect within the upstream's own origin is
+   * not followed: it is returned as a 200 with the redirect's own body.
    *
    * Only `safeUrl` (never the real, possibly secret-bearing `url`) appears in
    * exceptions, and in warnings only with its ids and query values removed. It
@@ -79,6 +81,8 @@ export class UpstreamClient {
     maxDownloadingBytes?: number
     /** How many redirects to follow; MAX_REDIRECTS when absent. */
     maxRedirects?: number
+    /** The upstream's redirect within its own origin already carries the answer. */
+    redirectBodyIsAnswer?: boolean
   }): Promise<UpstreamResponse> {
     const safeUrl = input.safeUrl
     const controller = new AbortController()
@@ -86,17 +90,20 @@ export class UpstreamClient {
     const held = { bytes: 0 }
 
     try {
-      const { res, crossOrigin } = await this.followRedirects(input, controller.signal)
+      const { res, crossOrigin, answered } = await this.followRedirects(input, controller.signal)
 
       const headers: Record<string, string> = {}
       res.headers.forEach((value, name) => {
         headers[name.toLowerCase()] = value
       })
+      if (answered) {
+        delete headers.location
+      }
 
       const body = await this.readBody(res, input, held)
       const tooLarge = body.length > input.maxBytes
 
-      return { status: res.status, headers, body, tooLarge, crossOrigin }
+      return { status: answered ? 200 : res.status, headers, body, tooLarge, crossOrigin }
     } catch (error) {
       if (error instanceof UpstreamException) {
         throw error
@@ -131,8 +138,11 @@ export class UpstreamClient {
    * @param input.headers - The outbound headers.
    * @param input.credentialHeaders - Header names carrying an injected credential.
    * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
+   * @param input.redirectBodyIsAnswer - A redirect within the original origin is
+   * returned, not followed.
    * @param signal - Aborts the whole chain at the request's deadline.
-   * @returns The final response, and whether it came from another origin.
+   * @returns The final response, whether it came from another origin, and
+   * whether it is a redirect returned as the answer.
    * @throws UpstreamException for a refused redirect or too many of them.
    */
   private async followRedirects(
@@ -144,9 +154,10 @@ export class UpstreamClient {
       headers: Record<string, string>
       credentialHeaders?: readonly string[]
       maxRedirects?: number
+      redirectBodyIsAnswer?: boolean
     },
     signal: AbortSignal,
-  ): Promise<{ res: Response; crossOrigin: boolean }> {
+  ): Promise<{ res: Response; crossOrigin: boolean; answered: boolean }> {
     const original = new URL(input.url)
     let url = input.url
     let headers = input.headers
@@ -161,9 +172,16 @@ export class UpstreamClient {
       })
       const target = redirectTarget(res.status, res.headers.get('location'), url)
       if (target === undefined) {
-        return { res, crossOrigin }
+        return { res, crossOrigin, answered: false }
       }
-      // The redirect's own body is never used; release the connection.
+      if (
+        input.redirectBodyIsAnswer === true &&
+        !crossOrigin &&
+        target.origin === original.origin
+      ) {
+        return { res, crossOrigin, answered: true }
+      }
+      // The redirect's own body is not used; release the connection.
       await res.body?.cancel()
 
       // Reasons are fixed text: the target itself may carry anything.
