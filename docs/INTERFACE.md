@@ -337,7 +337,7 @@ The edition step reads the release group listing only when it lists every releas
 | Status | When | Body | What MA does |
 | --- | --- | --- | --- |
 | `200` | An answer, also an incomplete one or one that finds nothing | As above | Use it |
-| `400` | The query was refused | Names the parameter | Today's code. Aggregates stop until a restart, with one warning: it is a bug on one side |
+| `400` | The query was refused | Names the parameter | Today's code for that item: usually one item holds a value the proxy does not take. Ten in a row, without a `200` between them, are a bug on one side: aggregates then stop until a restart, with one warning |
 | `400` naming `authorization`, or `401` | The token | As on `/v1/**` | New token, one more try. Refused again: today's code, and it counts towards the proxy's breaker |
 | `404` shared `Unknown provider` | This deployment does not serve aggregates, or `kind` is unknown | The shared refusal | Today's code. Aggregates stop for an hour |
 | `429` | Not sent by the aggregate: budget refusals are per piece (`retry_after`). Only an edge limiter in front sends it | — | Today's code. Wait `Retry-After` as for a budget refusal |
