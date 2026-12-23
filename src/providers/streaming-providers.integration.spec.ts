@@ -768,6 +768,16 @@ describe('Apple Music playlist pages keyed by lastModifiedDate', (): void => {
     ])
   })
 
+  it('shares that entry whatever Music Assistant negotiates', async (): Promise<void> => {
+    const negotiated = { Accept: 'application/json', 'Accept-Language': 'en-US' }
+    const id = playlistId()
+    await authedRequest(app).get(head(id)).set(negotiated).expect(200)
+    await authedRequest(app).get(pageOf(id)).set(negotiated).expect(200)
+
+    expect(lookups).toHaveLength(1)
+    expect(pages).toHaveLength(1)
+  })
+
   it('reads the date from a playlist that carries a full first page of tracks', async (): Promise<void> => {
     lookupAnswer = modifiedAt('2026-12-11T05:00:44Z', 100)
     const path = page()
