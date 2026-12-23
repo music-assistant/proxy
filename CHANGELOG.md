@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.1.1](https://github.com/music-assistant/proxy/compare/v1.1.0...v1.1.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** update node.js to v26.15.1 (CVE-2026-143945) ([#223](https://github.com/music-assistant/proxy/issues/223)) ([b1bd25d](https://github.com/music-assistant/proxy/commit/b1bd25df3ed784392f5efa6076802c4f535900d8))
+
+## [1.1.0](https://github.com/music-assistant/proxy/compare/v1.0.0...v1.1.0) (2026-12-21)
+
+
+### Features
+
+* **applemusic:** key playlist pages on lastModifiedDate ([#214](https://github.com/music-assistant/proxy/issues/214)) ([88045c5](https://github.com/music-assistant/proxy/commit/88045c52288fd9718d6cc5bcd300a8838264e215))
+* **auth:** add a machine-readable reason to the /token refusals ([#212](https://github.com/music-assistant/proxy/issues/212)) ([643b417](https://github.com/music-assistant/proxy/commit/643b417bf993025e0e78423d0d02d781eac80356))
+
+
+### Bug Fixes
+
+* **credentials:** strip array subscripts from a parameter name in linear time ([#216](https://github.com/music-assistant/proxy/issues/216)) ([9821634](https://github.com/music-assistant/proxy/commit/9821634d604233665e2c400b0638e8b1a3eb5246))
+* **credentials:** sweep a response only for the secrets its upstream was given ([#217](https://github.com/music-assistant/proxy/issues/217)) ([6e333e0](https://github.com/music-assistant/proxy/commit/6e333e054d944aab47fce84f9bb33d254037860c))
+* **providers:** limit tunein to search and station details ([#211](https://github.com/music-assistant/proxy/issues/211)) ([6100cb0](https://github.com/music-assistant/proxy/commit/6100cb079498f8d16d48307c808417cba60ff237))
+
+
+### Documentation
+
+* **deploy:** cap requests and connections per address on /v1/ in the nginx reference ([#218](https://github.com/music-assistant/proxy/issues/218)) ([194c608](https://github.com/music-assistant/proxy/commit/194c608f18023aee106d5d3db017a71dc7c25ecd))
+
 ## 1.0.0 (2026-12-15)
 
 

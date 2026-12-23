@@ -121,11 +121,38 @@ const MAX_DECODE_PASSES = 3
  */
 const FOLDED_PUNCTUATION = /[\s_\-.;:,'"`]+/g
 
-/** A balanced array subscript, in any nesting: `[]`, `[0]`, `[a][b][c]`. */
-const SUBSCRIPT = /\[[^\]]*\]/g
-
 /** A bracket left over from an unbalanced subscript such as `api_key[`. */
 const STRAY_BRACKET = /[[\]]/g
+
+/**
+ * Removes every array subscript from a name: `[]`, `[0]`, `[a][b][c]`. A
+ * subscript runs from a `[` to the next `]`; a bracket with no partner is
+ * dropped on its own and the text around it is kept.
+ *
+ * A scan, not `/\[[^\]]*\]/g`, which this replaces and matches exactly. On a
+ * name of `[` with no `]` that regex reads to the end of the name from every
+ * bracket in turn, so its cost grew with the square of the length: 8 kB of `[`
+ * held the event loop for about 20 ms per fold, on a path that runs before the
+ * budget is charged. Here the first `[` without a `]` after it ends the search,
+ * because no later bracket can have one either, so the name is read once.
+ * @param name - The decoded name.
+ * @returns The name without subscripts or brackets.
+ */
+function stripSubscripts(name: string): string {
+  const kept: string[] = []
+  let from = 0
+  for (;;) {
+    const open = name.indexOf('[', from)
+    const close = open === -1 ? -1 : name.indexOf(']', open + 1)
+    if (close === -1) {
+      break
+    }
+    kept.push(name.slice(from, open))
+    from = close + 1
+  }
+  kept.push(name.slice(from))
+  return kept.join('').replace(STRAY_BRACKET, '')
+}
 
 /** A complete percent escape. Anything else is left alone rather than dropped. */
 const PERCENT_ESCAPE = /%([0-9a-f]{2})/gi
@@ -210,24 +237,19 @@ export function decodeQueryNameLikeParser(raw: string): string {
  * @returns The comparable, lower-cased token.
  */
 export function normalizeQueryParamName(name: string): string {
-  return (
-    decodeParamName(name)
-      // `+` is a space in a query string, and the raw text the redactor reads
-      // has not been through a parser that knows that.
-      .replace(/\+/g, ' ')
-      // NUL and its neighbours: invisible in a log and ignored outright by
-      // several upstream query parsers, so they cannot be trusted to separate
-      // one name from another.
-      .replace(/[\u0000-\u001f\u007f]/g, '')
-      // Array-style parameters: `api_key[]`, `api_key[0]` and `api_key[a][b]`
-      // are all the one credential to an upstream that parses them. Every
-      // subscript goes, not just the last - `token[0][0]` walked straight past
-      // a fold that stripped one.
-      .replace(SUBSCRIPT, '')
-      .replace(STRAY_BRACKET, '')
-      .toLowerCase()
-      .replace(FOLDED_PUNCTUATION, '')
-  )
+  const unescaped = decodeParamName(name)
+    // `+` is a space in a query string, and the raw text the redactor reads
+    // has not been through a parser that knows that.
+    .replace(/\+/g, ' ')
+    // NUL and its neighbours: invisible in a log and ignored outright by
+    // several upstream query parsers, so they cannot be trusted to separate
+    // one name from another.
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+  // Array-style parameters: `api_key[]`, `api_key[0]` and `api_key[a][b]`
+  // are all the one credential to an upstream that parses them. Every
+  // subscript goes, not just the last - `token[0][0]` walked straight past
+  // a fold that stripped one.
+  return stripSubscripts(unescaped).toLowerCase().replace(FOLDED_PUNCTUATION, '')
 }
 
 const deniedQuerySet = new Set(DENIED_QUERY_PARAMS.map(normalizeQueryParamName))

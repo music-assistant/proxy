@@ -163,7 +163,7 @@ Error reporting is off unless `SENTRY_DSN` is set. It can be set in `.env`.
 
 ## Security & Operational Notes
 
-- Every `/v1/**` request needs a proxy token. Per-address limits guard `/register` and `/token`, and a per-client budget guards upstream misses. nginx in front may add its own `limit_req` as a second layer.
+- Every `/v1/**` request needs a proxy token. Per-address limits guard `/register` and `/token`, and a per-client budget guards upstream misses. nginx in front may add its own `limit_req` on those two routes as a second layer, and must hold a per-address ceiling on `/v1/`: a request that leads no upstream fetch costs no budget, so only the edge bounds how fast one address sends them (see [`docs/deploy/nginx.reference.conf`](docs/deploy/nginx.reference.conf)).
 - The proxy only ever talks to the allowlisted provider hosts; the client controls the path and query, never the host.
 - Routes are case-sensitive and the upstream path is read only from directly after `/v1/<provider>/`, so `/METRICS` or `/V1/...` do not route. Edge rules can match the documented spellings exactly.
 - All configured secret values are redacted from logs, exceptions, Sentry events and stored cache metadata, and no credential can reach a cache key. Minted tokens are never stored.

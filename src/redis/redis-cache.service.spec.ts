@@ -86,7 +86,7 @@ async function captureLogs(run: () => Promise<void>): Promise<string[]> {
   return emitted
 }
 
-const KEY = 'mapx:v3:0123456789abcdef'
+const KEY = 'mapx:v4:0123456789abcdef'
 
 const ENTRY: CachedEntry = {
   status: 200,

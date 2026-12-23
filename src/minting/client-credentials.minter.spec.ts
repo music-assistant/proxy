@@ -489,10 +489,10 @@ describe('refreshDelayMs', (): void => {
 describe('SecretValueSet', (): void => {
   it('drops the oldest value past its limit, and says so through version', (): void => {
     const set = new SecretValueSet(3)
-    for (const value of ['value-1', 'value-2', 'value-3']) set.add(value)
+    for (const value of ['value-1', 'value-2', 'value-3']) set.add(value, 'spotify')
     const before = set.version
 
-    set.add('value-4')
+    set.add('value-4', 'spotify')
 
     expect(set.values()).toEqual(['value-2', 'value-3', 'value-4'])
     expect(set.version).toBeGreaterThan(before)
@@ -525,7 +525,7 @@ describe('SecretValueSet', (): void => {
   it('keeps a held value active through any number of rotations, until released', (): void => {
     const set = new SecretValueSet(10)
     set.pin('spotify', 'spotify-sent')
-    const release = set.hold('spotify-sent')
+    const release = set.hold('spotify-sent', 'spotify')
     set.pin('spotify', 'spotify-next')
     for (let n = 0; n < 8; n += 1) set.pin('tidal', `tidal-token-${n}`)
 
@@ -544,14 +544,90 @@ describe('SecretValueSet', (): void => {
     set.pin('spotify', 'spotify-current')
     const before = set.version
 
-    set.hold('spotify-current')()
+    set.hold('spotify-current', 'spotify')()
 
     expect(set.version).toBe(before)
   })
 
+  it('answers for the slots it is asked about, and for every slot when asked about none', (): void => {
+    const set = new SecretValueSet(10)
+    set.pin('spotify', 'spotify-first')
+    set.pin('spotify', 'spotify-second')
+    set.pin('tidal', 'tidal-first')
+    set.pin('tidal', 'tidal-second')
+
+    expect(set.values(['spotify'])).toEqual(['spotify-first', 'spotify-second'])
+    expect(set.values(['tidal'])).toEqual(['tidal-first', 'tidal-second'])
+    expect(set.active(['spotify'])).toEqual(['spotify-first', 'spotify-second'])
+    expect(set.active(['tidal'])).toEqual(['tidal-first', 'tidal-second'])
+    expect(set.values([])).toEqual([])
+    expect(set.active([])).toEqual([])
+    expect(set.values(['spotify', 'tidal'])).toEqual(set.values())
+    expect(set.values()).toEqual(['spotify-first', 'tidal-first', 'spotify-second', 'tidal-second'])
+  })
+
+  it("counts a slot's recently retired values on their own, whatever the other slots retire", (): void => {
+    const set = new SecretValueSet(20)
+    set.pin('spotify', 'spotify-retired')
+    set.pin('spotify', 'spotify-current')
+    // Tidal rotates often enough to fill the recent history on its own.
+    for (let n = 0; n < 8; n += 1) set.pin('tidal', `tidal-token-${n}`)
+
+    expect(set.active(['spotify'])).toEqual(['spotify-retired', 'spotify-current'])
+    expect(set.active(['tidal'])).toEqual([
+      'tidal-token-3',
+      'tidal-token-4',
+      'tidal-token-5',
+      'tidal-token-6',
+      'tidal-token-7',
+    ])
+  })
+
+  it('keeps a held value active for the slot that holds it, and for no other', (): void => {
+    const set = new SecretValueSet(10)
+    const release = set.hold('spotify-in-flight', 'spotify')
+
+    expect(set.active(['spotify'])).toEqual(['spotify-in-flight'])
+    expect(set.active(['tidal'])).toEqual([])
+    expect(set.active()).toEqual(['spotify-in-flight'])
+    release()
+
+    expect(set.active(['spotify'])).toEqual([])
+    expect(set.active()).toEqual([])
+  })
+
+  it('counts each holder of a value, per slot', (): void => {
+    const set = new SecretValueSet(10)
+    const first = set.hold('shared-in-flight', 'spotify')
+    const second = set.hold('shared-in-flight', 'spotify')
+    const other = set.hold('shared-in-flight', 'tidal')
+
+    first()
+    expect(set.active(['spotify'])).toEqual(['shared-in-flight'])
+    second()
+    expect(set.active(['spotify'])).toEqual([])
+    expect(set.active(['tidal'])).toEqual(['shared-in-flight'])
+    other()
+    expect(set.active()).toEqual([])
+  })
+
+  it('remembers every slot that sent the same value', (): void => {
+    const set = new SecretValueSet(10)
+    set.pin('spotify', 'one-shared-value')
+    set.pin('tidal', 'one-shared-value')
+    set.pin('spotify', 'spotify-next')
+
+    // Retired by spotify, still current for tidal: both are answered for it.
+    expect(set.values(['spotify'])).toEqual(['one-shared-value', 'spotify-next'])
+    expect(set.values(['tidal'])).toEqual(['one-shared-value'])
+    set.pin('tidal', 'tidal-next')
+    expect(set.values(['tidal'])).toEqual(['one-shared-value', 'tidal-next'])
+    expect(set.values()).toEqual(['one-shared-value', 'spotify-next', 'tidal-next'])
+  })
+
   it('keeps the process-wide set bounded', (): void => {
     for (let n = 0; n < MAX_RUNTIME_SECRET_VALUES + 5; n += 1) {
-      runtimeSecretValues.add(`bounded-${n}-${Math.random().toString(36).slice(2)}`)
+      runtimeSecretValues.add(`bounded-${n}-${Math.random().toString(36).slice(2)}`, 'spotify')
     }
     // The retired history is bounded; the current token of each minter (two)
     // is kept on top of it.
