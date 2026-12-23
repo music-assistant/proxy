@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/music-assistant/proxy/compare/v1.2.0...v1.2.1) (2026-12-23)
+
+
+### Miscellaneous
+
+* release 1.2.1 ([#227](https://github.com/music-assistant/proxy/issues/227)) ([73c8f9c](https://github.com/music-assistant/proxy/commit/73c8f9cd64b77e0d7fc7b69c78ded51f438fe673))
+
 ## [1.2.0](https://github.com/music-assistant/proxy/compare/v1.1.1...v1.2.0) (2026-12-23)
 
 
