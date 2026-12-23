@@ -45,13 +45,14 @@ function gate(): Gate {
  * @returns Nothing.
  */
 async function until(condition: () => boolean, what: string): Promise<void> {
-  for (let tick = 0; tick < 500; tick += 1) {
-    if (condition()) {
-      return
+  // Real time, not a number of ticks: a slow CI runner can need thousands.
+  const deadline = performance.now() + 5000
+  while (!condition()) {
+    if (performance.now() > deadline) {
+      throw new Error(`timed out waiting for ${what}`)
     }
     await new Promise((resolve): void => void setImmediate(resolve))
   }
-  throw new Error(`timed out waiting for ${what}`)
 }
 
 /**

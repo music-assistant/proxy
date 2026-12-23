@@ -63,11 +63,13 @@ class Upstream {
  * @param condition - What to wait for.
  */
 async function until(condition: () => boolean): Promise<void> {
-  for (let tick = 0; tick < 500 && !condition(); tick += 1) {
+  // Real time, not a number of ticks: a slow CI runner can need thousands.
+  const deadline = performance.now() + 5000
+  while (!condition()) {
+    if (performance.now() > deadline) {
+      throw new Error('condition never held')
+    }
     await new Promise((resolve): void => void setImmediate(resolve))
-  }
-  if (!condition()) {
-    throw new Error('condition never held')
   }
 }
 
