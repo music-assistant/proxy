@@ -1,6 +1,9 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { scrubText } from '../credentials/redaction.js'
-import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
+import {
+  DownloadCapacityException,
+  UpstreamException,
+} from '../shared/exceptions/app.exceptions.js'
 import { errorClass } from '../shared/limiter-errors.js'
 import { redactUrlForLog } from './log-url.js'
 import { UpstreamResponse } from './proxy.models.js'
@@ -57,7 +60,8 @@ export class UpstreamClient {
    * and limits.
    * @returns The upstream status, lower-cased headers, body buffer and tooLarge flag.
    * @throws UpstreamException on network failure, timeout, a refused redirect
-   * or an oversized body.
+   * or an oversized body; DownloadCapacityException when the downloads in
+   * progress are what dropped the body.
    */
   async fetch(input: {
     /** The provider key, named in the warnings. */
@@ -249,7 +253,7 @@ export class UpstreamClient {
           safeUrl,
           `downloads in progress exceeded MAX_DOWNLOADING_BYTES (${maxDownloading})`,
         )
-        throw new UpstreamException(
+        throw new DownloadCapacityException(
           safeUrl,
           undefined,
           'Downloads in progress exceeded the memory limit',

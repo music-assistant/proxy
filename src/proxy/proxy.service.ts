@@ -28,6 +28,7 @@ import {
 } from '../credentials/credential-registry.service.js'
 import { normalizeQueryParamName } from '../credentials/credential-names.js'
 import { MetricsService } from '../metrics/metrics.service.js'
+import { DownloadCapacityException } from '../shared/exceptions/app.exceptions.js'
 import {
   CacheKeyService,
   canonicalizePath,
@@ -1096,7 +1097,12 @@ export class ProxyService {
       }
       if (error instanceof BadGatewayException) {
         // Timeout, network error or oversized body: fetchUpstream's own 502.
-        if (this.restsOnFailure(resolved, request)) {
+        // A body this worker dropped for its own memory limit says nothing
+        // about the provider, so it must not rest it on every worker.
+        if (
+          this.restsOnFailure(resolved, request) &&
+          !(error.cause instanceof DownloadCapacityException)
+        ) {
           void this.coolDown.start(request.provider, this.now(), undefined, 'failed fetch')
         }
         // Answered through the same result as a refused credential, not

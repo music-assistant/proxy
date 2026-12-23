@@ -45,6 +45,13 @@ export class UpstreamException extends AppException {
 }
 
 /**
+ * Exception thrown when this worker drops an upstream response because the
+ * downloads it has in progress would exceed its memory limit. The upstream
+ * answered: the failure is this worker's own.
+ */
+export class DownloadCapacityException extends UpstreamException {}
+
+/**
  * Exception thrown when an injected credential is required but not configured.
  *
  * Names the secret and its environment variable so an operator can fix the

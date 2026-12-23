@@ -788,6 +788,29 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       },
     )
 
+    it("rests nothing when this worker drops the mirror's answer for its own memory limit", async (): Promise<void> => {
+      const [a, b] = [mbid(172), mbid(173)]
+      mirror.answer({
+        [recordingRequest(a).key]: ok({ id: a }),
+        [recordingRequest(b).key]: ok({ id: b }),
+      })
+      let limit = 1
+      replace(
+        proxy as unknown as { maxDownloadingBytes: () => number },
+        'maxDownloadingBytes',
+        (): number => limit,
+      )
+      const dropped = await get(`/v1/aggregate/track?mbid=${a}`)
+      limit = Number.POSITIVE_INFINITY
+
+      const next = await get(`/v1/aggregate/track?mbid=${b}`)
+
+      expect(dropped.body.complete).toBe(false)
+      expect(coolDown.until('musicbrainz')).toBe(0)
+      expect(next.body).toMatchObject({ complete: true, musicbrainz: { id: b } })
+      expect(mirror.calls(recordingRequest(b).key)).toBe(1)
+    })
+
     it("rests the mirror on a URL lookup's 429", async (): Promise<void> => {
       const url = 'https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d'
       mirror.answer({
