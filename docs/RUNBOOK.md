@@ -112,6 +112,45 @@ the workers.
 
 ---
 
+## Clients are answered `429` "Too many requests from this address"
+
+nginx's ceiling on `/v1/` refused them, not the app: 100 requests a second
+with a burst of 400, and 64 requests in flight, per IPv4 address or IPv6 /64,
+and 16 times both per IPv6 /48.
+The answer has `Retry-After: 1` and no `X-Cache`. The app never saw the
+request, so `/metrics` does not count it and no budget was charged.
+
+Count them in nginx's access log: status `429` under the fixed label
+`/v1/<id>`, with `limit_req=REJECTED` (the rate) or `limit_conn=REJECTED`
+(requests in flight) saying which ceiling it was. A budget `429` from the app
+is logged under the request's own path instead (`/v1/spotify/v1/albums/<id>`). They are not in nginx's error
+log: the reference logs them at `warn`, below that log's level, because an
+entry there holds the full request line.
+
+- A few addresses, each far over the ceiling: a flood, or a client in a loop.
+  The ceiling is doing its work.
+- Many addresses, each a little over it: the figures are too low for real
+  use, for example many installs behind one carrier NAT address. Raise `rate`
+  and `burst` on the `mapx_v1` zone, or the `limit_conn` figure, and reload
+  nginx (`nginx -s reload`). Many IPv6 addresses in one /48 refused together
+  point at the `mapx_v1_site` figures instead.
+
+---
+
+## A secret is listed as too short to sweep from responses
+
+The startup inventory lists an injected secret as `configured, too short to
+sweep from responses`. Nothing is wrong with the provider and it is served as
+usual.
+
+The value is shorter than 16 characters, so its upstream's responses are not
+searched for it before they are returned and cached (see "Upstream credential
+clues are filtered" in [DESIGN.md](DESIGN.md)). Logs, Sentry and cache audit
+fields still mask it. If the provider can issue a longer key, use that one;
+otherwise there is nothing to do.
+
+---
+
 ## Postgres outage
 
 Postgres holds one table, `registrations`. Only `/register` and `/token` use

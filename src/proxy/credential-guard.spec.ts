@@ -12,6 +12,7 @@ import {
   redactPathCredentials,
   resolveCredentialInjections,
   stripCredentialParams,
+  upstreamSecrets,
 } from './credential-guard.js'
 
 /** Reader that returns a recognizable value per secret name. */
@@ -379,6 +380,48 @@ describe('the global deny-list against the registry', (): void => {
       for (const name of injected.header) {
         expect(isDeniedClientHeader(name)).toBe(true)
       }
+    }
+  })
+})
+
+describe('upstreamSecrets', (): void => {
+  it('names the static secrets and the minters a provider sends, and reads no value', (): void => {
+    const credentials: CredentialInjection[] = [
+      { kind: 'query', name: 'api_key', secret: 'lastfm_api_key' },
+      { kind: 'header', name: 'X-App-Id', secret: 'qobuz_app_id' },
+      { kind: 'bearer', secret: 'apple_music_token' },
+      { kind: 'minted-bearer', minter: 'spotify' },
+    ]
+
+    expect(upstreamSecrets(credentials)).toEqual({
+      secrets: ['lastfm_api_key', 'qobuz_app_id', 'apple_music_token'],
+      minters: ['spotify'],
+    })
+  })
+
+  it('names nothing for an anonymous provider', (): void => {
+    expect(upstreamSecrets(undefined)).toEqual({ secrets: [], minters: [] })
+    expect(upstreamSecrets([])).toEqual({ secrets: [], minters: [] })
+  })
+
+  it('agrees with what resolveCredentialInjections attaches, for every provider', (): void => {
+    // A credential that is sent but not swept for is the gap this guards.
+    for (const definition of Object.values(PROVIDERS)) {
+      const read: SecretName[] = []
+      const minted: string[] = []
+      resolveCredentialInjections(
+        definition.credentials,
+        (name): string => {
+          read.push(name)
+          return readSecret(name)
+        },
+        (minter): string => {
+          minted.push(minter)
+          return 'minted-token-value'
+        },
+      )
+
+      expect(upstreamSecrets(definition.credentials)).toEqual({ secrets: read, minters: minted })
     }
   })
 })

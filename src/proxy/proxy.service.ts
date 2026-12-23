@@ -22,7 +22,10 @@ import {
   isProviderKey,
   PROVIDERS,
 } from '../providers/provider-registry.js'
-import { CredentialRegistryService } from '../credentials/credential-registry.service.js'
+import {
+  CredentialRegistryService,
+  type ResponseSweep,
+} from '../credentials/credential-registry.service.js'
 import { normalizeQueryParamName } from '../credentials/credential-names.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import {
@@ -49,6 +52,7 @@ import {
   resolveCredentialInjections,
   ResolvedInjections,
   stripCredentialParams,
+  upstreamSecrets,
 } from './credential-guard.js'
 import { computeTtl, DEFAULT_MAX_SEC } from './ttl.js'
 import { type PolicyRow, resolvePolicy, staleWindowOf } from '../providers/policy.types.js'
@@ -1003,7 +1007,7 @@ export class ProxyService {
     }
     return {
       status: upstreamResponse.status,
-      headers: this.buildReturnedHeaders(upstreamResponse),
+      headers: this.buildReturnedHeaders(resolved, upstreamResponse),
       body: upstreamResponse.body,
       cache: 'BYPASS',
       ageSec: 0,
@@ -1140,6 +1144,7 @@ export class ProxyService {
     const nowSec = this.nowSec()
     const policy = request.policy
     const storedHeaders = this.redactHeaderValues(
+      resolved,
       filterStoredResponseHeaders(upstreamResponse.headers),
     )
     const returnedHeaders: Record<string, string> = { ...storedHeaders }
@@ -1320,8 +1325,8 @@ export class ProxyService {
     // The token this attempt carries: fetchUpstream reads the same current()
     // synchronously as it starts, before anything can replace it.
     const sent = minter === undefined ? undefined : this.minters.current(minter)
-    if (sent !== undefined) {
-      holds.push(runtimeSecretValues.hold(sent))
+    if (minter !== undefined && sent !== undefined) {
+      holds.push(runtimeSecretValues.hold(sent, minter))
     }
     let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
 
@@ -1344,7 +1349,7 @@ export class ProxyService {
         this.logger.debug(
           `RETRY  ${request.provider} ${request.method} ${request.safePath} (401, newer token)`,
         )
-        holds.push(runtimeSecretValues.hold(current))
+        holds.push(runtimeSecretValues.hold(current, minter))
         raw = await this.fetchUpstream(resolved, request, upstreamUrl)
       }
     }
@@ -1389,9 +1394,9 @@ export class ProxyService {
    *
    * For a credentialed provider every non-2xx body is replaced wholesale: error
    * bodies commonly quote the key, the account or the plan. A 2xx body is
-   * passed through, but is swept for configured secrets first - a hit there
-   * means an upstream is echoing our key back to every caller, which is loud
-   * enough to be an error, not a warning.
+   * passed through, but is swept first for the secrets this upstream was given
+   * (see `responseSweep`) - a hit there means an upstream is echoing our key
+   * back to every caller, which is loud enough to be an error, not a warning.
    * @param resolved - The resolved provider definition.
    * @param provider - The provider key, for metrics and logs.
    * @param response - The raw upstream response.
@@ -1418,12 +1423,12 @@ export class ProxyService {
       }
     }
 
-    // redactBuffer returns the same buffer when nothing matched, so identity is
+    // The sweep returns the same buffer when nothing matched, so identity is
     // the cheap guard here: it avoids stringifying a large binary body only to
     // test it for a substring. The byte comparison behind it is what decides
     // whether to shout, so an implementation that always copies cannot turn
     // this into a false alarm on every successful response.
-    const body = this.secrets.redactBuffer(response.body)
+    const body = this.responseSweep(resolved).body(response.body)
     if (body !== response.body && !body.equals(response.body)) {
       this.metrics.secretEcho(provider)
       this.logger.error(
@@ -1437,20 +1442,42 @@ export class ProxyService {
   }
 
   /**
-   * Sweeps configured secrets out of the header values we return and store.
+   * Sweeps the secrets this upstream was given out of the header values we
+   * return and store.
    *
    * The allow-list already drops the headers that report on credential state;
    * this covers the remaining case of an upstream reflecting the key into a
    * header it is allowed to keep, such as content-disposition or etag.
+   * @param resolved - The resolved provider definition.
    * @param headers - The already allow-listed response headers.
-   * @returns The same headers with any configured secret redacted.
+   * @returns The same headers with any such secret redacted.
    */
-  private redactHeaderValues(headers: Record<string, string>): Record<string, string> {
+  private redactHeaderValues(
+    resolved: ResolvedProvider,
+    headers: Record<string, string>,
+  ): Record<string, string> {
+    const sweep = this.responseSweep(resolved)
     const out: Record<string, string> = {}
     for (const [name, value] of Object.entries(headers)) {
-      out[name] = this.secrets.redact(value)
+      out[name] = sweep.header(value)
     }
     return out
+  }
+
+  /**
+   * The sweep for what this provider's upstream answers.
+   *
+   * It covers what that upstream was given and nothing else. A client reads the
+   * response, so sweeping it for every secret the deployment holds would tell a
+   * client whether text it made the upstream repeat is one of them. Fetched
+   * after the response arrived, so a token minted while the request was in
+   * flight is in it.
+   * @param resolved - The resolved provider definition.
+   * @returns The sweep; it masks nothing for an anonymous provider.
+   */
+  private responseSweep(resolved: ResolvedProvider): ResponseSweep {
+    const given = upstreamSecrets(resolved.credentials)
+    return this.secrets.responseSweep(given.secrets, given.minters)
   }
 
   /**
@@ -1927,11 +1954,15 @@ export class ProxyService {
    * Builds the response headers for a bypassed request, preserving retry-after
    * on 429s. Only anonymous providers reach the bypass path, so retry-after
    * here cannot report on the state of one of our keys.
+   * @param resolved - The resolved provider definition.
    * @param response - The raw upstream response.
    * @returns The filtered headers to return to the client.
    */
-  private buildReturnedHeaders(response: UpstreamResponse): Record<string, string> {
-    const headers = this.redactHeaderValues(filterStoredResponseHeaders(response.headers))
+  private buildReturnedHeaders(
+    resolved: ResolvedProvider,
+    response: UpstreamResponse,
+  ): Record<string, string> {
+    const headers = this.redactHeaderValues(resolved, filterStoredResponseHeaders(response.headers))
     const retryAfter = response.headers['retry-after']
     if (response.status === 429 && retryAfter !== undefined) {
       headers['retry-after'] = retryAfter

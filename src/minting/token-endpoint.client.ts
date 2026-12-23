@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
+import { MIN_RESPONSE_SWEEP_LENGTH } from '../credentials/redaction.js'
 import { type FetchFn, UPSTREAM_FETCH } from '../proxy/upstream-client.js'
 import type { MinterDefinition } from './minter-definitions.js'
 
@@ -46,9 +47,11 @@ const TOKEN_CHARS = /^[A-Za-z0-9\-._~+/]+=*$/
  * The token length believed. Real app tokens are a few hundred characters. A
  * very short one would also be masked everywhere it occurs as ordinary text
  * (the redaction set matches values anywhere), and a very long one is not a
- * token.
+ * token. The lower bound is the response sweep's floor, by definition: a
+ * shorter token would be sent to its upstream and then not swept from what that
+ * upstream answers.
  */
-export const MIN_TOKEN_LENGTH = 16
+export const MIN_TOKEN_LENGTH = MIN_RESPONSE_SWEEP_LENGTH
 export const MAX_TOKEN_LENGTH = 4096
 
 /**
