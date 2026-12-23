@@ -131,6 +131,7 @@ This project uses [Release Please](https://github.com/googleapis/release-please)
    - Publishes release notes
    - Builds and pushes the container image to GHCR, tagged like the git tag
      (`ghcr.io/music-assistant/music-assistant-proxy:v1.0.1`)
+   - Rolls that image out to the Nomad job, running the migrations first
 
 ### Version Bumping Rules
 

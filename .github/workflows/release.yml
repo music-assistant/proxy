@@ -16,6 +16,9 @@ jobs:
   publish_container:
     name: Publish Container
     runs-on: ubuntu-latest
+    outputs:
+      image: ghcr.io/${{ steps.owner.outputs.owner }}/music-assistant-proxy
+      version: ${{ steps.version.outputs.version }}
     permissions:
       contents: read
       # Reads the CI result for the released commit (the first step).
@@ -101,7 +104,6 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Deployment is handled separately: Ansible pulls this image onto the host.
       - name: Build and push
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -126,3 +128,33 @@ jobs:
           # Store the attestation next to the image so it travels with the
           # artifact instead of living only in this workflow run.
           push-to-registry: true
+
+  # Ansible owns the Nomad job (config, secrets, worker count) and keeps the
+  # image tag it finds running, so this job swaps only the image and never
+  # renders a job spec. Deploy by tag, not digest: Ansible reads the tag back.
+  deploy:
+    name: Deploy to Nomad
+    needs: publish_container
+    # A fork has no Nomad cluster to deploy to.
+    if: github.repository == 'music-assistant/proxy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    permissions:
+      contents: read
+    steps:
+      # `migrate` runs before each new worker and must be the same version, so
+      # both images change in one submission. Nomad starts one canary, then
+      # replaces the workers one at a time, and reverts if a health check
+      # fails; this step waits for the result and fails with it.
+      - name: Roll out the new image
+        uses: OpenHomeFoundation/nomad-set-image-action@7b2aeb00cdd3f9de6a521e23ab7913ea73229ae5 # v1.2.0
+        with:
+          image: ${{ needs.publish_container.outputs.image }}:${{ needs.publish_container.outputs.version }}
+          job: ma-proxy
+          task: server,migrate
+          nomad-addr: ${{ secrets.NOMAD_ADDR }}
+          nomad-token: ${{ secrets.NOMAD_TOKEN }}
+          tailscale-oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          tailscale-oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tailscale-tags: tag:ecosystem-ma-proxy-release-action
