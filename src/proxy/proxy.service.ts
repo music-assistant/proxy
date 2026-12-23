@@ -1577,7 +1577,9 @@ export class ProxyService {
         ...(resolved.upstreamPerSecond === undefined && !this.fleetCap.caps(request.provider)
           ? {}
           : { maxRedirects: 0 }),
-        redirectBodyIsAnswer: resolved.redirectBodyIsAnswer === true,
+        ...(resolved.redirectIsAnswer === undefined
+          ? {}
+          : { redirectIsAnswer: resolved.redirectIsAnswer }),
       })
     } catch (error) {
       // An unreachable, timed-out or oversized upstream is not a fault in this

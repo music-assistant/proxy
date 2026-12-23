@@ -128,12 +128,17 @@ export interface ProviderDefinition {
    */
   coolDownOnFailure?: boolean
   /**
-   * The upstream answers a moved item with a redirect that already carries the
-   * item it moved to (MusicBrainz for a merged id). A redirect within the
-   * upstream's own origin is then not followed: its body is the answer, as a
-   * `200`, so the move costs no second request.
+   * For an upstream that answers a moved item with a redirect that already
+   * carries the item it moved to (MusicBrainz for a merged id). A redirect
+   * within the upstream's own origin is then never followed: when this returns
+   * true its body is the answer, as a `200`, so the move costs no second
+   * request; otherwise the redirect is refused.
+   * @param from - The URL that was requested.
+   * @param target - The URL the redirect names.
+   * @param body - The redirect's own body.
+   * @returns True when the redirect is such a move and the body is its item.
    */
-  redirectBodyIsAnswer?: boolean
+  redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
 }
 
 /**

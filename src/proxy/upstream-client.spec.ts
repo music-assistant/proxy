@@ -226,28 +226,45 @@ describe('UpstreamClient redirects', (): void => {
     expect(res.status).toBe(200)
   })
 
-  it('returns a redirect within the origin as a 200 with its own body when that body is the answer', async (): Promise<void> => {
-    const { client, seen } = clientRouting({
-      [START]: (): Response =>
-        new Response('{"id":"moved"}', { status: 301, headers: { location: '/v2/other' } }),
+  describe('for an upstream whose redirect can be its answer', (): void => {
+    const moved = (): Response =>
+      new Response('{"id":"moved"}', { status: 301, headers: { location: '/v2/other?a=1' } })
+
+    it('returns a redirect within the origin as a 200 with its own body, unfollowed', async (): Promise<void> => {
+      const { client, seen } = clientRouting({ [START]: moved })
+      const asked: string[] = []
+      const redirectIsAnswer = (from: URL, target: URL, body: Buffer): boolean => {
+        asked.push(from.href, target.href, body.toString())
+        return true
+      }
+
+      const res = await client.fetch(input({ redirectIsAnswer }))
+
+      expect(res.status).toBe(200)
+      expect(res.body.toString()).toBe('{"id":"moved"}')
+      expect(res.headers.location).toBeUndefined()
+      expect(asked).toEqual([START, 'https://api.example.test/v2/other?a=1', '{"id":"moved"}'])
+      expect(seen).toHaveLength(1)
     })
 
-    const res = await client.fetch(input({ redirectBodyIsAnswer: true }))
+    it('refuses a redirect within the origin that is not its answer, unfollowed', async (): Promise<void> => {
+      const { client, seen } = clientRouting({ [START]: moved })
 
-    expect(res.status).toBe(200)
-    expect(res.body.toString()).toBe('{"id":"moved"}')
-    expect(res.headers.location).toBeUndefined()
-    expect(seen).toHaveLength(1)
-  })
+      await expect(client.fetch(input({ redirectIsAnswer: (): boolean => false }))).rejects.toThrow(
+        'Upstream redirect refused: it does not carry its answer',
+      )
+      expect(seen).toHaveLength(1)
+    })
 
-  it('still follows a redirect to another origin when the body is the answer', async (): Promise<void> => {
-    const away = 'https://cdn.example.test/v2/thing'
-    const { client, seen } = clientRouting({ [START]: redirectTo(away, 301) })
+    it('follows a redirect to another origin as for any upstream', async (): Promise<void> => {
+      const away = 'https://cdn.example.test/v2/thing'
+      const { client, seen } = clientRouting({ [START]: redirectTo(away, 301) })
 
-    const res = await client.fetch(input({ redirectBodyIsAnswer: true }))
+      const res = await client.fetch(input({ redirectIsAnswer: (): boolean => true }))
 
-    expect(res).toMatchObject({ status: 200, crossOrigin: true })
-    expect(seen.map((call) => call.url)).toEqual([START, away])
+      expect(res).toMatchObject({ status: 200, crossOrigin: true })
+      expect(seen.map((call) => call.url)).toEqual([START, away])
+    })
   })
 
   it('gives up on a redirect loop', async (): Promise<void> => {

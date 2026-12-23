@@ -49,8 +49,9 @@ export class UpstreamClient {
    * ones at once can exhaust memory.
    *
    * Redirects are followed here rather than by fetch (see followRedirects).
-   * With redirectBodyIsAnswer, a redirect within the upstream's own origin is
-   * not followed: it is returned as a 200 with the redirect's own body.
+   * With redirectIsAnswer, a redirect within the upstream's own origin is never
+   * followed: it is returned as a 200 with the redirect's own body when that
+   * says the body is the answer, and refused otherwise.
    *
    * Only `safeUrl` (never the real, possibly secret-bearing `url`) appears in
    * exceptions, and in warnings only with its ids and query values removed. It
@@ -81,8 +82,8 @@ export class UpstreamClient {
     maxDownloadingBytes?: number
     /** How many redirects to follow; MAX_REDIRECTS when absent. */
     maxRedirects?: number
-    /** The upstream's redirect within its own origin already carries the answer. */
-    redirectBodyIsAnswer?: boolean
+    /** Whether a redirect within the upstream's origin already is the answer. */
+    redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
   }): Promise<UpstreamResponse> {
     const safeUrl = input.safeUrl
     const controller = new AbortController()
@@ -90,20 +91,26 @@ export class UpstreamClient {
     const held = { bytes: 0 }
 
     try {
-      const { res, crossOrigin, answered } = await this.followRedirects(input, controller.signal)
+      const { res, crossOrigin, unfollowed } = await this.followRedirects(input, controller.signal)
 
       const headers: Record<string, string> = {}
       res.headers.forEach((value, name) => {
         headers[name.toLowerCase()] = value
       })
-      if (answered) {
-        delete headers.location
-      }
 
       const body = await this.readBody(res, input, held)
+      if (unfollowed !== undefined) {
+        if (input.redirectIsAnswer?.(new URL(input.url), unfollowed, body) !== true) {
+          const refusal = 'it does not carry its answer'
+          this.warnOncePerMinute(input.provider, 'redirect refused', safeUrl, refusal)
+          throw new UpstreamException(safeUrl, undefined, `Upstream redirect refused: ${refusal}`)
+        }
+        delete headers.location
+      }
       const tooLarge = body.length > input.maxBytes
+      const status = unfollowed === undefined ? res.status : 200
 
-      return { status: answered ? 200 : res.status, headers, body, tooLarge, crossOrigin }
+      return { status, headers, body, tooLarge, crossOrigin }
     } catch (error) {
       if (error instanceof UpstreamException) {
         throw error
@@ -138,11 +145,11 @@ export class UpstreamClient {
    * @param input.headers - The outbound headers.
    * @param input.credentialHeaders - Header names carrying an injected credential.
    * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
-   * @param input.redirectBodyIsAnswer - A redirect within the original origin is
-   * returned, not followed.
+   * @param input.redirectIsAnswer - When given, a redirect within the original
+   * origin is returned, not followed.
    * @param signal - Aborts the whole chain at the request's deadline.
-   * @returns The final response, whether it came from another origin, and
-   * whether it is a redirect returned as the answer.
+   * @returns The final response, whether it came from another origin, and the
+   * target of a redirect that was returned instead of followed.
    * @throws UpstreamException for a refused redirect or too many of them.
    */
   private async followRedirects(
@@ -154,10 +161,10 @@ export class UpstreamClient {
       headers: Record<string, string>
       credentialHeaders?: readonly string[]
       maxRedirects?: number
-      redirectBodyIsAnswer?: boolean
+      redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
     },
     signal: AbortSignal,
-  ): Promise<{ res: Response; crossOrigin: boolean; answered: boolean }> {
+  ): Promise<{ res: Response; crossOrigin: boolean; unfollowed?: URL }> {
     const original = new URL(input.url)
     let url = input.url
     let headers = input.headers
@@ -172,14 +179,14 @@ export class UpstreamClient {
       })
       const target = redirectTarget(res.status, res.headers.get('location'), url)
       if (target === undefined) {
-        return { res, crossOrigin, answered: false }
+        return { res, crossOrigin }
       }
       if (
-        input.redirectBodyIsAnswer === true &&
+        input.redirectIsAnswer !== undefined &&
         !crossOrigin &&
         target.origin === original.origin
       ) {
-        return { res, crossOrigin, answered: true }
+        return { res, crossOrigin, unfollowed: target }
       }
       // The redirect's own body is not used; release the connection.
       await res.body?.cancel()

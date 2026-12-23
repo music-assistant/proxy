@@ -151,6 +151,31 @@ describe('PROVIDERS', (): void => {
     expect(PROVIDERS.musicbrainz.errorInBody?.(tooLarge)).toBeUndefined()
     expect(PROVIDERS.musicbrainz.errorInBody?.(tooLarge.subarray(1))).toBe('failed')
   })
+
+  it("takes the mirror's redirect for an answer only when it is a merged id's", (): void => {
+    const [merged, target] = [
+      'aaaaaaaa-0000-4000-8000-000000000001',
+      'BBBBBBBB-0000-4000-8000-000000000002',
+    ]
+    const mirror = 'https://mirror.example.test/ws/2'
+    const isAnswer = (location: string, body: string): boolean | undefined =>
+      PROVIDERS.musicbrainz.redirectIsAnswer?.(
+        new URL(`${mirror}/recording/${merged}?inc=url-rels&fmt=json`),
+        new URL(location),
+        Buffer.from(body),
+      )
+    const entity = JSON.stringify({ id: target.toLowerCase(), title: 'T' })
+
+    // The mirror writes the query in its own order.
+    expect(isAnswer(`${mirror}/recording/${target}?fmt=json&inc=url-rels`, entity)).toBe(true)
+    expect(isAnswer(`${mirror}/release/${target}?fmt=json`, entity)).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}/`, entity)).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}`, JSON.stringify({ id: merged }))).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}`, JSON.stringify([entity]))).toBe(false)
+    expect(isAnswer(`${mirror}/recording/${target}`, '<html>Sign in</html>')).toBe(false)
+    const padding = ' '.repeat(MUSICBRAINZ_MAX_BODY_BYTES)
+    expect(isAnswer(`${mirror}/recording/${target}`, entity + padding)).toBe(false)
+  })
 })
 
 describe('isProviderKey', (): void => {

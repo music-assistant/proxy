@@ -400,27 +400,40 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     })
 
     it.each([
-      ['within the mirror that carries no entity', '/login'],
-      ['to another host', 'https://elsewhere.example/ws/2/recording/x'],
-    ])('defers the piece and rests the mirror for a redirect %s', async (_label, location) => {
-      const id = mbid(178)
-      mirror.answer({
-        [recordingRequest(id).key]: {
-          status: 302,
-          headers: { location },
-          body: '<html>Sign in</html>',
-        },
-      })
+      ['to another path of the mirror', '/login', { error: 'Sign in' }],
+      [
+        'whose body is another entity',
+        `/ws/2/recording/${mbid(179)}?fmt=json`,
+        { id: mbid(180), title: 'T' },
+      ],
+      [
+        'to another kind of entity',
+        `/ws/2/release/${mbid(179)}?fmt=json`,
+        { id: mbid(179), title: 'T' },
+      ],
+      [
+        'to another host',
+        `https://elsewhere.example/ws/2/recording/${mbid(179)}?fmt=json`,
+        { id: mbid(179), title: 'T' },
+      ],
+    ])(
+      'takes no redirect %s for an answer: the piece is deferred and the mirror rests',
+      async (_label, location, body): Promise<void> => {
+        const id = mbid(178)
+        mirror.answer({ [recordingRequest(id).key]: { status: 301, headers: { location }, body } })
 
-      const res = await get(`/v1/aggregate/track?mbid=${id}`)
+        const res = await get(`/v1/aggregate/track?mbid=${id}`)
 
-      expect(res.body).toMatchObject({
-        complete: false,
-        musicbrainz: { id: null, responses: {} },
-      })
-      expect(mirror.seen).toHaveLength(1)
-      expect(coolDown.until('musicbrainz')).toBeGreaterThan(clock)
-    })
+        expect(res.body).toMatchObject({
+          complete: false,
+          musicbrainz: { id: null, responses: {} },
+        })
+        // Not followed either, to the mirror or elsewhere.
+        expect(mirror.seen).toHaveLength(1)
+        expect(mirror.unexpected).toEqual([])
+        expect(coolDown.until('musicbrainz')).toBeGreaterThan(clock)
+      },
+    )
 
     it("ranks a barcode's releases as Music Assistant does and fetches the first two", async (): Promise<void> => {
       const barcode = '00602547924094'
@@ -922,7 +935,10 @@ describe('GET /v1/aggregate/{kind}', (): void => {
         return res
       })
       // The album holds its release while it waits for the listing.
-      while (mirror.calls(releaseGroupRequest(group).key) === 0) {
+      for (let waited = 0; waited < 400 && !answeredAlbum; waited += 5) {
+        if (mirror.calls(releaseGroupRequest(group).key) > 0) {
+          break
+        }
         await sleep(5)
       }
       const refused = await get(`/v1/aggregate/track?mbid=${track}`)

@@ -67,8 +67,11 @@ port):
     provider)`, where `<failure>` is `timeout` or an error class with its
     system code, such as `TypeError (ECONNREFUSED)`; or `Upstream redirect
     refused`, `Upstream body too large` or `Upstream body dropped` in the same
-    shape. Each is logged at most once a minute per provider;
-    `/metrics` `providers.<name>.upstreamError` counts every failure.
+    shape. For `musicbrainz`, `Upstream redirect refused ...: it does not
+    carry its answer` is a redirect of the mirror that is not a merged id's:
+    something in front of the mirror sends the proxy elsewhere. Each is logged
+    at most once a minute per provider; `/metrics`
+    `providers.<name>.upstreamError` counts every failure.
 
 Commands below never put a password on the command line, where `ps` and the
 shell history would keep it: `valkey-cli --askpass` prompts for it, and
@@ -570,7 +573,8 @@ stay within 120.
   `Upstream fetch failed for musicbrainz <url>: <what failed> (logged at most once a minute per provider)`.
 - Repeated `429`s mean the cap is above what the mirror allows: lower it.
 - Any other status from the mirror than `200`, `400`, `404` or a `429` (a
-  `401` or `403`, a `5xx`) is also logged by each worker, at most once a
+  `401` or `403`, a `5xx`; the `301` of a merged id counts as the `200` it is
+  taken for) is also logged by each worker, at most once a
   minute per status:
   `MIRROR musicbrainz GET ws/2/<entity> <- <status>: the mirror refused or failed an aggregate's request (logged at most once a minute per status)`
   (warning). A `401` or `403` means the mirror, or the firewall in front of

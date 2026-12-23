@@ -123,6 +123,7 @@ export class FakeMirror {
       typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
     )
     if (url.hostname !== MIRROR_HOST) {
+      this.unexpected.push(url.hostname)
       throw new Error(`unexpected upstream ${url.hostname}`)
     }
     const key = wireKey(url)

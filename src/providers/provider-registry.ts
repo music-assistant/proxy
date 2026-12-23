@@ -101,6 +101,38 @@ function musicbrainzErrorInBody(body: Buffer): BodyError | undefined {
     : 'failed'
 }
 
+/** A MusicBrainz id. */
+const MUSICBRAINZ_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Whether a redirect of the MusicBrainz mirror is its answer to a merged id:
+ * the same lookup under the id it was merged into, with that entity as its body.
+ * @param from - The URL that was requested.
+ * @param target - The URL the redirect names.
+ * @param body - The redirect's own body.
+ * @returns True for a merged id's redirect; false for any other redirect and
+ * for a body too large to read.
+ */
+function musicbrainzRedirectIsAnswer(from: URL, target: URL, body: Buffer): boolean {
+  const idAt = target.pathname.lastIndexOf('/') + 1
+  const id = target.pathname.slice(idAt)
+  const lookup = from.pathname.slice(0, from.pathname.lastIndexOf('/') + 1)
+  if (!MUSICBRAINZ_ID.test(id) || lookup !== target.pathname.slice(0, idAt)) {
+    return false
+  }
+  if (body.length > MUSICBRAINZ_MAX_BODY_BYTES) {
+    return false
+  }
+  try {
+    const entity: unknown = JSON.parse(body.toString('utf8'))
+    const entityId =
+      typeof entity === 'object' && entity !== null && 'id' in entity ? entity.id : ''
+    return typeof entityId === 'string' && entityId.toLowerCase() === id.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
 /** A Spotify search for a recording or release code, which names one item for good. */
 const SPOTIFY_CODE_QUERY = /\b(?:isrc|upc):/i
 
@@ -707,7 +739,7 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     // The mirror's 401 or 403 is the firewall in front of it refusing the proxy.
     coolDownOnFailure: true,
     // A merged id is answered with a 301 that carries the entity it went into.
-    redirectBodyIsAnswer: true,
+    redirectIsAnswer: musicbrainzRedirectIsAnswer,
     errorInBody: musicbrainzErrorInBody,
   },
 }
