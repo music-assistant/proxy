@@ -12,7 +12,7 @@ import { REAL_STATE_REDIS_URL } from './setup-real-env.js'
 describe('RedisCacheService against a real Valkey', (): void => {
   let client: Redis
   let service: RedisCacheService
-  const key = `mapx:v3:real-spec-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const key = `mapx:v4:real-spec-${Date.now()}-${Math.random().toString(36).slice(2)}`
 
   const entry: CachedEntry = {
     status: 200,

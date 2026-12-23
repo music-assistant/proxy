@@ -19,6 +19,32 @@ describe('normalizeQueryParamName', (): void => {
     expect(normalizeQueryParamName('api.key')).toBe('apikey')
     expect(normalizeQueryParamName('track_name')).toBe('trackname')
   })
+
+  it('strips subscripts exactly as the regex it replaced did', (): void => {
+    // The scan must not move one name across the deny-list, so it is held to the
+    // old expression on every string of up to nine brackets and letters.
+    const regexFold = (name: string): string =>
+      name.replace(/\[[^\]]*\]/g, '').replace(/[[\]]/g, '')
+    const differing: string[] = []
+    let names = ['']
+    for (let length = 1; length <= 9; length += 1) {
+      names = names.flatMap((name) => ['[', ']', 'a'].map((char) => name + char))
+      differing.push(...names.filter((name) => normalizeQueryParamName(name) !== regexFold(name)))
+    }
+    expect(differing).toEqual([])
+  })
+
+  it('reads a name of unclosed brackets once, however long it is', (): void => {
+    // The regex read to the end of the name from every `[`: about 90 ms for
+    // 16 kB, four times that for twice the length, and over ten seconds for each
+    // of these. A request reaches the fold before anything is charged for it.
+    for (const unit of ['[', '[a', '%5B']) {
+      const name = unit.repeat(200_000)
+      const started = performance.now()
+      expect(normalizeQueryParamName(name)).toBe(unit === '[a' ? 'a'.repeat(200_000) : '')
+      expect(performance.now() - started).toBeLessThan(1000)
+    }
+  })
 })
 
 describe('isDeniedQueryParam', (): void => {

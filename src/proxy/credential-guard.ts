@@ -347,3 +347,32 @@ export function resolveCredentialInjections(
 
   return { query, headers }
 }
+
+/** What a provider's upstream is given of ours. */
+export interface UpstreamSecrets {
+  /** The static secrets its requests carry. */
+  secrets: SecretName[]
+  /** The minters whose app token its requests carry. */
+  minters: MinterKey[]
+}
+
+/**
+ * Names what a provider's upstream is given: the static secrets and the minted
+ * app tokens its requests carry. Read from the same declarations
+ * resolveCredentialInjections attaches, so what is swept from a response is
+ * what was sent with the request. Names only: no value is read here.
+ * @param credentials - The provider's credential declarations, if any.
+ * @returns The secret names and minters; both empty for an anonymous provider.
+ */
+export function upstreamSecrets(credentials: CredentialInjection[] | undefined): UpstreamSecrets {
+  const secrets: SecretName[] = []
+  const minters: MinterKey[] = []
+  for (const credential of credentials ?? []) {
+    if (credential.kind === 'minted-bearer') {
+      minters.push(credential.minter)
+    } else {
+      secrets.push(credential.secret)
+    }
+  }
+  return { secrets, minters }
+}
