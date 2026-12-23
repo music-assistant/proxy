@@ -317,9 +317,9 @@ At most 4 mirror requests for an artist, 11 for an album and 10 for a track (an 
 | `linked` | The entity's current links name exactly one item of this service. For albums, failing that, the release group's single official digital edition does | `id`, `url` (the link as MusicBrainz stores it), `via`: `artist`, `release`, `recording` or `release_group`; with `release_group` also `release` (the edition's id) |
 | `ambiguous` | The links name more than one item of this service | `ids`, sorted |
 | `not_linked` | The plan is complete and nothing links this service | — |
-| `deferred` | A piece needed to decide was not fetched | — |
+| `deferred` | The plan is incomplete and nothing fetched links this service | — |
 
-The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. With `listing=0` the edition step does not run, so a service that only the edition links is `not_linked`. Without an entity, every service is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them.
+The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. With `listing=0` the edition step does not run, so a service that only the edition links is `not_linked`. A service that nothing links, with or without an entity, is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them.
 
 ### Caps, deadline and cost
 
@@ -328,7 +328,7 @@ The edition step reads the release group listing only when it lists every releas
 - **Budget refused:** that piece is the stale copy, or deferred. `retry_after` becomes the largest `Retry-After` of the refusals, and the rest of the plan is answered from the cache only. There is no `429` for the budget on this route.
 - **Fleet cap:** the deployment sends the mirror at most 100 misses a minute, 70 of them for `priority=low` (both configurable). A refused piece is the stale copy, or deferred; `retry_after` stays `null`.
 - **The mirror's `429`:** the proxy cools down as for any provider and sends the mirror nothing meanwhile; pieces are their stale copy, or deferred. A `401`, a `403`, a `5xx`, a `200` that is not a JSON object, a timeout or the proxy's `502` is the piece's stale copy, or defers it.
-- **Size:** one aggregate holds at most 10 MiB of mirror answers; a piece that would pass it is deferred. Only the mirror's few largest answers do (a 3,000-track box set is 24 MiB).
+- **Size:** one aggregate holds at most 10 MiB of mirror answers; a piece that would pass it is deferred. Only the mirror's few largest answers do (a 3,000-track box set is 24 MiB). The aggregates in progress on one worker hold at most 100 MiB together, and a piece that would pass that is deferred too.
 - **Deadline:** 5 seconds from arrival (`AGGREGATE_DEADLINE_MS`). At the deadline the proxy answers with what it has; pieces still in flight are deferred but finish and are stored, so the next caller gets a hit.
 - After the first deferral the rest of the plan is answered from the cache only: every hit is still used, every miss is deferred.
 

@@ -44,6 +44,14 @@ const MIRROR_WARNING_INTERVAL_MS = 60_000
  */
 const MAX_HELD_BYTES = MUSICBRAINZ_MAX_BODY_BYTES
 
+/**
+ * The most bytes of mirror answers the aggregates in progress on one worker
+ * hold together. A cache hit costs its caller nothing, so without this one
+ * caller's concurrent requests for the largest answers would decide how much
+ * memory a worker holds.
+ */
+const MAX_WORKER_HELD_BYTES = 10 * MAX_HELD_BYTES
+
 /** What one mirror miss costs before the ramp: the provider's one policy row. */
 const MIRROR_MISS_COST = PROVIDERS.musicbrainz.policies[0].missCost
 
@@ -67,6 +75,13 @@ export class AggregateService {
   deadlineMs: number
   /** The most bytes of mirror answers one aggregate holds; replaceable in specs. */
   maxHeldBytes = MAX_HELD_BYTES
+  /** The most bytes every aggregate in progress holds together; replaceable in specs. */
+  maxWorkerHeldBytes = MAX_WORKER_HELD_BYTES
+
+  /** Bytes of mirror answers the aggregates in progress on this worker hold. */
+  private readonly workerHeld = { bytes: 0 }
+  /** When a piece was last logged as deferred for the worker's limit. */
+  private workerFullWarnedAt = 0
 
   constructor(
     private readonly proxy: ProxyService,
@@ -106,11 +121,33 @@ export class AggregateService {
         deadlineAt,
         maxPoints: this.maxPoints,
         maxHeldBytes: this.maxHeldBytes,
+        maxWorkerHeldBytes: this.maxWorkerHeldBytes,
         background: query.background,
         refresh,
       },
+      this.workerHeld,
       (status: number, path: string): void => this.warnOnMirrorFailure(status, path),
+      (): void => this.warnOnWorkerFull(),
     )
+    try {
+      return await this.answer(query, pieces, arrivedAt)
+    } finally {
+      pieces.release()
+    }
+  }
+
+  /**
+   * Runs the item's plan and puts the answer together.
+   * @param query - The item's evidence and options.
+   * @param pieces - Fetches the plan's pieces and keeps what was answered.
+   * @param arrivedAt - When the request arrived, in epoch ms.
+   * @returns The answer.
+   */
+  private async answer(
+    query: AggregateQuery,
+    pieces: PieceFetcher,
+    arrivedAt: number,
+  ): Promise<AggregateAnswer> {
     const { entity, listing } = await runPlan(query, pieces)
     const complete = !pieces.deferred
 
@@ -170,6 +207,23 @@ export class AggregateService {
   }
 
   /**
+   * Logs a warning when a piece was deferred because the aggregates in
+   * progress on this worker hold their limit, at most once a minute.
+   */
+  private warnOnWorkerFull(): void {
+    const now = this.now()
+    if (now - this.workerFullWarnedAt < MIRROR_WARNING_INTERVAL_MS) {
+      return
+    }
+    this.workerFullWarnedAt = now
+    this.logger.warn(
+      `AGGREGATE piece deferred: the aggregates in progress on this worker hold ` +
+        `${this.workerHeld.bytes} of at most ${this.maxWorkerHeldBytes} bytes of mirror answers ` +
+        '(logged at most once a minute)',
+    )
+  }
+
+  /**
    * Logs a warning when the mirror answered a piece with a status that means it
    * refused the proxy or is failing, at most once a minute per status.
    * @param status - The mirror's status.
@@ -201,6 +255,8 @@ interface FetchLimits {
   maxPoints: number
   /** The most bytes of mirror answers to hold. */
   maxHeldBytes: number
+  /** The most bytes every aggregate in progress on the worker holds together. */
+  maxWorkerHeldBytes: number
   background: boolean
   refresh: boolean
 }
@@ -209,7 +265,8 @@ interface FetchLimits {
  * Fetches the pieces of one aggregate through the proxy's cache and keeps
  * what was answered. After the first deferral or refusal, or once the miss
  * cost would pass the cap, every further piece is served from the cache only.
- * An answer that would take the bytes held past their limit is deferred unparsed.
+ * An answer that would take the bytes held past their limit, this aggregate's
+ * or the worker's, is deferred unparsed. release() gives the held bytes back.
  */
 class PieceFetcher implements PieceSource {
   deferred = false
@@ -234,8 +291,17 @@ class PieceFetcher implements PieceSource {
     private readonly client: ProxyClient,
     private readonly now: () => number,
     private readonly limits: FetchLimits,
+    /** Bytes held by every aggregate in progress on the worker, this one included. */
+    private readonly workerHeld: { bytes: number },
     private readonly onMirrorStatus: (status: number, path: string) => void,
+    private readonly onWorkerFull: () => void,
   ) {}
+
+  /** Gives back the bytes this aggregate held, once it is answered. */
+  release(): void {
+    this.workerHeld.bytes -= this.heldBytes
+    this.heldBytes = 0
+  }
 
   /** @inheritdoc */
   async fetch(request: MirrorRequest): Promise<MirrorAnswer | undefined> {
@@ -275,11 +341,16 @@ class PieceFetcher implements PieceSource {
     if (result === 'failed' || this.heldBytes + result.body.length > this.limits.maxHeldBytes) {
       return this.defer()
     }
+    if (this.workerHeld.bytes + result.body.length > this.limits.maxWorkerHeldBytes) {
+      this.onWorkerFull()
+      return this.defer()
+    }
     const answer = toMirrorAnswer(result)
     if (answer === undefined) {
       return this.defer()
     }
     this.heldBytes += result.body.length
+    this.workerHeld.bytes += result.body.length
     this.count(resultOf(result))
     this.responses[request.key] = answer
     return answer
