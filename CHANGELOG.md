@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.0](https://github.com/music-assistant/proxy/compare/v1.1.1...v1.2.0) (2026-12-23)
+
+
+### Features
+
+* **proxy:** add the MusicBrainz aggregate, GET /v1/aggregate/{kind} ([#196](https://github.com/music-assistant/proxy/issues/196)) ([445c1a3](https://github.com/music-assistant/proxy/commit/445c1a3c5b92f3b3ca29e2bbdac93bd0f1028387))
+
+
+### Bug Fixes
+
+* **applemusic:** send the playlist lookup with the page's negotiation ([#221](https://github.com/music-assistant/proxy/issues/221)) ([f7ad247](https://github.com/music-assistant/proxy/commit/f7ad247e7305b160bec11336f8a21e9f63a79e2d))
+* **proxy:** share a provider's cool-down between all workers ([#203](https://github.com/music-assistant/proxy/issues/203)) ([445c1a3](https://github.com/music-assistant/proxy/commit/445c1a3c5b92f3b3ca29e2bbdac93bd0f1028387))
+
 ## [1.1.1](https://github.com/music-assistant/proxy/compare/v1.1.0...v1.1.1) (2026-12-21)
 
 
