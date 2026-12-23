@@ -12,6 +12,8 @@ export interface MirrorRequest {
   path: string
   /** The query, as a client would spell it on `/v1/musicbrainz/ws/2/...`. */
   query: string
+  /** It carries the caller's own text (a URL to look up), which a failure may be about. */
+  callerText?: boolean
 }
 
 /** The entities a URL lookup can link, by the relation name its `inc` asks for. */
@@ -100,10 +102,11 @@ export function recordingRequest(id: string): MirrorRequest {
  * @returns The request.
  */
 export function urlRequest(url: string, entity: LinkedEntity): MirrorRequest {
-  return mirrorRequest('url', [
+  const request = mirrorRequest('url', [
     ['resource', url],
     ['inc', `${entity}-rels`],
   ])
+  return { ...request, callerText: true }
 }
 
 /**

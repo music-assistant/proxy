@@ -28,6 +28,7 @@ import {
 } from '../credentials/credential-registry.service.js'
 import { normalizeQueryParamName } from '../credentials/credential-names.js'
 import { MetricsService } from '../metrics/metrics.service.js'
+import { DownloadCapacityException } from '../shared/exceptions/app.exceptions.js'
 import {
   CacheKeyService,
   canonicalizePath,
@@ -35,6 +36,7 @@ import {
   normalizeAccept,
   normalizeAcceptLanguage,
 } from './cache-key.service.js'
+import { CoolDownService, DEFAULT_COOL_DOWN_SEC, MAX_COOL_DOWN_SEC } from './cool-down.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { type PaceOutcome, UpstreamPacer } from './upstream-pacer.js'
 import { UpstreamClient } from './upstream-client.js'
@@ -60,16 +62,6 @@ import { CachedEntry, ProxyResult, UpstreamResponse } from './proxy.models.js'
 import { SNAPSHOT_SOURCES, type SnapshotSource } from './playlist-snapshot.js'
 
 const DEFAULT_TIMEOUT_MS = 10000
-
-/** The longest an upstream 429's Retry-After holds a provider in cool-down. */
-const MAX_COOL_DOWN_SEC = 300
-
-/**
- * The cool-down after an upstream 429 that names no wait the proxy can read
- * (Apple Music sends none): long enough for a per-second limit to pass, short
- * enough that a passing capacity limit does not hold the provider back for long.
- */
-const DEFAULT_COOL_DOWN_SEC = 10
 
 /**
  * The waits a credentialed provider's Retry-After is rounded up to, so the
@@ -207,6 +199,11 @@ export interface InternalRequest {
   mode: InternalMode
   /** Background work, which the fleet cap admits only within its background share. */
   background: boolean
+  /**
+   * The request carries a caller's own text (a URL to look up). A failure may
+   * be about that text, so only its 429 starts a cool-down.
+   */
+  callerText?: boolean
   /** Told once a miss this request leads is charged, with the points and the miss cost. */
   onPaid?: (points: number, missCost: number) => void
   /**
@@ -283,6 +280,8 @@ interface GuardedRequest {
    * stale window.
    */
   policy: PolicyRow
+  /** An internal request that carries a caller's own text (InternalRequest.callerText). */
+  callerText?: boolean
 }
 
 /**
@@ -297,12 +296,6 @@ export class ProxyService {
   /** The clock freshness and cool-downs read; replaceable in specs. */
   now: () => number = (): number => Date.now()
 
-  /**
-   * Per provider, until when (epoch ms) the upstream is not asked, after it
-   * answered 429. Process memory.
-   */
-  private readonly coolUntil = new Map<string, number>()
-
   constructor(
     private readonly providerConfig: ProviderConfigService,
     private readonly redis: RedisCacheService,
@@ -316,6 +309,7 @@ export class ProxyService {
     private readonly minters: MinterRegistry,
     private readonly fleetCap: FleetCapService,
     private readonly pacer: UpstreamPacer,
+    private readonly coolDown: CoolDownService,
   ) {}
 
   /**
@@ -494,6 +488,7 @@ export class ProxyService {
       safePath: this.safePath(normPath, resolved.credentialPathPrefixes ?? []),
       query,
       policy: resolvePolicy(resolved.policies, normPath, query),
+      callerText: input.callerText,
     }
     try {
       return await this.serveCached(
@@ -683,8 +678,8 @@ export class ProxyService {
         : this.notServed(request, 'cache-only')
     }
     if (this.coolingDown(request.provider)) {
-      // The upstream asked us to back off; a stale answer costs it nothing, and
-      // without one the request is not sent at all.
+      // The upstream is resting; a stale answer costs it nothing, and without
+      // one the request is not sent at all.
       return stale !== undefined
         ? this.serveStale(stale, request, 'cool-down')
         : this.coolDownRefusal(request)
@@ -1104,6 +1099,14 @@ export class ProxyService {
       }
       if (error instanceof BadGatewayException) {
         // Timeout, network error or oversized body: fetchUpstream's own 502.
+        // A body this worker dropped for its own memory limit says nothing
+        // about the provider, so it must not rest it on every worker.
+        if (
+          this.restsOnFailure(resolved, request) &&
+          !(error.cause instanceof DownloadCapacityException)
+        ) {
+          void this.coolDown.start(request.provider, this.now(), undefined, 'failed fetch')
+        }
         // Answered through the same result as a refused credential, not
         // rethrown: a thrown 502 skips the controller's headers (no X-Cache),
         // and that difference alone would tell the two failures apart.
@@ -1240,23 +1243,18 @@ export class ProxyService {
     } else if (
       status === 429 ||
       status >= 500 ||
-      // An internal provider's 401 or 403 is the firewall in front of it
-      // refusing the proxy, an upstream failure like a 5xx.
-      ((status === 401 || status === 403) && resolved.internal === true)
+      ((status === 401 || status === 403) && resolved.coolDownOnFailure === true)
     ) {
       this.metrics.upstreamError(request.provider)
-      if (status === 429) {
+      let resting: Promise<void> | undefined
+      if (status === 429 || this.restsOnFailure(resolved, request)) {
         // From the raw response: the sanitizer may already have dropped it.
-        // Only the provider's own origin may set a cool-down: a 429 from a
+        // Only the provider's own origin may set a cool-down: an answer from a
         // redirect target (any host the upstream pointed us at) says nothing
         // about the provider, and would otherwise let that host pin the
         // provider's expired entries to STALE.
         if (raw.crossOrigin !== true) {
-          this.noteRetryAfter(
-            request.provider,
-            raw.headers['retry-after'],
-            this.hasCredentials(resolved),
-          )
+          resting = this.noteRetryAfter(resolved, raw.headers['retry-after'], status)
         }
       }
       if (stale !== undefined) {
@@ -1266,10 +1264,13 @@ export class ProxyService {
       if (status === 429) {
         // Retry-After on a credentialed provider is a shared-quota oracle: it
         // reports how close OUR key is to its limit, so the caller gets the
-        // rounded cool-down this 429 started instead.
-        const retryAfter = this.hasCredentials(resolved)
-          ? this.coolDownLeftSec(request.provider)
-          : upstreamResponse.headers['retry-after']
+        // rounded cool-down this 429 started instead: the one every worker
+        // settled on, which another worker's longer rest may have lengthened.
+        let retryAfter: string | number | undefined = upstreamResponse.headers['retry-after']
+        if (this.hasCredentials(resolved)) {
+          await resting
+          retryAfter = this.coolDownLeftSec(request.provider)
+        }
         if (retryAfter !== undefined) {
           returnedHeaders['retry-after'] = String(retryAfter)
         }
@@ -1852,13 +1853,25 @@ export class ProxyService {
   }
 
   /**
-   * Whether the provider asked us to back off and that has not run out yet.
+   * Whether the provider is in a cool-down that has not run out yet.
    * @param provider - The provider key.
    * @returns True while cooling down.
    */
   private coolingDown(provider: string): boolean {
-    const until = this.coolUntil.get(provider)
-    return until !== undefined && until > this.now()
+    return this.coolDown.until(provider) > this.now()
+  }
+
+  /**
+   * Whether a 401, a 403, a 5xx or a failed fetch of this request starts a cool-down:
+   * only for a provider that rests on failures, and never for a request that
+   * carries a caller's own text, which a firewall rule or a bug may refuse on
+   * its own. Otherwise one caller could rest the provider for everyone.
+   * @param resolved - The resolved provider definition.
+   * @param request - The guarded request.
+   * @returns True when it does.
+   */
+  private restsOnFailure(resolved: ResolvedProvider, request: GuardedRequest): boolean {
+    return resolved.coolDownOnFailure === true && request.callerText !== true
   }
 
   /**
@@ -1870,15 +1883,15 @@ export class ProxyService {
     if (!this.coolingDown(provider)) {
       return undefined
     }
-    const untilMs = this.coolUntil.get(provider) ?? this.now()
+    const untilMs = this.coolDown.until(provider)
     return Math.max(1, Math.ceil((untilMs - this.now()) / 1000))
   }
 
   /**
    * The answer to a request that would need an upstream fetch while its
-   * provider cools down: a 429 shaped like the one the upstream gave, with the
-   * generic body and the time left in the cool-down as Retry-After. Nothing is
-   * fetched and nothing is charged.
+   * provider cools down: a 429 shaped like an upstream's own, with the generic
+   * body and the time left in the cool-down as Retry-After. Nothing is fetched
+   * and nothing is charged.
    * @param request - The guarded request.
    * @returns The 429 MISS; never cached.
    */
@@ -1900,37 +1913,44 @@ export class ProxyService {
   }
 
   /**
-   * Starts a cool-down after an upstream 429: for its Retry-After, capped at
-   * MAX_COOL_DOWN_SEC, or for DEFAULT_COOL_DOWN_SEC when it carries none the
-   * proxy can read. A Retry-After that asks for no wait starts none.
+   * Starts a cool-down after an upstream 429, and after a 401, a 403 or a 5xx from a
+   * provider that rests on failures (`coolDownOnFailure`): for its Retry-After,
+   * capped at MAX_COOL_DOWN_SEC. Without one the proxy can read, a provider
+   * that rests on failures backs off (see CoolDownService.start), and any other
+   * rests for DEFAULT_COOL_DOWN_SEC. A Retry-After that asks for no wait starts
+   * none.
    *
    * For a credentialed provider a Retry-After is rounded up to the next of
    * CREDENTIALED_COOL_DOWN_STEPS_SEC: the cool-down is relayed as the caller's
    * Retry-After, and the moment STALE turns back into MISS is visible to any
    * caller, so an exact delay would read out OUR key's quota. The default is
    * not the upstream's figure, so it is not rounded.
-   * @param provider - The provider key.
+   * @param resolved - The resolved provider definition.
    * @param retryAfter - The raw header, if any.
-   * @param credentialed - Whether the provider carries one of our credentials.
-   * @returns Nothing.
+   * @param status - The upstream's status, for the log.
+   * @returns Settles once every worker's rest is known here (this worker rests
+   *   at once); never rejects.
    */
   private noteRetryAfter(
-    provider: string,
+    resolved: ResolvedProvider,
     retryAfter: string | undefined,
-    credentialed: boolean,
-  ): void {
+    status: number,
+  ): Promise<void> {
     const askedSec = this.retryAfterSec(retryAfter)
+    const reason = `upstream ${status}`
+    if (askedSec === undefined && resolved.coolDownOnFailure === true) {
+      return this.coolDown.start(resolved.key, this.now(), undefined, reason)
+    }
     let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
     if (!(delaySec > 0)) {
-      return
+      return Promise.resolve()
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
-    if (credentialed && askedSec !== undefined) {
+    if (this.hasCredentials(resolved) && askedSec !== undefined) {
       delaySec =
         CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
-    const until = this.now() + delaySec * 1000
-    this.coolUntil.set(provider, Math.max(until, this.coolUntil.get(provider) ?? 0))
+    return this.coolDown.start(resolved.key, this.now(), delaySec * 1000, reason)
   }
 
   /**

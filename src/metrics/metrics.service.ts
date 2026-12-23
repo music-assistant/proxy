@@ -12,6 +12,7 @@ interface ProviderCounters {
   pathRejected: number
   bypassRefused: number
   coolDownRefused: number
+  coolDownStarted: number
   upstreamAuthFailure: number
   secretEcho: number
   budgetPointsCharged: number
@@ -89,6 +90,7 @@ export class MetricsService {
       pathRejected: 0,
       bypassRefused: 0,
       coolDownRefused: 0,
+      coolDownStarted: 0,
       upstreamAuthFailure: 0,
       secretEcho: 0,
       budgetPointsCharged: 0,
@@ -136,7 +138,8 @@ export class MetricsService {
   }
 
   /**
-   * Records an upstream error (429 or 5xx).
+   * Records an upstream error: a 429, a 5xx, a failed fetch, or the 401 or 403 of
+   * a provider that rests on failures.
    * @param provider - The provider key.
    */
   upstreamError(provider: string): void {
@@ -191,6 +194,15 @@ export class MetricsService {
    */
   coolDownRefused(provider: string): void {
     this.bump(provider, 'coolDownRefused')
+  }
+
+  /**
+   * Records a cool-down started for a provider, on the worker that started it:
+   * the other workers keep to it without counting it again.
+   * @param provider - The provider key.
+   */
+  coolDownStarted(provider: string): void {
+    this.bump(provider, 'coolDownStarted')
   }
 
   /**

@@ -2,12 +2,13 @@ import { type INestApplication } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
-import { createTestApp } from '../../test/app-factory.js'
+import { clearCoolDowns, createTestApp } from '../../test/app-factory.js'
 import { authedRequest, bearer, mintTestToken } from '../../test/auth-helper.js'
 import { setupTestEnv } from '../../test/setup-env.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from '../budget/budget-limiters.js'
 import { MetricsService } from '../metrics/metrics.service.js'
+import { CoolDownService } from './cool-down.service.js'
 import type { CachedEntry, ProxyResult } from './proxy.models.js'
 import { ProxyService } from './proxy.service.js'
 import { RedisCacheService } from '../redis/redis-cache.service.js'
@@ -69,13 +70,14 @@ class ScriptedUpstream {
 describe('cache policy through the proxy', (): void => {
   let app: INestApplication
   let redis: InstanceType<typeof RedisMock>
+  let stateRedis: InstanceType<typeof RedisMock>
   let proxy: ProxyService
   const upstream = new ScriptedUpstream()
   let clock = Date.now()
   let pathSeq = 0
 
   beforeAll(async (): Promise<void> => {
-    ;({ app, redis } = await createTestApp({ upstreamFetch: upstream.fetch }))
+    ;({ app, redis, stateRedis } = await createTestApp({ upstreamFetch: upstream.fetch }))
     proxy = app.get(ProxyService)
     proxy.now = (): number => clock
   })
@@ -89,7 +91,7 @@ describe('cache policy through the proxy', (): void => {
     await redis.flushall()
     clock = Date.now()
     // Cool-downs are per provider and outlive a test; start each one without.
-    ;(proxy as unknown as { coolUntil: Map<string, number> }).coolUntil.clear()
+    await clearCoolDowns(app)
     upstream.answer({ status: 200, body: '{"v":1}' })
   })
 
@@ -415,6 +417,25 @@ describe('cache policy through the proxy', (): void => {
       expect(charged('applemusic')).toBe(before)
     })
 
+    it('tells the caller of a credentialed 429 the longer rest another worker started', async (): Promise<void> => {
+      const coolDown = app.get(CoolDownService)
+      const sync = coolDown.sync
+      // This worker has not read the other worker's rest yet.
+      coolDown.sync = (): Promise<void> => Promise.resolve()
+      try {
+        await stateRedis.set('cooldown:applemusic', `${clock + 300_000} 300000`)
+        upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '7' } })
+
+        const res = await api().get(apple())
+
+        expect(upstream.calls).toBe(1)
+        expect(res.status).toBe(429)
+        expect(res.headers['retry-after']).toBe('300')
+      } finally {
+        coolDown.sync = sync
+      }
+    })
+
     it('refuses a Range request without asking during the cool-down', async (): Promise<void> => {
       upstream.answer({ status: 429, body: '{}', headers: { 'retry-after': '120' } })
       await api().get(lrclib())
@@ -529,6 +550,25 @@ describe('cache policy through the proxy', (): void => {
         expect(next.headers['x-cache']).toBe('MISS')
       }
     })
+
+    it.each([
+      ['a 403', { status: 403, body: '{}' }],
+      ['a 503', { status: 503, body: '{}' }],
+      ['a failed fetch', { status: 0, fails: true }],
+    ] as Array<[string, Reply]>)(
+      'starts no cool-down on %s from a provider that does not rest on failures',
+      async (_label, failure): Promise<void> => {
+        upstream.answer(failure)
+        await api().get(lrclib())
+        upstream.answer({ status: 200, body: '{"v":2}' })
+
+        const next = await api().get(lrclib())
+
+        expect(next.status).toBe(200)
+        expect(next.headers['x-cache']).toBe('MISS')
+        expect(upstream.calls).toBe(1)
+      },
+    )
 
     it('does not round the default cool-down of a credentialed provider', async (): Promise<void> => {
       const path = apple()

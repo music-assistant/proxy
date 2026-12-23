@@ -7,6 +7,7 @@ import { ProviderConfigService } from '../config/provider-config.js'
 import { ProxyController } from './proxy.controller.js'
 import { ProxyService } from './proxy.service.js'
 import { CacheKeyService } from './cache-key.service.js'
+import { CoolDownService } from './cool-down.service.js'
 import { SingleFlightService } from './single-flight.service.js'
 import { UpstreamClient } from './upstream-client.js'
 import { AggregateController } from '../aggregate/aggregate.controller.js'
@@ -25,6 +26,7 @@ import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
     ProxyService,
     AggregateService,
     CacheKeyService,
+    CoolDownService,
     SingleFlightService,
     UpstreamClient,
     UpstreamPacer,

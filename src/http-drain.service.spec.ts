@@ -1,11 +1,14 @@
 import http, { type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { INestApplication } from '@nestjs/common'
+import type { Redis } from 'ioredis'
 import type RedisMock from 'ioredis-mock'
 import { createTestApp } from '../test/app-factory.js'
 import { authedRequest } from '../test/auth-helper.js'
 import { setupTestEnv } from '../test/setup-env.js'
 import { drainHttpServer } from './http-drain.service.js'
+import { MetricsService } from './metrics/metrics.service.js'
+import { CoolDownService } from './proxy/cool-down.service.js'
 import type { FetchFn } from './proxy/upstream-client.js'
 
 setupTestEnv()
@@ -158,5 +161,44 @@ describe('application shutdown', (): void => {
     // The answer was stored before the cache went away.
     expect(storedWhenCacheClosed).toBe(1)
     expect([...events].sort()).toEqual(['cache closed', 'state closed'])
+  })
+
+  it('keeps following the rests other workers start while a request is in progress', async (): Promise<void> => {
+    const answer = gate()
+    let reached = false
+    const worker = await createTestApp({
+      upstreamFetch: async (): Promise<Response> => {
+        reached = true
+        await answer.wait
+        return new Response('{"lyrics":"la"}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    await worker.app.listen(0, '127.0.0.1')
+    const coolDowns = worker.app.get(CoolDownService)
+    // createTestApp stops the reads; a worker runs them from boot.
+    coolDowns.onApplicationBootstrap()
+    const inFlight = authedRequest(worker.app)
+      .get('/v1/lrclib/api/get?track=following')
+      .then((answered) => answered)
+    while (!reached) {
+      await new Promise((resolve): void => void setImmediate(resolve))
+    }
+    const closing = worker.app.close()
+
+    const other = new CoolDownService(worker.stateRedis as unknown as Redis, new MetricsService())
+    await other.start('tidal', Date.now(), 60_000, 'upstream 429')
+    const deadline = Date.now() + 3000
+    while (coolDowns.until('tidal') === 0 && Date.now() < deadline) {
+      await new Promise((resolve): void => void setTimeout(resolve, 10))
+    }
+    const followed = coolDowns.until('tidal') > 0
+    answer.open()
+    await inFlight
+    await closing
+
+    expect(followed).toBe(true)
   })
 })
