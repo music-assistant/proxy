@@ -317,9 +317,9 @@ At most 4 mirror requests for an artist, 11 for an album and 10 for a track (an 
 | `linked` | The entity's current links name exactly one item of this service. For albums, failing that, the release group's single official digital edition does | `id`, `url` (the link as MusicBrainz stores it), `via`: `artist`, `release`, `recording` or `release_group`; with `release_group` also `release` (the edition's id) |
 | `ambiguous` | The links name more than one item of this service | `ids`, sorted |
 | `not_linked` | The plan is complete and nothing links this service | — |
-| `deferred` | A piece needed to decide was not fetched | — |
+| `deferred` | The plan is incomplete and nothing fetched links this service | — |
 
-The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. With `listing=0` the edition step does not run, so a service that only the edition links is `not_linked`. Without an entity, every service is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them.
+The edition step reads the release group listing only when it lists every release (`release-count` no larger than the releases listed); its editions are the releases with `status` `Official` and a `Digital Media` medium. The proxy does not know the library's track count, which MA's edition rule also checks, so `release_group` links are a summary and MA's own rule decides. With `listing=0` the edition step does not run, so a service that only the edition links is `not_linked`. A service that nothing links, with or without an entity, is `not_linked` when the plan is complete and `deferred` when it is not. URLs are classified by host and path as MA's `helpers/uri.py` reads them, ids checked as `valid_id` checks them.
 
 ### Caps, deadline and cost
 
@@ -328,7 +328,7 @@ The edition step reads the release group listing only when it lists every releas
 - **Budget refused:** that piece is the stale copy, or deferred. `retry_after` becomes the largest `Retry-After` of the refusals, and the rest of the plan is answered from the cache only. There is no `429` for the budget on this route.
 - **Fleet cap:** the deployment sends the mirror at most 100 misses a minute, 70 of them for `priority=low` (both configurable). A refused piece is the stale copy, or deferred; `retry_after` stays `null`.
 - **The mirror's `429`, `401`, `403`, `5xx`, a `200` that is not a JSON object, or a failed fetch** (a timeout or a network error): the proxy rests the mirror on every worker and sends it nothing meanwhile; that piece and the pieces asked during the rest are their stale copy, or deferred. A rest lasts the mirror's `Retry-After`, or 10 seconds, doubling up to 5 minutes while the failures continue. A URL lookup carries the caller's own text, so only its `429` rests the mirror; its other failures start no rest, and that piece is the stale copy, or deferred like any other.
-- **Size:** one aggregate holds at most 10 MiB of mirror answers; a piece that would pass it is deferred. Only the mirror's few largest answers do (a 3,000-track box set is 24 MiB).
+- **Size:** one aggregate holds at most 10 MiB of mirror answers; a piece that would pass it is deferred. Only the mirror's few largest answers do (a 3,000-track box set is 24 MiB). The aggregates in progress on one worker hold at most 100 MiB together, and a piece that would pass that is deferred too.
 - **Deadline:** 5 seconds from arrival (`AGGREGATE_DEADLINE_MS`). At the deadline the proxy answers with what it has; pieces still in flight are deferred but finish and are stored, so the next caller gets a hit.
 - After the first deferral the rest of the plan is answered from the cache only: every hit is still used, every miss is deferred.
 
@@ -380,7 +380,7 @@ A client cache may reuse a stored answer while `Age` is below `max-age`. Freshne
 
 Spotify playlist pages (`/v1/playlists/{id}/tracks` or `/items`) are cached for a day per playlist `snapshot_id`. The proxy checks the snapshot every 30 minutes, so a changed playlist shows up within 30 minutes, and a page whose snapshot has not changed is served from the cache. These answers carry `max-age=1800`.
 
-Apple Music playlist pages (`/v1/catalog/{storefront}/playlists/{id}/tracks`) are cached for a day per playlist `lastModifiedDate`. The proxy reads that date from the playlist itself, the same request (path and `l`) Music Assistant makes for its own check, so both share one cache entry. It checks the date every hour, so a changed playlist shows up within the hour, and once the proxy has seen a new date it no longer answers a page fetched before it. These answers carry `max-age=3600`. A playlist without `lastModifiedDate` keeps its pages for an hour.
+Apple Music playlist pages (`/v1/catalog/{storefront}/playlists/{id}/tracks`) are cached for a day per playlist `lastModifiedDate`. The proxy reads that date from the playlist itself, the same request (path, `l`, and the page's `Accept` and `Accept-Language`) Music Assistant makes for its own check, so both share one cache entry. It checks the date every hour, so a changed playlist shows up within the hour, and once the proxy has seen a new date it no longer answers a page fetched before it. These answers carry `max-age=3600`. A playlist without `lastModifiedDate` keeps its pages for an hour.
 
 ## Budget
 

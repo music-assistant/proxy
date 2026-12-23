@@ -561,15 +561,22 @@ export class ProxyService {
     }
     const { path: lookupPath, query: lookupQuery } = lookupTarget
 
+    // A lookup clients make themselves carries the page's negotiation, so it
+    // shares their entry whatever they negotiate. A lookup of the proxy's own
+    // carries none: one entry serves every caller whatever they asked for.
+    const lookupNegotiation: Negotiation = snapshots.sharedWithClients
+      ? negotiation
+      : { ignoreParams: negotiation.ignoreParams }
+
     let paid = false
     const lookupRequest: GuardedRequest = {
       provider: request.provider,
       client: request.client,
       method: 'GET',
-      // No negotiation: one entry serves every caller whatever they asked for.
-      // Music Assistant's own Apple Music playlist request bounds to none as
-      // well (it sends `Accept: */*`), so it shares that entry.
-      headers: {},
+      headers: {
+        accept: lookupNegotiation.accept,
+        'accept-language': lookupNegotiation.acceptLanguage,
+      },
       normPath: lookupPath,
       safePath: this.safePath(lookupPath, []),
       query: lookupQuery,
@@ -579,16 +586,11 @@ export class ProxyService {
       },
     }
     // A refusal or a 502 the lookup raises propagates: it is the page's answer.
-    const lookup = await this.serveCached(
-      resolved,
-      lookupRequest,
-      { ignoreParams: negotiation.ignoreParams },
-      {
-        onPaid: (): void => {
-          paid = true
-        },
+    const lookup = await this.serveCached(resolved, lookupRequest, lookupNegotiation, {
+      onPaid: (): void => {
+        paid = true
       },
-    )
+    })
 
     if (lookup.status < 200 || lookup.status > 299) {
       this.logger.debug(`SNAPSHOT ${request.provider} ${request.safePath} <- ${lookup.status}`)

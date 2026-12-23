@@ -123,6 +123,8 @@ export function summarizeServices(input: {
       ? undefined
       : { id: String(editionBody.id), links: currentLinks(editionBody, input.kind) }
   const entityVia = ENTITY_OF_KIND[input.kind]
+  // An incomplete plan never says that nothing links a service.
+  const unlinked: ServiceLink = { status: input.complete ? 'not_linked' : 'deferred' }
 
   const summary: Record<string, ServiceLink> = {}
   for (const domain of input.services.filter(isServiceDomain)) {
@@ -132,12 +134,12 @@ export function summarizeServices(input: {
       continue
     }
     if (input.entity === undefined) {
-      summary[domain] = { status: input.complete ? 'not_linked' : 'deferred' }
+      summary[domain] = unlinked
       continue
     }
     const own = linkOf(entityLinks, domain, entityVia)
     if (own !== undefined || input.kind !== 'album') {
-      summary[domain] = own ?? { status: 'not_linked' }
+      summary[domain] = own ?? unlinked
       continue
     }
     if (input.listing === 'deferred') {
@@ -149,7 +151,7 @@ export function summarizeServices(input: {
     summary[domain] =
       viaEdition?.status === 'linked' && edition !== undefined
         ? { ...viaEdition, release: edition.id }
-        : (viaEdition ?? { status: 'not_linked' })
+        : (viaEdition ?? unlinked)
   }
   return summary
 }

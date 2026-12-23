@@ -141,6 +141,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
     clock = Date.now()
     await clearCoolDowns(app)
     ;(aggregates as unknown as { mirrorWarnedAt: Map<number, number> }).mirrorWarnedAt.clear()
+    ;(aggregates as unknown as { workerFullWarnedAt: number }).workerFullWarnedAt = 0
     setFleetCap(100, 70)
     aggregates.maxPoints = 12
     aggregates.deadlineMs = 5000
@@ -850,6 +851,45 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(refused.body).toMatchObject({ complete: false, musicbrainz: { responses: {} } })
       expect(answered.body).toMatchObject({ complete: true, musicbrainz: { id } })
       expect(mirror.calls(recordingRequest(id).key)).toBe(1)
+    })
+
+    it('defers a piece while the aggregates in progress on the worker hold their limit', async (): Promise<void> => {
+      const warnings = captureWarnings()
+      const [album, group, track] = [mbid(173), mbid(174), mbid(175)]
+      const recording = { id: track, title: 'x'.repeat(200) }
+      mirror.answer({
+        [releaseRequest(album).key]: ok(release(album, { group })),
+        [releaseGroupRequest(group).key]: {
+          ...ok({ 'release-count': 0, releases: [] }),
+          delayMs: 500,
+        },
+        [recordingRequest(track).key]: ok(recording),
+      })
+      // Room for either item's answers, not for the release and the recording at once.
+      replace(aggregates, 'maxWorkerHeldBytes', JSON.stringify(recording).length + 10)
+
+      let answeredAlbum = false
+      const inProgress = get(`/v1/aggregate/album?mbid=${album}`).then((res) => {
+        answeredAlbum = true
+        return res
+      })
+      // The album holds its release while it waits for the listing.
+      while (mirror.calls(releaseGroupRequest(group).key) === 0) {
+        await sleep(5)
+      }
+      const refused = await get(`/v1/aggregate/track?mbid=${track}`)
+      const refusedMeanwhile = !answeredAlbum
+      const finished = await inProgress
+      const answered = await get(`/v1/aggregate/track?mbid=${track}`)
+
+      expect(refusedMeanwhile).toBe(true)
+      expect(finished.body).toMatchObject({ complete: true, musicbrainz: { id: album } })
+      expect(Object.keys(finished.body.musicbrainz.responses)).toHaveLength(2)
+      expect(refused.body).toMatchObject({ complete: false, musicbrainz: { responses: {} } })
+      expect(answered.body).toMatchObject({ complete: true, musicbrainz: { id: track } })
+      expect(mirror.calls(recordingRequest(track).key)).toBe(1)
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('the aggregates in progress on this worker hold')
     })
 
     it('leaves out an answer too large to read, which is no failure of the mirror', async (): Promise<void> => {
