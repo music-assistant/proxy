@@ -129,10 +129,10 @@ export interface ProviderDefinition {
   coolDownOnFailure?: boolean
   /**
    * For an upstream that answers a moved item with a redirect that already
-   * carries the item it moved to (MusicBrainz for a merged id). A redirect
-   * within the upstream's own origin is then never followed: when this returns
-   * true its body is the answer, as a `200`, so the move costs no second
-   * request; otherwise the redirect is refused.
+   * carries the item it moved to (MusicBrainz for a merged id). No redirect is
+   * then followed, whatever origin it names: when this returns true its body
+   * is the answer, as a `200`, so the move costs no second request; otherwise
+   * the redirect is refused, which starts no cool-down.
    * @param from - The URL that was requested.
    * @param target - The URL the redirect names.
    * @param body - The redirect's own body.

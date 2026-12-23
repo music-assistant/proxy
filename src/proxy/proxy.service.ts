@@ -28,7 +28,10 @@ import {
 } from '../credentials/credential-registry.service.js'
 import { normalizeQueryParamName } from '../credentials/credential-names.js'
 import { MetricsService } from '../metrics/metrics.service.js'
-import { DownloadCapacityException } from '../shared/exceptions/app.exceptions.js'
+import {
+  DownloadCapacityException,
+  RedirectRefusedException,
+} from '../shared/exceptions/app.exceptions.js'
 import {
   CacheKeyService,
   canonicalizePath,
@@ -1098,12 +1101,14 @@ export class ProxyService {
           : this.proxyOwnedFailure()
       }
       if (error instanceof BadGatewayException) {
-        // Timeout, network error or oversized body: fetchUpstream's own 502.
-        // A body this worker dropped for its own memory limit says nothing
-        // about the provider, so it must not rest it on every worker.
+        // Timeout, network error, refused redirect or oversized body:
+        // fetchUpstream's own 502. A body this worker dropped for its own
+        // memory limit, or a redirect it refused, says nothing about the
+        // provider's health, so it must not rest it on every worker.
         if (
           this.restsOnFailure(resolved, request) &&
-          !(error.cause instanceof DownloadCapacityException)
+          !(error.cause instanceof DownloadCapacityException) &&
+          !(error.cause instanceof RedirectRefusedException)
         ) {
           void this.coolDown.start(request.provider, this.now(), undefined, 'failed fetch')
         }

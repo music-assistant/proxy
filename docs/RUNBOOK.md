@@ -69,7 +69,8 @@ port):
     refused`, `Upstream body too large` or `Upstream body dropped` in the same
     shape. For `musicbrainz`, `Upstream redirect refused ...: it does not
     carry its answer` is a redirect of the mirror that is not a merged id's:
-    something in front of the mirror sends the proxy elsewhere. Each is logged
+    something in front of the mirror sends the proxy elsewhere. That piece is
+    its stale copy or deferred, and the mirror does not rest. Each is logged
     at most once a minute per provider; `/metrics`
     `providers.<name>.upstreamError` counts every failure.
 

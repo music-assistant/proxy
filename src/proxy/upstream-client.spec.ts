@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common'
 import { UpstreamClient } from './upstream-client.js'
-import { UpstreamException } from '../shared/exceptions/app.exceptions.js'
+import { RedirectRefusedException, UpstreamException } from '../shared/exceptions/app.exceptions.js'
 
 const SECRET_URL = 'https://example.test/path?api_key=realsecret'
 const SAFE_URL = 'https://example.test/path?api_key=REDACTED'
@@ -196,9 +196,10 @@ describe('UpstreamClient redirects', (): void => {
     async (_label, target, reason): Promise<void> => {
       const { client, seen } = clientRouting({ [START]: redirectTo(target) })
 
-      await expect(client.fetch(input())).rejects.toThrow(
-        new RegExp(`Upstream redirect refused: .*${reason}`),
-      )
+      const refused = client.fetch(input())
+
+      await expect(refused).rejects.toThrow(new RegExp(`Upstream redirect refused: .*${reason}`))
+      await expect(refused).rejects.toBeInstanceOf(RedirectRefusedException)
       expect(seen).toHaveLength(1)
     },
   )
@@ -227,8 +228,11 @@ describe('UpstreamClient redirects', (): void => {
   })
 
   describe('for an upstream whose redirect can be its answer', (): void => {
-    const moved = (): Response =>
-      new Response('{"id":"moved"}', { status: 301, headers: { location: '/v2/other?a=1' } })
+    const movedTo =
+      (location: string): (() => Response) =>
+      (): Response =>
+        new Response('{"id":"moved"}', { status: 301, headers: { location } })
+    const moved = movedTo('/v2/other?a=1')
 
     it('returns a redirect within the origin as a 200 with its own body, unfollowed', async (): Promise<void> => {
       const { client, seen } = clientRouting({ [START]: moved })
@@ -250,21 +254,52 @@ describe('UpstreamClient redirects', (): void => {
     it('refuses a redirect within the origin that is not its answer, unfollowed', async (): Promise<void> => {
       const { client, seen } = clientRouting({ [START]: moved })
 
-      await expect(client.fetch(input({ redirectIsAnswer: (): boolean => false }))).rejects.toThrow(
+      const refused = client.fetch(input({ redirectIsAnswer: (): boolean => false }))
+
+      await expect(refused).rejects.toThrow(
         'Upstream redirect refused: it does not carry its answer',
       )
+      await expect(refused).rejects.toBeInstanceOf(RedirectRefusedException)
       expect(seen).toHaveLength(1)
     })
 
-    it('follows a redirect to another origin as for any upstream', async (): Promise<void> => {
-      const away = 'https://cdn.example.test/v2/thing'
-      const { client, seen } = clientRouting({ [START]: redirectTo(away, 301) })
+    const elsewhere: Array<[string, string]> = [
+      ['another host', 'https://mirror.example.test/v2/other?a=1'],
+      ['another port', 'https://api.example.test:8443/v2/other?a=1'],
+      ['another scheme', 'http://api.example.test/v2/other?a=1'],
+    ]
 
-      const res = await client.fetch(input({ redirectIsAnswer: (): boolean => true }))
+    it.each(elsewhere)(
+      'returns a redirect to %s as its answer too, unfollowed',
+      async (_label, location): Promise<void> => {
+        const { client, seen } = clientRouting({ [START]: movedTo(location) })
+        const targets: string[] = []
+        const redirectIsAnswer = (_from: URL, target: URL): boolean => {
+          targets.push(target.href)
+          return true
+        }
 
-      expect(res).toMatchObject({ status: 200, crossOrigin: true })
-      expect(seen.map((call) => call.url)).toEqual([START, away])
-    })
+        const res = await client.fetch(input({ redirectIsAnswer }))
+
+        expect(res).toMatchObject({ status: 200, crossOrigin: false })
+        expect(res.body.toString()).toBe('{"id":"moved"}')
+        expect(res.headers.location).toBeUndefined()
+        expect(targets).toEqual([location])
+        expect(seen).toHaveLength(1)
+      },
+    )
+
+    it.each(elsewhere)(
+      'refuses a redirect to %s that is not its answer, unfollowed',
+      async (_label, location): Promise<void> => {
+        const { client, seen } = clientRouting({ [START]: movedTo(location) })
+
+        await expect(
+          client.fetch(input({ redirectIsAnswer: (): boolean => false })),
+        ).rejects.toThrow('Upstream redirect refused: it does not carry its answer')
+        expect(seen).toHaveLength(1)
+      },
+    )
   })
 
   it('gives up on a redirect loop', async (): Promise<void> => {
