@@ -52,6 +52,12 @@ export class UpstreamException extends AppException {
 export class DownloadCapacityException extends UpstreamException {}
 
 /**
+ * Exception thrown when the proxy refuses an upstream's redirect. The upstream
+ * answered: the refusal is about this one request, not about the upstream.
+ */
+export class RedirectRefusedException extends UpstreamException {}
+
+/**
  * Exception thrown when an injected credential is required but not configured.
  *
  * Names the secret and its environment variable so an operator can fix the

@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common'
 import { scrubText } from '../credentials/redaction.js'
 import {
   DownloadCapacityException,
+  RedirectRefusedException,
   UpstreamException,
 } from '../shared/exceptions/app.exceptions.js'
 import { errorClass } from '../shared/limiter-errors.js'
@@ -49,9 +50,9 @@ export class UpstreamClient {
    * ones at once can exhaust memory.
    *
    * Redirects are followed here rather than by fetch (see followRedirects).
-   * With redirectIsAnswer, a redirect within the upstream's own origin is never
-   * followed: it is returned as a 200 with the redirect's own body when that
-   * says the body is the answer, and refused otherwise.
+   * With redirectIsAnswer, no redirect is followed: it is returned as a 200
+   * with the redirect's own body when that says the body is the answer, and
+   * refused otherwise.
    *
    * Only `safeUrl` (never the real, possibly secret-bearing `url`) appears in
    * exceptions, and in warnings only with its ids and query values removed. It
@@ -62,9 +63,10 @@ export class UpstreamClient {
    * @param input - The provider, the URL, its loggable variant, method, headers
    * and limits.
    * @returns The upstream status, lower-cased headers, body buffer and tooLarge flag.
-   * @throws UpstreamException on network failure, timeout, a refused redirect
-   * or an oversized body; DownloadCapacityException when the downloads in
-   * progress are what dropped the body.
+   * @throws UpstreamException on network failure, timeout or an oversized
+   * body; RedirectRefusedException for a refused redirect;
+   * DownloadCapacityException when the downloads in progress are what dropped
+   * the body.
    */
   async fetch(input: {
     /** The provider key, named in the warnings. */
@@ -82,7 +84,7 @@ export class UpstreamClient {
     maxDownloadingBytes?: number
     /** How many redirects to follow; MAX_REDIRECTS when absent. */
     maxRedirects?: number
-    /** Whether a redirect within the upstream's origin already is the answer. */
+    /** Whether a redirect already is the answer; no redirect is followed when given. */
     redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
   }): Promise<UpstreamResponse> {
     const safeUrl = input.safeUrl
@@ -103,7 +105,11 @@ export class UpstreamClient {
         if (input.redirectIsAnswer?.(new URL(input.url), unfollowed, body) !== true) {
           const refusal = 'it does not carry its answer'
           this.warnOncePerMinute(input.provider, 'redirect refused', safeUrl, refusal)
-          throw new UpstreamException(safeUrl, undefined, `Upstream redirect refused: ${refusal}`)
+          throw new RedirectRefusedException(
+            safeUrl,
+            undefined,
+            `Upstream redirect refused: ${refusal}`,
+          )
         }
         delete headers.location
       }
@@ -145,12 +151,12 @@ export class UpstreamClient {
    * @param input.headers - The outbound headers.
    * @param input.credentialHeaders - Header names carrying an injected credential.
    * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
-   * @param input.redirectIsAnswer - When given, a redirect within the original
-   * origin is returned, not followed.
+   * @param input.redirectIsAnswer - When given, a redirect is returned, not
+   * followed.
    * @param signal - Aborts the whole chain at the request's deadline.
    * @returns The final response, whether it came from another origin, and the
    * target of a redirect that was returned instead of followed.
-   * @throws UpstreamException for a refused redirect or too many of them.
+   * @throws RedirectRefusedException for a refused redirect or too many of them.
    */
   private async followRedirects(
     input: {
@@ -181,11 +187,7 @@ export class UpstreamClient {
       if (target === undefined) {
         return { res, crossOrigin }
       }
-      if (
-        input.redirectIsAnswer !== undefined &&
-        !crossOrigin &&
-        target.origin === original.origin
-      ) {
+      if (input.redirectIsAnswer !== undefined) {
         return { res, crossOrigin, unfollowed: target }
       }
       // The redirect's own body is not used; release the connection.
@@ -198,7 +200,7 @@ export class UpstreamClient {
           : redirectRefusal(original, target)
       if (refusal !== undefined) {
         this.warnOncePerMinute(input.provider, 'redirect refused', input.safeUrl, refusal)
-        throw new UpstreamException(
+        throw new RedirectRefusedException(
           input.safeUrl,
           undefined,
           `Upstream redirect refused: ${refusal}`,

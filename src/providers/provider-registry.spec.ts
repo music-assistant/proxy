@@ -168,6 +168,8 @@ describe('PROVIDERS', (): void => {
 
     // The mirror writes the query in its own order.
     expect(isAnswer(`${mirror}/recording/${target}?fmt=json&inc=url-rels`, entity)).toBe(true)
+    // The mirror names the origin its request came through, not the one asked.
+    expect(isAnswer(`http://10.0.0.5:5000/ws/2/recording/${target}?fmt=json`, entity)).toBe(true)
     expect(isAnswer(`${mirror}/release/${target}?fmt=json`, entity)).toBe(false)
     expect(isAnswer(`${mirror}/recording/${target}/`, entity)).toBe(false)
     expect(isAnswer(`${mirror}/recording/${target}`, JSON.stringify({ id: merged }))).toBe(false)

@@ -374,30 +374,40 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       expect(res.body.musicbrainz).toMatchObject({ id: target, via: 'mbid' })
     })
 
-    it("takes the mirror's redirect of a merged id as the answer, without following it", async (): Promise<void> => {
-      const merged = mbid(176)
-      const target = mbid(177)
-      mirror.answer({
-        [recordingRequest(merged).key]: {
-          status: 301,
-          headers: { location: `/ws/2/recording/${target}?fmt=json` },
-          body: { id: target, title: 'T' },
-        },
-      })
+    it.each([
+      ['on its own origin', ''],
+      ['on the origin a front names', 'https://musicbrainz.example'],
+      ['on an internal address', 'http://10.0.0.5:5000'],
+    ])(
+      "takes the mirror's redirect of a merged id %s as the answer, without following it",
+      async (_label, origin): Promise<void> => {
+        const merged = mbid(176)
+        const target = mbid(177)
+        mirror.answer({
+          [recordingRequest(merged).key]: {
+            status: 301,
+            headers: { location: `${origin}/ws/2/recording/${target}?fmt=json` },
+            body: { id: target, title: 'T' },
+          },
+        })
 
-      const res = await get(`/v1/aggregate/track?mbid=${merged}`)
-      const again = await get(`/v1/aggregate/track?mbid=${merged}`)
+        const res = await get(`/v1/aggregate/track?mbid=${merged}`)
+        const again = await get(`/v1/aggregate/track?mbid=${merged}`)
 
-      expect(res.body).toMatchObject({ complete: true, musicbrainz: { id: target, via: 'mbid' } })
-      expect(res.body.musicbrainz.responses[recordingRequest(merged).key]).toEqual(
-        ok({ id: target, title: 'T' }),
-      )
-      expect(again.body).toMatchObject({ complete: true, musicbrainz: { id: target } })
-      // Asked once and stored; the entity it went into was never requested.
-      expect(mirror.seen).toHaveLength(1)
-      expect(mirror.unexpected).toEqual([])
-      expect(coolDown.until('musicbrainz')).toBe(0)
-    })
+        expect(res.body).toMatchObject({
+          complete: true,
+          musicbrainz: { id: target, via: 'mbid' },
+        })
+        expect(res.body.musicbrainz.responses[recordingRequest(merged).key]).toEqual(
+          ok({ id: target, title: 'T' }),
+        )
+        expect(again.body).toMatchObject({ complete: true, musicbrainz: { id: target } })
+        // Asked once and stored; the entity it went into was never requested.
+        expect(mirror.seen).toHaveLength(1)
+        expect(mirror.unexpected).toEqual([])
+        expect(coolDown.until('musicbrainz')).toBe(0)
+      },
+    )
 
     it.each([
       ['to another path of the mirror', '/login', { error: 'Sign in' }],
@@ -411,27 +421,28 @@ describe('GET /v1/aggregate/{kind}', (): void => {
         `/ws/2/release/${mbid(179)}?fmt=json`,
         { id: mbid(179), title: 'T' },
       ],
-      [
-        'to another host',
-        `https://elsewhere.example/ws/2/recording/${mbid(179)}?fmt=json`,
-        { id: mbid(179), title: 'T' },
-      ],
     ])(
-      'takes no redirect %s for an answer: the piece is deferred and the mirror rests',
+      'takes no redirect %s for an answer: the piece is deferred and the mirror does not rest',
       async (_label, location, body): Promise<void> => {
-        const id = mbid(178)
-        mirror.answer({ [recordingRequest(id).key]: { status: 301, headers: { location }, body } })
+        const [id, next] = [mbid(178), mbid(181)]
+        mirror.answer({
+          [recordingRequest(id).key]: { status: 301, headers: { location }, body },
+          [recordingRequest(next).key]: ok({ id: next }),
+        })
 
         const res = await get(`/v1/aggregate/track?mbid=${id}`)
+        const after = await get(`/v1/aggregate/track?mbid=${next}`)
 
         expect(res.body).toMatchObject({
           complete: false,
           musicbrainz: { id: null, responses: {} },
         })
         // Not followed either, to the mirror or elsewhere.
-        expect(mirror.seen).toHaveLength(1)
+        expect(mirror.calls(recordingRequest(id).key)).toBe(1)
         expect(mirror.unexpected).toEqual([])
-        expect(coolDown.until('musicbrainz')).toBeGreaterThan(clock)
+        expect(coolDown.until('musicbrainz')).toBe(0)
+        expect(after.body).toMatchObject({ complete: true, musicbrainz: { id: next } })
+        expect(mirror.calls(recordingRequest(next).key)).toBe(1)
       },
     )
 
