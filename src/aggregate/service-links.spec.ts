@@ -206,6 +206,34 @@ describe('summarizeServices', (): void => {
     })
   })
 
+  it('defers a service the entity does not link when the plan is incomplete', (): void => {
+    const summary = summarizeServices({
+      kind: 'track',
+      services: ['spotify', 'tidal'],
+      urls: [],
+      entity: entity([`https://open.spotify.com/track/${SPOTIFY_ID}`]),
+      complete: false,
+    })
+
+    expect(summary).toMatchObject({
+      spotify: { status: 'linked', id: SPOTIFY_ID },
+      tidal: { status: 'deferred' },
+    })
+  })
+
+  it('defers a service no edition links when the plan is incomplete', (): void => {
+    const summary = summarizeServices({
+      kind: 'album',
+      services: ['spotify'],
+      urls: [],
+      entity: entity(),
+      listing: { 'release-count': 0, releases: [] },
+      complete: false,
+    })
+
+    expect(summary).toEqual({ spotify: { status: 'deferred' } })
+  })
+
   it('defers every service without an entity when the plan is incomplete', (): void => {
     expect(
       summarizeServices({ kind: 'track', services: ['tidal'], urls: [], complete: false }),
