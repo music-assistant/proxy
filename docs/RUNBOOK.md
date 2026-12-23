@@ -551,20 +551,23 @@ stay within 120.
 - `fleet.refused.musicbrainz.background` climbing is expected while many
   installs link new libraries. `.interactive` climbing means users wait on
   the mirror: raise the cap, or lower the background share.
-- When the mirror answers `429`, `401`, `403` or a `5xx`, or does not answer at all
+- When the mirror answers `429`, `401`, `403` or a `5xx`, answers `200` with a
+  body that is not a JSON object, or does not answer at all
   (a timeout or a network error), every worker rests it and sends it nothing
   meanwhile: aggregates answer from the cache or come back `complete: false`,
   and nobody is charged for the pieces left out
   (`providers.musicbrainz.coolDownRefused`). Each rest is logged once:
   `COOL   musicbrainz rests <n>s on every worker (upstream <status>)`, or
-  `(failed fetch)`. A rest lasts the mirror's `Retry-After`, or 10 s, doubling
+  `(failed fetch)`; a `200` that is not a JSON object is logged as `503`, here
+  and in the warning below. A rest lasts the mirror's `Retry-After`, or 10 s, doubling
   up to 5 minutes while the failures continue, and starts again at 10 s after
   a quiet minute. Rests end by themselves; there is no way to end one early.
   A URL lookup (`ws/2/url`) rests the mirror only with a `429`: it carries a
   caller's own text, which the firewall may block on its own, so its other
   failures start no rest: they defer that piece, which leaves the rest of
-  that aggregate to the cache as any deferral does, and show only in the
-  warning below.
+  that aggregate to the cache as any deferral does, and show only in a
+  warning: a status in the `MIRROR` warning below, a timeout or a network error in
+  `Upstream fetch failed for musicbrainz <url>: <what failed> (logged at most once a minute per provider)`.
 - Repeated `429`s mean the cap is above what the mirror allows: lower it.
 - Any other status from the mirror than `200`, `400`, `404` or a `429` (a
   `401` or `403`, a `5xx`) is also logged by each worker, at most once a
