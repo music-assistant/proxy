@@ -255,7 +255,8 @@ export class EnvironmentVariables {
   MUSICBRAINZ_FLEET_BACKGROUND_PER_MINUTE: string = '70'
 
   // End of the rollout window: a key registered before it gets the full budget
-  // at once instead of the new-key ramp. Unset keeps the ramp for every key.
+  // at once instead of the new-key ramp. Unset or empty: the built-in window
+  // (BUILT_IN_RAMP_EXEMPT_UNTIL); a past date ramps every key registered after it.
   @WhenSet('BUDGET_RAMP_EXEMPT_UNTIL')
   @Validate(IsoDateOrZonedTimeConstraint)
   BUDGET_RAMP_EXEMPT_UNTIL?: string

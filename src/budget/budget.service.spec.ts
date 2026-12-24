@@ -12,7 +12,12 @@ import {
   buildRedisBudgetLimiters,
   budgetLimitersProvider,
 } from './budget-limiters.js'
-import { BudgetService, DEFAULT_MISS_COST, MAX_REMEMBERED_REFUSALS } from './budget.service.js'
+import {
+  BUILT_IN_RAMP_EXEMPT_UNTIL,
+  BudgetService,
+  DEFAULT_MISS_COST,
+  MAX_REMEMBERED_REFUSALS,
+} from './budget.service.js'
 
 const SETTINGS: BudgetSettings = {
   pointsPerMinute: 60,
@@ -21,8 +26,8 @@ const SETTINGS: BudgetSettings = {
   blockSeconds: 600,
 }
 
-/** Configuration without a rollout window, whatever the environment holds. */
-const NO_CONFIG = new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: '' })
+/** Configuration with the rollout window closed, whatever the environment holds. */
+const NO_CONFIG = new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: '1970-01-01' })
 
 const NOW_MS = 1_800_000_000_000
 const DAY = 86_400
@@ -103,6 +108,66 @@ describe('BudgetService', (): void => {
     await expect(
       service.charge(clientAged('fresh', 60), DEFAULT_MISS_COST, 'lrclib'),
     ).resolves.toBe(DEFAULT_MISS_COST)
+  })
+
+  describe('without BUDGET_RAMP_EXEMPT_UNTIL', (): void => {
+    const builtInEndMs = Date.parse(BUILT_IN_RAMP_EXEMPT_UNTIL)
+
+    /**
+     * A service whose configuration holds the given value, and nothing from the
+     * environment (a ConfigService falls back to process.env for an undefined key).
+     * @param value - The configured BUDGET_RAMP_EXEMPT_UNTIL.
+     * @param nowMs - The service's clock.
+     * @returns The service.
+     */
+    const serviceWith = (value: string | undefined, nowMs: number): BudgetService => {
+      const config = { get: (): string | undefined => value } as unknown as ConfigService
+      const service = new BudgetService(limiters, metrics, config)
+      service.now = (): number => nowMs
+      return service
+    }
+
+    it.each([
+      ['unset', undefined],
+      ['empty', ''],
+    ])(
+      'charges a key registered before the built-in end the base cost when %s',
+      async (_label, value): Promise<void> => {
+        const service = serviceWith(value, builtInEndMs - 60_000)
+
+        await expect(
+          service.charge(
+            { clientId: 'fresh', createdAt: builtInEndMs / 1000 - 120 },
+            DEFAULT_MISS_COST,
+            'lrclib',
+          ),
+        ).resolves.toBe(DEFAULT_MISS_COST)
+      },
+    )
+
+    it('ramps a key registered after the built-in end', async (): Promise<void> => {
+      const service = serviceWith(undefined, builtInEndMs + 120_000)
+
+      await expect(
+        service.charge(
+          { clientId: 'fresh', createdAt: builtInEndMs / 1000 + 60 },
+          DEFAULT_MISS_COST,
+          'lrclib',
+        ),
+      ).resolves.toBe(4 * DEFAULT_MISS_COST)
+    })
+
+    it('ramps a key registered inside the built-in window when a past date is set', async (): Promise<void> => {
+      const service = serviceWith('2026-01-01', builtInEndMs - 60_000)
+
+      await expect(
+        service.charge(
+          { clientId: 'fresh', createdAt: builtInEndMs / 1000 - 120 },
+          DEFAULT_MISS_COST,
+          'lrclib',
+        ),
+      ).resolves.toBe(4 * DEFAULT_MISS_COST)
+    })
   })
 
   it('ramps a key registered in the same second as a fractional BUDGET_RAMP_EXEMPT_UNTIL', async (): Promise<void> => {

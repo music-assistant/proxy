@@ -53,7 +53,7 @@ describe('budget against a real Valkey', (): void => {
         insurance += 1
       }),
       new MetricsService(),
-      new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: '' }),
+      new ConfigService({ BUDGET_RAMP_EXEMPT_UNTIL: '1970-01-01' }),
     )
   })
 

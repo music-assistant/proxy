@@ -399,7 +399,7 @@ Two less obvious cases are charged too: a Spotify or Apple Music playlist page w
 
 - **Sustained:** 60 points per 60 seconds.
 - **Burst:** a further 300 points per 600 seconds, used once the sustained window is spent. Spending it all blocks the client for 600 seconds.
-- **Ramp:** a key pays 4× for its first 24 hours after registration, 2× until 72 hours, then 1×. At a miss cost of 2, a new install leads at most 7 misses a minute in the sustained window and an established one 30. A deployment can exempt keys registered before a set date (`BUDGET_RAMP_EXEMPT_UNTIL`, used for the rollout weeks): those pay 1× from the start.
+- **Ramp:** a key pays 4× for its first 24 hours after registration, 2× until 72 hours, then 1×. At a miss cost of 2, a new install leads at most 7 misses a minute in the sustained window and an established one 30. Keys registered before the end of the rollout window (`BUDGET_RAMP_EXEMPT_UNTIL`, 2027-02-01 unless the deployment sets another date) pay 1× from the start.
 - The answer when the budget runs out is the `429` above, with the proxy's own `Retry-After`.
 
 Keep the key. A new key starts the ramp again.

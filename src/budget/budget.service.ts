@@ -24,6 +24,13 @@ const BLOCK_TOLERANCE_MS = 1000
 export const MAX_REMEMBERED_REFUSALS = 10_000
 
 /**
+ * End of the rollout window when BUDGET_RAMP_EXEMPT_UNTIL is unset or empty:
+ * Music Assistant 2.12 turns the proxy on for every install, and each one
+ * registers a new key.
+ */
+export const BUILT_IN_RAMP_EXEMPT_UNTIL = '2027-02-01'
+
+/**
  * Converts a wait to a `Retry-After` value.
  * @param ms - The wait in milliseconds.
  * @returns Whole seconds, at least 1.
@@ -56,10 +63,11 @@ export class BudgetService {
   private readonly refusedUntil = new Map<string, number>()
 
   /**
-   * End of the rollout window (BUDGET_RAMP_EXEMPT_UNTIL), in whole epoch seconds
-   * like the `created_at` claim it is compared with.
+   * End of the rollout window (BUDGET_RAMP_EXEMPT_UNTIL, else
+   * BUILT_IN_RAMP_EXEMPT_UNTIL), in whole epoch seconds like the `created_at`
+   * claim it is compared with.
    */
-  private readonly rampExemptUntilSec: number | undefined
+  private readonly rampExemptUntilSec: number
 
   /** The clock the ramp and the remembered refusals read; replaceable in specs. */
   now: () => number = (): number => Date.now()
@@ -69,8 +77,9 @@ export class BudgetService {
     private readonly metrics: MetricsService,
     configService: ConfigService,
   ) {
-    const exemptUntil = configService.get<string>('BUDGET_RAMP_EXEMPT_UNTIL')
-    this.rampExemptUntilSec = exemptUntil ? Math.floor(Date.parse(exemptUntil) / 1000) : undefined
+    const exemptUntil =
+      configService.get<string>('BUDGET_RAMP_EXEMPT_UNTIL') || BUILT_IN_RAMP_EXEMPT_UNTIL
+    this.rampExemptUntilSec = Math.floor(Date.parse(exemptUntil) / 1000)
   }
 
   /**
