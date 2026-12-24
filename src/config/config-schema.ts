@@ -256,7 +256,7 @@ export class EnvironmentVariables {
 
   // End of the rollout window: a key registered before it gets the full budget
   // at once instead of the new-key ramp. Unset or empty: the built-in window
-  // (BUILT_IN_RAMP_EXEMPT_UNTIL); a past date ramps every key.
+  // (BUILT_IN_RAMP_EXEMPT_UNTIL); a past date ramps every key registered after it.
   @WhenSet('BUDGET_RAMP_EXEMPT_UNTIL')
   @Validate(IsoDateOrZonedTimeConstraint)
   BUDGET_RAMP_EXEMPT_UNTIL?: string
