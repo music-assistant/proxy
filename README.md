@@ -11,7 +11,7 @@ The proxy answers each request once for everyone and keeps the app keys on the s
 
 ## How Music Assistant uses it
 
-Music Assistant sends shared, public lookups through the proxy: catalog searches, artist and album details, artwork, lyrics and radio directories. Each answer is cached once for every install. A user's own library, playlists and playback stay between the install and the service, and the app-level API keys live on the proxy, so an install never sends a provider key or a user's token to it.
+Music Assistant sends shared, public lookups through the proxy: catalog searches, artist and album details, artwork, lyrics and radio directories. Each answer is cached once and shared by every install. A user's own library, playlists and playback stay between the install and the service, and the app-level API keys live on the proxy, so an install never sends a provider key or a user's token to it.
 
 The contract an install codes against is [docs/INTERFACE.md](docs/INTERFACE.md). Its section [What MA keeps calling directly](docs/INTERFACE.md#what-ma-keeps-calling-directly) lists what never goes through the proxy.
 
