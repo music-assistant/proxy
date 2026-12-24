@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.3](https://github.com/music-assistant/proxy/compare/v1.2.2...v1.2.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **budget:** give new keys the full budget during the 2.12 rollout ([#232](https://github.com/music-assistant/proxy/issues/232)) ([0d2ddc3](https://github.com/music-assistant/proxy/commit/0d2ddc33039cbf0c1d03118cd19bbdc77f34a204))
+
 ## [1.2.2](https://github.com/music-assistant/proxy/compare/v1.2.1...v1.2.2) (2026-12-23)
 
 
