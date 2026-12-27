@@ -1441,7 +1441,15 @@ describe('GET /v1/aggregate/{kind}', (): void => {
         return take(provider)
       })
 
+      const deferrals = (reason: 'other' | 'upstream'): Promise<number> =>
+        metricValue(metrics, `aggregate_deferrals_total{kind="track",reason="${reason}"}`)
+      const local = await deferrals('other')
+      const upstream = await deferrals('upstream')
       const first = await get(`/v1/aggregate/track?mbid=${id}`)
+      expect(mirror.calls(recordingRequest(id).key)).toBe(0)
+      expect(await deferrals('other')).toBe(local + 1)
+      expect(await deferrals('upstream')).toBe(upstream)
+
       const next = await get(`/v1/aggregate/track?mbid=${id}`)
 
       expect(first.body.complete).toBe(false)

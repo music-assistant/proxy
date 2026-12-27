@@ -377,7 +377,7 @@ export class MetricsService {
   )
   private readonly authFailOpenTokensMetric = this.counter(
     'auth_fail_open_tokens',
-    'Tokens issued while registration lookup was unavailable',
+    'Fail-open registration lookup decisions before token signing',
   )
   private readonly authAddressLimitUnavailableMetric = this.counter(
     'auth_address_limit_unavailable',
@@ -802,8 +802,7 @@ export class MetricsService {
   }
 
   /**
-   * Records a token issued without a registration lookup because Postgres
-   * could not be reached (the fail-open path).
+   * Records a fail-open registration lookup decision before token signing.
    */
   failOpenToken(): void {
     this.authCounters.failOpenTokens += 1

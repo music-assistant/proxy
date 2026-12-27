@@ -32,7 +32,7 @@ Each row names one metric family. A dash means no application labels.
 | `ma_proxy_budget_rejected_total` | provider | Misses denied by client budget |
 | `ma_proxy_minter_forced_refresh_total` | provider | Token refreshes forced by upstream refusal |
 | `ma_proxy_pace_refused_total` | provider | Misses refused by provider request pacing |
-| `ma_proxy_auth_fail_open_tokens_total` | — | Tokens issued while registration lookup was unavailable |
+| `ma_proxy_auth_fail_open_tokens_total` | — | Fail-open registration lookup decisions before token signing. For successful issuance use `ma_proxy_tokens_issued_total{mode="fail_open"}` |
 | `ma_proxy_auth_address_limit_unavailable_total` | — | Auth requests allowed without an address limit verdict |
 | `ma_proxy_auth_proxy_tokens_rejected_total` | — | Tokens claiming this issuer that failed verification |
 | `ma_proxy_budget_insurance_total` | — | In-memory fallback limiter calls, possibly multiple per request |

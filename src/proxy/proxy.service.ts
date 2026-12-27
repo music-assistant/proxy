@@ -1725,6 +1725,7 @@ export class ProxyService {
     this.logger.debug(`PACED  ${request.provider} ${request.method} ${request.safePath}`)
     return {
       status: 429,
+      refusal: 'other',
       headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(Math.ceil(waitMs / 1000)) },
       body: Buffer.from(GENERIC_ERROR_BODY),
       cache: 'MISS',
