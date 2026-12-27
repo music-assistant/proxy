@@ -1,0 +1,1284 @@
+{
+  "title": "Music Assistant Proxy",
+  "uid": "ma-proxy",
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "15s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "worker",
+        "label": "Worker",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "ma-proxy-prom"
+        },
+        "query": "label_values(up{job=\"ma-proxy\"}, instance)",
+        "definition": "label_values(up{job=\"ma-proxy\"}, instance)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "type": "query",
+        "name": "provider",
+        "label": "Provider",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "ma-proxy-prom"
+        },
+        "query": "label_values(ma_proxy_cache_hit_total{job=\"ma-proxy\"}, provider)",
+        "definition": "label_values(ma_proxy_cache_hit_total{job=\"ma-proxy\"}, provider)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "type": "query",
+        "name": "kind",
+        "label": "Kind",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "ma-proxy-prom"
+        },
+        "query": "label_values(ma_proxy_aggregates_total{job=\"ma-proxy\"}, kind)",
+        "definition": "label_values(ma_proxy_aggregates_total{job=\"ma-proxy\"}, kind)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Service",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 2,
+      "title": "Request throughput",
+      "description": "Finished requests and disconnects per second by route.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route) (rate(ma_proxy_http_requests_total{job=\"ma-proxy\",instance=~\"$worker\"}[5m]))",
+          "legendFormat": "{{route}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Server errors",
+      "description": "Responses with a 5xx status per second.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route) (rate(ma_proxy_http_requests_total{job=\"ma-proxy\",instance=~\"$worker\",status_class=\"5xx\"}[5m]))",
+          "legendFormat": "{{route}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Requests in flight",
+      "description": "Requests that have entered middleware and have yet to finish or disconnect.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum (ma_proxy_http_requests_in_flight{job=\"ma-proxy\",instance=~\"$worker\"})",
+          "legendFormat": "Requests in flight",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Response latency",
+      "description": "Five-minute client latency across selected workers, including aborted requests.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(ma_proxy_http_request_duration_seconds_bucket{job=\"ma-proxy\",instance=~\"$worker\"}[5m])))",
+          "legendFormat": "p50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ma_proxy_http_request_duration_seconds_bucket{job=\"ma-proxy\",instance=~\"$worker\"}[5m])))",
+          "legendFormat": "p95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ma_proxy_http_request_duration_seconds_bucket{job=\"ma-proxy\",instance=~\"$worker\"}[5m])))",
+          "legendFormat": "p99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "Providers",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 7,
+      "title": "Attempt latency · p95",
+      "description": "Each outbound hop through body completion or cancellation.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,provider) (rate(ma_proxy_upstream_request_duration_seconds_bucket{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])))",
+          "legendFormat": "{{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "Throttled attempts",
+      "description": "HTTP 429 responses per second. Each provider starts at zero.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(ma_proxy_upstream_requests_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\",outcome=\"429\"}[5m]))",
+          "legendFormat": "{{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "title": "Attempt outcomes",
+      "description": "Includes retries and redirects. A cache hit adds no attempts.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider,outcome) (rate(ma_proxy_upstream_requests_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m]))",
+          "legendFormat": "{{provider}} · {{outcome}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "title": "Cool-down remaining",
+      "description": "Longest local rest among selected workers.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (provider) (ma_proxy_cool_down_remaining_seconds{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"})",
+          "legendFormat": "{{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 23,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "Cache",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 12,
+      "title": "Cache answer shares",
+      "description": "Hit and stale fractions of hit + stale + miss classifications, excluding bypasses. Empty without answers.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(ma_proxy_cache_hit_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])) / ((sum by (provider) (rate(ma_proxy_cache_hit_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])) + sum by (provider) (rate(ma_proxy_cache_stale_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])) + sum by (provider) (rate(ma_proxy_cache_miss_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m]))) > 0)",
+          "legendFormat": "hit · {{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (provider) (rate(ma_proxy_cache_stale_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])) / ((sum by (provider) (rate(ma_proxy_cache_hit_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])) + sum by (provider) (rate(ma_proxy_cache_stale_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])) + sum by (provider) (rate(ma_proxy_cache_miss_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m]))) > 0)",
+          "legendFormat": "stale · {{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 31,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "title": "Flight joins",
+      "description": "Joins per second. One caller may retry a refused leader.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(ma_proxy_coalesced_total{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m]))",
+          "legendFormat": "{{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 31,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "title": "Join wait · p95",
+      "description": "Time awaiting an existing flight, including failed joins.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,provider) (rate(ma_proxy_single_flight_wait_seconds_bucket{job=\"ma-proxy\",instance=~\"$worker\",provider=~\"$provider\"}[5m])))",
+          "legendFormat": "{{provider}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "title": "Active flights",
+      "description": "Leaders on each worker.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ma_proxy_single_flight_in_flight{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 38,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "type": "row",
+      "title": "Aggregation",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 17,
+      "title": "Completion share",
+      "description": "Complete answers divided by all answers of this kind. No value when idle.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kind) (rate(ma_proxy_aggregates_total{job=\"ma-proxy\",instance=~\"$worker\",kind=~\"$kind\",result=\"complete\"}[5m])) / (sum by (kind) (rate(ma_proxy_aggregates_total{job=\"ma-proxy\",instance=~\"$worker\",kind=~\"$kind\"}[5m])) > 0)",
+          "legendFormat": "{{kind}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 46,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "title": "First deferrals",
+      "description": "One reason per incomplete answer across selected workers.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kind,reason) (rate(ma_proxy_aggregate_deferrals_total{job=\"ma-proxy\",instance=~\"$worker\",kind=~\"$kind\"}[5m]))",
+          "legendFormat": "{{kind}} · {{reason}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 46,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "title": "Answer duration · p95",
+      "description": "Service time including cache-only work.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,kind) (rate(ma_proxy_aggregate_duration_seconds_bucket{job=\"ma-proxy\",instance=~\"$worker\",kind=~\"$kind\"}[5m])))",
+          "legendFormat": "{{kind}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "title": "Fan-out · p95",
+      "description": "Estimated piece attempts per answer including cache-only attempts.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,kind) (rate(ma_proxy_aggregate_fan_out_bucket{job=\"ma-proxy\",instance=~\"$worker\",kind=~\"$kind\"}[5m])))",
+          "legendFormat": "{{kind}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 53,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "type": "row",
+      "title": "Infrastructure",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 60,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 22,
+      "title": "Worker availability",
+      "description": "One means the last scrape succeeded. Zero means it failed.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "title": "CPU cores",
+      "description": "CPU seconds per second per worker.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(process_cpu_seconds_total{job=\"ma-proxy\",instance=~\"$worker\"}[5m])",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 61,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 24,
+      "title": "Worker memory",
+      "description": "Resident and used V8 heap bytes.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_resident_memory_bytes{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "RSS · {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "nodejs_heap_size_used_bytes{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "Heap · {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 68,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "title": "Event loop lag",
+      "description": "Most recent observed delay per worker.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nodejs_eventloop_lag_seconds{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 68,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 26,
+      "title": "Storage failures",
+      "description": "Failed adapter operations per second.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (store,operation) (rate(ma_proxy_store_errors_total{job=\"ma-proxy\",instance=~\"$worker\"}[5m]))",
+          "legendFormat": "{{store}} · {{operation}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 75,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "title": "Fail-open issuance",
+      "description": "Signed tokens returned without confirmed registration.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (mode) (rate(ma_proxy_tokens_issued_total{job=\"ma-proxy\",instance=~\"$worker\",mode=\"fail_open\"}[5m]))",
+          "legendFormat": "{{mode}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 75,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 28,
+      "title": "Registration queues",
+      "description": "Maximum fresh sample per shared queue. Gaps indicate unknown depth.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (queue) (ma_proxy_registration_queue_depth{job=\"ma-proxy\",instance=~\"$worker\"})",
+          "legendFormat": "{{queue}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 82,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 29,
+      "title": "Apple token expiry",
+      "description": "Negative values indicate expiry. Missing when unreadable or unconfigured.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ma_proxy_credentials_apple_music_token_days_to_expiry{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 82,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "d",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ]
+}

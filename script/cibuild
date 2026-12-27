@@ -14,3 +14,8 @@ pnpm test
 pnpm build
 # Known advisories in production dependencies fail the build.
 pnpm audit --prod --audit-level high
+
+# The GitHub runner provides Docker for the isolated two-worker smoke test.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  bash observability/check --smoke
+fi

@@ -1,3 +1,4 @@
+import { metricValue } from '../../test/metric-value.js'
 import { type INestApplication, Logger } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import { RateLimiterMemory } from 'rate-limiter-flexible'
@@ -297,12 +298,16 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       // That 503 rested the mirror; the budget refusal comes after the rest.
       clock = coolDown.until('musicbrainz') + 1
       mirror.clearSeen()
+      const count = (): Promise<number> =>
+        metricValue(metrics, 'aggregate_deferrals_total{kind="album",reason="budget"}')
+      const initial = await count()
       refuseBudget(37)
 
       const res = await get(path)
 
       expect(res.status).toBe(200)
       expect(res.body).toEqual(fixture.answer)
+      expect(await count()).toBe(initial + 1)
       expect(mirror.seen).toEqual([])
     })
   })
@@ -639,6 +644,9 @@ describe('GET /v1/aggregate/{kind}', (): void => {
 
   describe('deferred pieces', (): void => {
     it('answers complete: false when a piece fails, and walks the rest from the cache only', async (): Promise<void> => {
+      const count = (): Promise<number> =>
+        metricValue(metrics, 'aggregate_deferrals_total{kind="album",reason="upstream"}')
+      const initial = await count()
       const id = mbid(70)
       const url = 'https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE'
       mirror.answer({ [releaseRequest(id).key]: { status: 503 } })
@@ -658,6 +666,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       })
       // The URL lookup was a miss after the deferral, so it was not fetched.
       expect(mirror.seen).toHaveLength(1)
+      expect(await count()).toBe(initial + 1)
     })
 
     it('still uses a cached answer after a deferral, without naming an entity', async (): Promise<void> => {
@@ -711,8 +720,16 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       })
       await get(`/v1/aggregate/track?mbid=${a}`).expect(200)
 
+      const attempts = (): Promise<number> =>
+        metricValue(metrics, 'upstream_request_duration_seconds_count{provider="musicbrainz"}')
+      const initial = await attempts()
+      const deferrals = (): Promise<number> =>
+        metricValue(metrics, 'aggregate_deferrals_total{kind="track",reason="cool_down"}')
+      const before = await deferrals()
       const res = await get(`/v1/aggregate/track?mbid=${b}`)
 
+      expect(await attempts()).toBe(initial)
+      expect(await deferrals()).toBe(before)
       expect(res.body).toMatchObject({ complete: true, musicbrainz: { id: b, via: 'mbid' } })
       expect(mirror.calls(recordingRequest(b).key)).toBe(1)
     })
@@ -1519,6 +1536,9 @@ describe('GET /v1/aggregate/{kind}', (): void => {
 
     it('answers with what it has at the deadline, and the piece in flight is stored for the next caller', async (): Promise<void> => {
       aggregates.deadlineMs = 100
+      const deadlines = (): Promise<number> =>
+        metricValue(metrics, 'aggregate_deferrals_total{kind="track",reason="deadline"}')
+      const initial = await deadlines()
       const id = mbid(120)
       mirror.answer({ [recordingRequest(id).key]: { ...ok({ id }), delayMs: 400 } })
 
@@ -1529,6 +1549,7 @@ describe('GET /v1/aggregate/{kind}', (): void => {
       const next = await get(`/v1/aggregate/track?mbid=${id}`)
 
       expect(late.body).toMatchObject({ complete: false, musicbrainz: { id: null, responses: {} } })
+      expect(await deadlines()).toBe(initial + 1)
       expect(tookMs).toBeLessThan(400)
       expect(next.body).toMatchObject({ complete: true, musicbrainz: { id } })
       expect(mirror.calls(recordingRequest(id).key)).toBe(1)

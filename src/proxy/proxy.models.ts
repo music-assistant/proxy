@@ -30,6 +30,8 @@ export interface UpstreamResponse {
 export type CacheStatus = 'HIT' | 'MISS' | 'STALE' | 'BYPASS'
 
 export interface ProxyResult {
+  /** Internal context for aggregate diagnostics only. */
+  refusal?: 'cool_down' | 'worker_memory' | 'body_size' | 'other'
   status: number
   headers: Record<string, string>
   body: Buffer

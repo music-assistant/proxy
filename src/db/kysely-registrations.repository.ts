@@ -1,3 +1,4 @@
+import { MetricsService } from '../metrics/metrics.service.js'
 import { Inject, Injectable } from '@nestjs/common'
 import { type Kysely, type Selectable, sql } from 'kysely'
 import { KYSELY_PRIMARY, KYSELY_REPLICA, type ReadonlyDatabase } from './db.constants.js'
@@ -35,11 +36,21 @@ export class KyselyRegistrationsRepository implements RegistrationsRepository {
   constructor(
     @Inject(KYSELY_PRIMARY) private readonly primary: Kysely<Database>,
     @Inject(KYSELY_REPLICA) private readonly replica: ReadonlyDatabase,
+    private readonly metrics?: MetricsService,
   ) {}
+
+  private async query<T>(operation: 'read' | 'write' | 'ping', run: () => Promise<T>): Promise<T> {
+    try {
+      return await withAvailability(run)
+    } catch (error) {
+      this.metrics?.storeError('postgres', operation)
+      throw error
+    }
+  }
 
   /** @inheritdoc */
   async insertIfAbsent(registration: NewRegistration): Promise<boolean> {
-    const result = await withAvailability(() =>
+    const result = await this.query('write', () =>
       this.primary
         .insertInto('registrations')
         .values({
@@ -59,7 +70,7 @@ export class KyselyRegistrationsRepository implements RegistrationsRepository {
   /** @inheritdoc */
   async findByClientId(clientId: string, options?: FindOptions): Promise<Registration | undefined> {
     const source: ReadonlyDatabase = options?.primary === true ? this.primary : this.replica
-    const row = await withAvailability(() =>
+    const row = await this.query('read', () =>
       source
         .selectFrom('registrations')
         .selectAll()
@@ -71,12 +82,12 @@ export class KyselyRegistrationsRepository implements RegistrationsRepository {
 
   /** @inheritdoc */
   async pingPrimary(): Promise<void> {
-    await withAvailability(() => sql`select 1`.execute(this.primary))
+    await this.query('ping', () => sql`select 1`.execute(this.primary))
   }
 
   /** @inheritdoc */
   async listRevokedIds(): Promise<string[]> {
-    const rows = await withAvailability(() =>
+    const rows = await this.query('read', () =>
       this.replica
         .selectFrom('registrations')
         .select('client_id')
@@ -94,7 +105,7 @@ export class KyselyRegistrationsRepository implements RegistrationsRepository {
       const values = sql.join(
         chunk.map((entry) => sql`(${entry.clientId}::text, ${entry.seenAt}::timestamptz)`),
       )
-      await withAvailability(() =>
+      await this.query('write', () =>
         sql`
           update registrations as r
           set last_seen_at = v.seen_at

@@ -1,3 +1,4 @@
+import { installHttpMetrics } from '../src/metrics/http-metrics.js'
 import type { INestApplication, Type } from '@nestjs/common'
 import { Test, type TestingModule, type TestingModuleBuilder } from '@nestjs/testing'
 import RedisMock from 'ioredis-mock'
@@ -138,6 +139,7 @@ export async function createTestApp(options: TestAppOptions): Promise<TestApp> {
   // The production adapter, so specs exercise the routing production runs
   // (case-sensitive), not Express's default.
   const app = moduleRef.createNestApplication(createHttpAdapter(), HTTP_APP_OPTIONS)
+  installHttpMetrics(app)
   await app.init()
   // Specs call sync() when they need another worker's cool-downs: a tick
   // racing a spec's reset of the stores could carry a rest into the next test.

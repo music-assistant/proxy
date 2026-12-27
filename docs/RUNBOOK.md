@@ -19,7 +19,7 @@ port):
   and `appleMusicToken` (`unconfigured`, `ok`, `expiring`, `expired` or
   `unknown`). It never fails on these: a degraded dependency does not take a
   worker out of rotation.
-- `GET /metrics` — a JSON snapshot for **this worker only**:
+- `GET /metrics` defaults to JSON. See the [Prometheus reference](METRICS.md) and [alert runbooks](../observability/README.md). The snapshot covers **this worker only**.
   - `auth.postgresDownSeconds` and `auth.failOpenTokens`
   - `auth.proxyTokensRejected` (proxy tokens that failed verification:
     expired, or signed with a key this worker does not accept; a jump after a

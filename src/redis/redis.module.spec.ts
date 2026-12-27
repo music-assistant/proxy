@@ -1,4 +1,6 @@
-import { closeClient } from './redis.module.js'
+import { Redis } from 'ioredis'
+import { MetricsService } from '../metrics/metrics.service.js'
+import { closeClient, observeStateCommands } from './redis.module.js'
 
 /**
  * A client whose QUIT behaves as given.
@@ -50,3 +52,28 @@ describe('closeClient', (): void => {
     expect(Date.now() - started).toBeLessThan(1000)
   })
 })
+
+it.each([true, false])(
+  'counts one logical script outcome when NOSCRIPT retry succeeds=%s',
+  async (success) => {
+    const metrics = new MetricsService()
+    const client = new Redis({ lazyConnect: true })
+    client.defineCommand('testScript', { numberOfKeys: 0, lua: 'return 1' })
+    let sends = 0
+    client.sendCommand = (command): unknown => {
+      if (++sends === 1) command.reject(new Error('NOSCRIPT'))
+      else if (success) command.resolve(1)
+      else command.reject(new Error('failed write'))
+      return command.promise
+    }
+    observeStateCommands(client, metrics)
+    const result = (client as Redis & { testScript: () => Promise<number> }).testScript()
+    if (success) await expect(result).resolves.toBe(1)
+    else await expect(result).rejects.toThrow('failed write')
+    expect(sends).toBe(2)
+    expect(await metrics.prometheus()).toContain(
+      `ma_proxy_store_errors_total{store="state",operation="command"} ${success ? 0 : 1}\n`,
+    )
+    client.disconnect()
+  },
+)

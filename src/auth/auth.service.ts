@@ -83,6 +83,7 @@ interface RegistrationRequest {
 
 /** What a registration stored: the answer to it and to every replay. */
 interface StoredRegistration {
+  queued?: boolean
   /** True only for the request that created it. */
   created: boolean
   /** Epoch milliseconds. */
@@ -199,8 +200,16 @@ export class AuthService {
     body: unknown,
     ipHash: string,
   ): Promise<{ status: 200 | 201; body: RegistrationResponse }> {
-    const request = this.parseRegistration(body)
-    const stored = await this.persistOrQueue(request, ipHash)
+    let request: RegistrationRequest
+    let stored: StoredRegistration
+    try {
+      request = this.parseRegistration(body)
+      stored = await this.persistOrQueue(request, ipHash)
+    } catch (error) {
+      this.metrics.registration('failed')
+      throw error
+    }
+    this.metrics.registration(stored.queued ? 'queued' : stored.created ? 'new' : 'existing')
     return {
       status: stored.created ? 201 : 200,
       body: {
@@ -352,6 +361,7 @@ export class AuthService {
         createdAt: row.createdAtMs,
       })
       return {
+        queued: queued.created,
         created: queued.created,
         createdAtMs: queued.registration.createdAt,
         softwareId: queued.registration.softwareId,
@@ -470,6 +480,7 @@ export class AuthService {
       await this.state.recordLastSeen(clientId)
     }
 
+    this.metrics.tokenIssued(createdAt.known)
     return { access_token: accessToken, token_type: 'Bearer', expires_in: this.tokenTtlSec }
   }
 

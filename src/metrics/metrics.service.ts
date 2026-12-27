@@ -1,3 +1,7 @@
+import { registerRuntime } from './runtime.js'
+import { Counter, Gauge, Histogram, Registry } from '@prometheus-io/client'
+import { MINTERS } from '../minting/minter-definitions.js'
+import { PROVIDERS } from '../providers/provider-registry.js'
 import { Injectable } from '@nestjs/common'
 
 interface ProviderCounters {
@@ -21,6 +25,18 @@ interface ProviderCounters {
   paceRefused: number
 }
 
+export type Deferral =
+  | 'deadline'
+  | 'budget'
+  | 'points'
+  | 'fleet'
+  | 'cool_down'
+  | 'body_size'
+  | 'aggregate_size'
+  | 'worker_memory'
+  | 'upstream'
+  | 'other'
+
 type CounterName = keyof ProviderCounters
 
 /** Whether a fleet-capped miss was background work (`priority=low`) or a user's. */
@@ -31,10 +47,437 @@ export type AggregatePieceResult = 'hit' | 'miss' | 'stale' | 'deferred'
 
 /**
  * In-memory per-provider counters for proxy observability.
- * Exposes a JSON snapshot consumed by the metrics endpoint.
+ * Exposes JSON and Prometheus snapshots for the metrics endpoint.
  */
 @Injectable()
 export class MetricsService {
+  private readonly registry = new Registry()
+  private duration<L extends string>(name: string, help: string, ...labelNames: L[]): Histogram<L> {
+    return new Histogram<L>({
+      name: 'ma_proxy_' + name + '_seconds',
+      help,
+      labelNames,
+      registers: [this.registry],
+      buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 5, 6, 10, 30],
+    })
+  }
+  private readonly httpRequests = this.counter(
+    'http_requests',
+    'Client responses or disconnects',
+    'route',
+    'status_class',
+  )
+  private readonly httpDuration = this.duration(
+    'http_request_duration',
+    'Client request lifetime in seconds',
+    'route',
+  )
+  private readonly active = new Gauge({
+    name: 'ma_proxy_http_requests_in_flight',
+    help: 'Unfinished client requests',
+    labelNames: ['route'] as const,
+    registers: [this.registry],
+  })
+
+  /**
+   * Starts timing a client request.
+   * @param route Bounded route group.
+   * @returns Completion observer.
+   */
+  beginHttp(route: string): (status: string) => void {
+    const stop = this.httpDuration.startTimer({ route })
+    this.active.inc({ route })
+    return (status_class: string): void => {
+      this.active.dec({ route })
+      this.httpRequests.inc({ route, status_class })
+      stop()
+    }
+  }
+
+  private readonly attempts = this.counter(
+    'upstream_requests',
+    'Network attempts through body completion or cancellation',
+    'provider',
+    'outcome',
+  )
+  private readonly attemptDuration = this.duration(
+    'upstream_request_duration',
+    'Time per provider attempt in seconds',
+    'provider',
+  )
+
+  /**
+   * Starts timing one network hop.
+   * @param provider Registered provider.
+   * @returns A completion observer for the response or failure.
+   */
+  beginAttempt(
+    provider: string,
+  ): (result: number | 'timeout' | 'cancelled' | 'network_error') => void {
+    const stop = this.attemptDuration.startTimer({ provider })
+    return (result): void => {
+      const outcome =
+        typeof result === 'number'
+          ? result === 429
+            ? '429'
+            : Math.floor(result / 100) + 'xx'
+          : result
+      this.attempts.inc({ provider, outcome })
+      stop()
+    }
+  }
+
+  private readonly aggregateTime = this.duration(
+    'aggregate_duration',
+    'Time spent answering an aggregate in seconds',
+    'kind',
+  )
+  private readonly fanOut = new Histogram({
+    name: 'ma_proxy_aggregate_fan_out',
+    help: 'Piece attempts per aggregate answer',
+    labelNames: ['kind'] as const,
+    registers: [this.registry],
+    buckets: [0, 1, 2, 3, 5, 8, 13, 21],
+  })
+  private readonly deferrals = this.counter(
+    'aggregate_deferrals',
+    'First cause per incomplete aggregate',
+    'kind',
+    'reason',
+  )
+
+  /**
+   * Records observations once at the answer boundary.
+   * @param kind Aggregate kind.
+   * @param start Monotonic start in milliseconds.
+   * @param attempts Piece attempts, including cache-only reads.
+   * @param reason First deferral, absent for complete answers.
+   */
+  aggregateAnswer(kind: string, start: number, attempts: number, reason?: Deferral): void {
+    this.aggregateTime.observe({ kind }, (performance.now() - start) / 1000)
+    this.fanOut.observe({ kind }, attempts)
+    if (reason) this.deferrals.inc({ kind, reason })
+  }
+
+  private readonly waits = this.duration(
+    'single_flight_wait',
+    'Time joining an existing flight in seconds',
+    'provider',
+  )
+
+  /**
+   * Observes a join through resolution or rejection.
+   * @param provider Provider being fetched.
+   * @returns Completion callback.
+   */
+  beginWait(provider: string): () => void {
+    this.coalesced(provider)
+    return this.waits.startTimer({ provider })
+  }
+
+  /**
+   * Registers local state readers once when the proxy is constructed.
+   * @param flights Current leader count.
+   * @param remaining Local seconds until the provider resumes.
+   */
+  registerProxyGauges(flights: () => number, remaining: (provider: string) => number): void {
+    new Gauge({
+      name: 'ma_proxy_single_flight_in_flight',
+      help: 'Active single-flight leaders',
+      registers: [this.registry],
+      collect(): void {
+        this.set(flights())
+      },
+    })
+    new Gauge({
+      name: 'ma_proxy_cool_down_remaining_seconds',
+      help: 'Local provider rest remaining in seconds',
+      labelNames: ['provider'] as const,
+      registers: [this.registry],
+      collect(): void {
+        for (const provider of Object.keys(PROVIDERS))
+          this.set({ provider }, Math.max(0, remaining(provider)))
+      },
+    })
+  }
+
+  private readonly lookups = this.duration(
+    'cache_lookup_duration',
+    'Cache Valkey read duration in seconds',
+  )
+  private readonly errors = this.counter(
+    'store_errors',
+    'Failed storage operations',
+    'store',
+    'operation',
+  )
+
+  /** @returns A completion callback for a cache read. */
+  beginLookup(): () => void {
+    return this.lookups.startTimer()
+  }
+
+  /**
+   * Counts one failed adapter operation.
+   * @param store Store role.
+   * @param operation Bounded operation class.
+   */
+  storeError(
+    store: 'cache' | 'state' | 'postgres',
+    operation: 'read' | 'write' | 'delete' | 'ping' | 'command',
+  ): void {
+    this.errors.inc({ store, operation })
+  }
+
+  /**
+   * Reads only the local maintenance sample.
+   * @param read Last fresh queue depths.
+   */
+  registerQueues(read: () => { pending: number; dead: number } | undefined): void {
+    this.registry.removeSingleMetric('ma_proxy_registration_queue_depth')
+    new Gauge({
+      name: 'ma_proxy_registration_queue_depth',
+      help: 'Recent registration queue entries',
+      labelNames: ['queue'] as const,
+      registers: [this.registry],
+      collect(): void {
+        this.reset()
+        const depths = read()
+        if (depths) {
+          this.set({ queue: 'pending' }, depths.pending)
+          this.set({ queue: 'dead' }, depths.dead)
+        }
+      },
+    })
+  }
+
+  private readonly registrations = this.counter(
+    'registrations',
+    'Registration service decisions',
+    'outcome',
+  )
+  private readonly issued = this.counter('tokens_issued', 'Signed proxy tokens issued', 'mode')
+
+  /**
+   * Records a registration decision once per service invocation.
+   * @param outcome Storage decision or refusal.
+   */
+  registration(outcome: 'new' | 'existing' | 'queued' | 'failed'): void {
+    this.registrations.inc({ outcome })
+  }
+
+  /**
+   * Records a successfully issued token.
+   * @param known Whether registration was confirmed.
+   */
+  tokenIssued(known: boolean): void {
+    this.issued.inc({ mode: known ? 'normal' : 'fail_open' })
+  }
+
+  private readonly postgres = new Gauge({
+    name: 'ma_proxy_auth_postgres_down_seconds',
+    help: 'Seconds the primary has been unreachable',
+    registers: [this.registry],
+  })
+  private expiry?: Gauge
+
+  private counter<L extends string>(name: string, help: string, ...labelNames: L[]): Counter<L> {
+    return new Counter<L>({
+      name: 'ma_proxy_' + name + '_total',
+      help,
+      labelNames,
+      registers: [this.registry],
+    })
+  }
+  private readonly cacheHitMetric = this.counter(
+    'cache_hit',
+    'Fresh cache answers, including a successful second check',
+    'provider',
+  )
+  private readonly cacheMissMetric = this.counter(
+    'cache_miss',
+    'Answers classified as MISS, including some upstream errors',
+    'provider',
+  )
+  private readonly cacheStaleMetric = this.counter(
+    'cache_stale',
+    'Stale answers served',
+    'provider',
+  )
+  private readonly coalescedMetric = this.counter(
+    'coalesced',
+    'Callers joining an existing in-flight fetch on this worker',
+    'provider',
+  )
+  private readonly upstreamErrorMetric = this.counter(
+    'upstream_error',
+    'Fetch failures, 429, 5xx and selected provider failures',
+    'provider',
+  )
+  private readonly rejectedMetric = this.counter(
+    'rejected',
+    'Provider resolution failures, either unknown or unconfigured',
+    'reason',
+  )
+  private readonly bypassMetric = this.counter('bypass', 'Requests bypassing the cache', 'provider')
+  private readonly credentialRejectedMetric = this.counter(
+    'credential_rejected',
+    'Client-supplied credentials refused',
+    'provider',
+  )
+  private readonly pathRejectedMetric = this.counter(
+    'path_rejected',
+    'Unsafe or disallowed paths refused',
+    'provider',
+  )
+  private readonly bypassRefusedMetric = this.counter(
+    'bypass_refused',
+    'Cache bypass denied to protect an app credential',
+    'provider',
+  )
+  private readonly coolDownRefusedMetric = this.counter(
+    'cool_down_refused',
+    'Requests refused during a cool-down without stale fallback',
+    'provider',
+  )
+  private readonly coolDownStartedMetric = this.counter(
+    'cool_down_started',
+    'Cool-downs initiated by this worker',
+    'provider',
+  )
+  private readonly upstreamAuthFailureMetric = this.counter(
+    'upstream_auth_failure',
+    'Upstream authentication failures hidden from the client',
+    'provider',
+  )
+  private readonly secretEchoMetric = this.counter(
+    'secret_echo',
+    'Responses detected echoing configured secrets. Investigate any increase',
+    'provider',
+  )
+  private readonly budgetPointsChargedMetric = this.counter(
+    'budget_points_charged',
+    'Budget points charged after applying the client ramp',
+    'provider',
+  )
+  private readonly budgetRejectedMetric = this.counter(
+    'budget_rejected',
+    'Misses denied by client budget',
+    'provider',
+  )
+  private readonly minterForcedRefreshMetric = this.counter(
+    'minter_forced_refresh',
+    'Token refreshes forced by upstream refusal',
+    'provider',
+  )
+  private readonly paceRefusedMetric = this.counter(
+    'pace_refused',
+    'Misses refused by provider request pacing',
+    'provider',
+  )
+  private readonly authFailOpenTokensMetric = this.counter(
+    'auth_fail_open_tokens',
+    'Tokens issued while registration lookup was unavailable',
+  )
+  private readonly authAddressLimitUnavailableMetric = this.counter(
+    'auth_address_limit_unavailable',
+    'Auth requests allowed without an address limit verdict',
+  )
+  private readonly authProxyTokensRejectedMetric = this.counter(
+    'auth_proxy_tokens_rejected',
+    'Tokens claiming this issuer that failed verification',
+  )
+  private readonly budgetInsuranceMetric = this.counter(
+    'budget_insurance',
+    'In-memory fallback limiter calls, possibly multiple per request',
+  )
+  private readonly budgetUnavailableMetric = this.counter(
+    'budget_unavailable',
+    'Misses allowed without a budget verdict or charge',
+  )
+  private readonly fleetUnavailableMetric = this.counter(
+    'fleet_unavailable',
+    'Misses refused because shared fleet state was unavailable',
+  )
+  private readonly fleetRefusedMetric = this.counter(
+    'fleet_refused',
+    'Fleet cap refusals, split into background and interactive',
+    'provider',
+    'priority',
+  )
+  private readonly aggregatesMetric = this.counter(
+    'aggregates',
+    'Artist, album or track answers, split into complete and incomplete',
+    'kind',
+    'result',
+  )
+  private readonly aggregatePiecesMetric = this.counter(
+    'aggregate_pieces',
+    'Pieces classified as hit, miss, stale or deferred',
+    'result',
+  )
+  private readonly minterRefreshOkMetric = this.counter(
+    'minter_refresh_ok',
+    'Successful app token exchanges',
+    'minter',
+  )
+  private readonly minterRefreshFailedMetric = this.counter(
+    'minter_refresh_failed',
+    'Failed app token exchanges',
+    'minter',
+  )
+  private readonly providerMetrics = {
+    cacheHit: this.cacheHitMetric,
+    cacheMiss: this.cacheMissMetric,
+    cacheStale: this.cacheStaleMetric,
+    coalesced: this.coalescedMetric,
+    upstreamError: this.upstreamErrorMetric,
+    bypass: this.bypassMetric,
+    credentialRejected: this.credentialRejectedMetric,
+    pathRejected: this.pathRejectedMetric,
+    bypassRefused: this.bypassRefusedMetric,
+    coolDownRefused: this.coolDownRefusedMetric,
+    coolDownStarted: this.coolDownStartedMetric,
+    upstreamAuthFailure: this.upstreamAuthFailureMetric,
+    secretEcho: this.secretEchoMetric,
+    budgetPointsCharged: this.budgetPointsChargedMetric,
+    budgetRejected: this.budgetRejectedMetric,
+    minterForcedRefresh: this.minterForcedRefreshMetric,
+    paceRefused: this.paceRefusedMetric,
+  }
+
+  constructor() {
+    registerRuntime(this.registry)
+    for (const mode of ['normal', 'fail_open']) this.issued.inc({ mode }, 0)
+    for (const outcome of ['new', 'existing', 'queued', 'failed'])
+      this.registrations.inc({ outcome }, 0)
+    for (const route of ['register', 'token', 'provider', 'aggregate', 'other']) {
+      this.active.set({ route }, 0)
+      for (const status_class of ['1xx', '2xx', '3xx', '4xx', '5xx', 'aborted'])
+        this.httpRequests.inc({ route, status_class }, 0)
+    }
+    for (const provider of Object.keys(PROVIDERS)) {
+      this.attempts.inc({ provider, outcome: '429' }, 0)
+      for (const counter of Object.values(this.providerMetrics)) counter.inc({ provider }, 0)
+      for (const priority of ['background', 'interactive'])
+        this.fleetRefusedMetric.inc({ provider, priority }, 0)
+    }
+    for (const store of ['cache', 'postgres']) {
+      for (const operation of ['read', 'write', 'ping']) this.errors.inc({ store, operation }, 0)
+    }
+    this.errors.inc({ store: 'cache', operation: 'delete' }, 0)
+    this.errors.inc({ store: 'state', operation: 'command' }, 0)
+    for (const reason of ['unknown', 'unconfigured']) this.rejectedMetric.inc({ reason }, 0)
+    for (const kind of ['artist', 'album', 'track'])
+      for (const result of ['complete', 'incomplete'])
+        this.aggregatesMetric.inc({ kind, result }, 0)
+    for (const result of Object.keys(this.aggregatePieces))
+      this.aggregatePiecesMetric.inc({ result }, 0)
+    for (const minter of Object.keys(MINTERS)) {
+      this.minterRefreshOkMetric.inc({ minter }, 0)
+      this.minterRefreshFailedMetric.inc({ minter }, 0)
+    }
+  }
   private readonly counters = new Map<string, ProviderCounters>()
   private readonly authCounters = {
     failOpenTokens: 0,
@@ -69,6 +512,8 @@ export class MetricsService {
    */
   private bump(provider: string, name: CounterName, by = 1): void {
     const current = this.counters.get(provider) ?? this.empty()
+    if (name === 'rejected') this.rejectedMetric.inc({ reason: provider }, by)
+    else this.providerMetrics[name].inc({ provider }, by)
     current[name] += by
     this.counters.set(provider, current)
   }
@@ -256,6 +701,7 @@ export class MetricsService {
    */
   budgetInsurance(): void {
     this.budgetCounters.insurance += 1
+    this.budgetInsuranceMetric.inc()
   }
 
   /**
@@ -264,6 +710,7 @@ export class MetricsService {
    */
   budgetUnavailable(): void {
     this.budgetCounters.unavailable += 1
+    this.budgetUnavailableMetric.inc()
   }
 
   /**
@@ -272,6 +719,7 @@ export class MetricsService {
    */
   fleetUnavailable(): void {
     this.fleetCounters.unavailable += 1
+    this.fleetUnavailableMetric.inc()
   }
 
   /**
@@ -282,6 +730,7 @@ export class MetricsService {
   fleetRefused(provider: string, fleetClass: FleetClass): void {
     const counters = this.fleetRefusals.get(provider) ?? { background: 0, interactive: 0 }
     counters[fleetClass] += 1
+    this.fleetRefusedMetric.inc({ provider, priority: fleetClass })
     this.fleetRefusals.set(provider, counters)
   }
 
@@ -293,6 +742,7 @@ export class MetricsService {
   aggregate(kind: string, complete: boolean): void {
     const counters = this.aggregates.get(kind) ?? { complete: 0, incomplete: 0 }
     counters[complete ? 'complete' : 'incomplete'] += 1
+    this.aggregatesMetric.inc({ kind, result: complete ? 'complete' : 'incomplete' })
     this.aggregates.set(kind, counters)
   }
 
@@ -301,6 +751,7 @@ export class MetricsService {
    * @param result - hit, miss, stale or deferred.
    */
   aggregatePiece(result: AggregatePieceResult): void {
+    this.aggregatePiecesMetric.inc({ result })
     this.aggregatePieces[result] += 1
   }
 
@@ -310,6 +761,7 @@ export class MetricsService {
    */
   addressLimitUnavailable(): void {
     this.authCounters.addressLimitUnavailable += 1
+    this.authAddressLimitUnavailableMetric.inc()
   }
 
   /**
@@ -318,6 +770,7 @@ export class MetricsService {
    */
   proxyTokenRejected(): void {
     this.authCounters.proxyTokensRejected += 1
+    this.authProxyTokensRejectedMetric.inc()
   }
 
   /**
@@ -335,6 +788,8 @@ export class MetricsService {
     } else {
       counters.minterRefreshFailed += 1
     }
+    const metric = ok ? this.minterRefreshOkMetric : this.minterRefreshFailedMetric
+    metric.inc({ minter })
     this.minterCounters.set(minter, counters)
   }
 
@@ -352,6 +807,7 @@ export class MetricsService {
    */
   failOpenToken(): void {
     this.authCounters.failOpenTokens += 1
+    this.authFailOpenTokensMetric.inc()
   }
 
   /**
@@ -370,6 +826,29 @@ export class MetricsService {
    */
   registerCredentialGauge(name: string, read: () => number | null): void {
     this.credentialGauges.set(name, read)
+  }
+
+  /**
+   * Renders Prometheus text format 0.0.4, grouping each family under one TYPE.
+   * Sum across provider labels for totals. Unknown gauge readings are omitted.
+   * @returns One scrape of this worker's counters and live gauges.
+   */
+  prometheus(): Promise<string> {
+    this.postgres.set(this.authGauges.get('postgresDownSeconds')?.() ?? 0)
+    const days = this.credentialGauges.get('appleMusicTokenDaysToExpiry')?.()
+    if (days === null || days === undefined) {
+      if (this.expiry)
+        this.registry.removeSingleMetric('ma_proxy_credentials_apple_music_token_days_to_expiry')
+      this.expiry = undefined
+    } else {
+      this.expiry ??= new Gauge({
+        name: 'ma_proxy_credentials_apple_music_token_days_to_expiry',
+        help: 'Whole days until Apple Music token expiry',
+        registers: [this.registry],
+      })
+      this.expiry.set(days)
+    }
+    return this.registry.metrics()
   }
 
   /**

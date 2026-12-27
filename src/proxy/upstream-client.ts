@@ -1,6 +1,8 @@
+import { MetricsService } from '../metrics/metrics.service.js'
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { scrubText } from '../credentials/redaction.js'
 import {
+  BodyLimitException,
   DownloadCapacityException,
   RedirectRefusedException,
   UpstreamException,
@@ -39,7 +41,10 @@ export class UpstreamClient {
   /** When each provider's warning of each kind was last logged (epoch ms). */
   private readonly warnedAt = new Map<string, number>()
 
-  constructor(@Inject(UPSTREAM_FETCH) private readonly fetchFn: FetchFn) {}
+  constructor(
+    @Inject(UPSTREAM_FETCH) private readonly fetchFn: FetchFn,
+    private readonly metrics?: MetricsService,
+  ) {}
 
   /**
    * Performs the upstream request with an abort-based timeout, lower-casing
@@ -91,9 +96,22 @@ export class UpstreamClient {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), input.timeoutMs)
     const held = { bytes: 0 }
+    let finish: ReturnType<MetricsService['beginAttempt']> | undefined
+    const begin = (): void => {
+      finish = this.metrics?.beginAttempt(input.provider)
+    }
+    const complete = (status: number): void => {
+      finish?.(status)
+      finish = undefined
+    }
 
     try {
-      const { res, crossOrigin, unfollowed } = await this.followRedirects(input, controller.signal)
+      const { res, crossOrigin, unfollowed } = await this.followRedirects(
+        input,
+        controller.signal,
+        begin,
+        complete,
+      )
 
       const headers: Record<string, string> = {}
       res.headers.forEach((value, name) => {
@@ -101,6 +119,7 @@ export class UpstreamClient {
       })
 
       const body = await this.readBody(res, input, held)
+      complete(res.status)
       if (unfollowed !== undefined) {
         if (input.redirectIsAnswer?.(new URL(input.url), unfollowed, body) !== true) {
           const refusal = 'it does not carry its answer'
@@ -118,6 +137,13 @@ export class UpstreamClient {
 
       return { status, headers, body, tooLarge, crossOrigin }
     } catch (error) {
+      finish?.(
+        controller.signal.aborted
+          ? 'timeout'
+          : error instanceof UpstreamException || errorClass(error) === 'AbortError'
+            ? 'cancelled'
+            : 'network_error',
+      )
       if (error instanceof UpstreamException) {
         throw error
       }
@@ -153,6 +179,8 @@ export class UpstreamClient {
    * @param input.maxRedirects - How many redirects to follow; MAX_REDIRECTS when absent.
    * @param input.redirectIsAnswer - When given, a redirect is returned, not
    * followed.
+   * @param begin Start a network hop.
+   * @param complete Finish a followed redirect.
    * @param signal - Aborts the whole chain at the request's deadline.
    * @returns The final response, whether it came from another origin, and the
    * target of a redirect that was returned instead of followed.
@@ -170,6 +198,8 @@ export class UpstreamClient {
       redirectIsAnswer?: (from: URL, target: URL, body: Buffer) => boolean
     },
     signal: AbortSignal,
+    begin: () => void,
+    complete: (status: number) => void,
   ): Promise<{ res: Response; crossOrigin: boolean; unfollowed?: URL }> {
     const original = new URL(input.url)
     let url = input.url
@@ -177,6 +207,7 @@ export class UpstreamClient {
     let crossOrigin = false
 
     for (let hops = 0; ; hops += 1) {
+      begin()
       const res = await this.fetchFn(url, {
         method: input.method,
         headers,
@@ -192,6 +223,7 @@ export class UpstreamClient {
       }
       // The redirect's own body is not used; release the connection.
       await res.body?.cancel()
+      complete(res.status)
 
       // Reasons are fixed text: the target itself may carry anything.
       const refusal =
@@ -264,7 +296,7 @@ export class UpstreamClient {
           safeUrl,
           `exceeded MAX_FETCH_BYTES (${maxFetchBytes})`,
         )
-        throw new UpstreamException(
+        throw new BodyLimitException(
           safeUrl,
           undefined,
           `Upstream response exceeded the ${maxFetchBytes}-byte fetch limit`,

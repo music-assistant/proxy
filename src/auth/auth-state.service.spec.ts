@@ -42,6 +42,21 @@ describe('AuthStateService', (): void => {
     await repository.insertIfAbsent({ clientId, publicJwk: { kty: 'OKP', crv: 'Ed25519', x: X } })
   }
 
+  it('expires stale queue samples and refreshes them only during maintenance', async () => {
+    let now = 1000
+    state.now = (): number => now
+    const key = 'ma_proxy_registration_queue_depth{queue="dead"}'
+    expect(await metrics.prometheus()).not.toContain(key)
+    await state.syncTick()
+    expect(await metrics.prometheus()).toContain(key + ' 0')
+    await redis.hset(AUTH_KEYS.deadRegistrations, 'id', 'value')
+    expect(await metrics.prometheus()).toContain(key + ' 0')
+    now += 120001
+    expect(await metrics.prometheus()).not.toContain(key)
+    await state.syncTick()
+    expect(await metrics.prometheus()).toContain(key + ' 1')
+  })
+
   describe('revoked set', (): void => {
     it('loads the revoked ids and mirrors them to the state store', async (): Promise<void> => {
       await add('a')

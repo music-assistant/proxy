@@ -1,3 +1,4 @@
+import { MetricsService } from '../../src/metrics/metrics.service.js'
 import { Redis } from 'ioredis'
 import type { CachedEntry } from '../../src/proxy/proxy.models.js'
 import { RedisCacheService } from '../../src/redis/redis-cache.service.js'
@@ -33,6 +34,17 @@ describe('RedisCacheService against a real Valkey', (): void => {
     await client.del(key)
   })
 
+  it('counts a failed read once and recovers without counting misses', async () => {
+    const m = new MetricsService()
+    const cache = new RedisCacheService(client, m)
+    await client.set(key, 'wrong type')
+    expect(await cache.get(key)).toBeNull()
+    await client.del(key)
+    expect(await cache.get(key)).toBeNull()
+    const text = await m.prometheus()
+    expect(text).toContain('ma_proxy_store_errors_total{store="cache",operation="read"} 1')
+    expect(text).toContain('ma_proxy_cache_lookup_duration_seconds_count 2')
+  })
   afterAll((): void => {
     client.disconnect()
   })

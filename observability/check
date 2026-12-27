@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export COMPOSE_PROJECT_NAME="ma-metrics-check-$$"
+trap 'docker compose down -v' EXIT
+docker compose config -q
+node verify.mjs static
+promtool() {
+  docker compose run --rm --no-deps -T --entrypoint /bin/promtool \
+    --workdir /etc/prometheus prometheus "$@"
+}
+promtool check config prometheus.yml
+promtool check rules rules.yml
+promtool test rules tests.yml
+
+if [[ "${1:-}" == --smoke ]]; then
+  docker compose up -d
+  node verify.mjs idle
+  docker compose kill -s HUP worker-b
+  docker compose kill -s USR2 worker-a
+  node verify.mjs outage
+  docker compose kill -s HUP worker-a
+  node verify.mjs traffic
+fi

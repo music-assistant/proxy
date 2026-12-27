@@ -1,0 +1,119 @@
+groups:
+  - name: ma-proxy
+    rules:
+      - alert: ProxyWorkerDown
+        expr: >-
+          up{job="ma-proxy"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker scrape failed"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyworkerdown
+      - alert: ProxyHttpErrors
+        expr: >-
+          (sum by (job) (rate(ma_proxy_http_requests_total{job="ma-proxy",status_class="5xx"}[10m])) / (sum by (job) (rate(ma_proxy_http_requests_total{job="ma-proxy",status_class!="aborted"}[10m])) > 1)) > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than five percent of responses failed"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyhttperrors
+      - alert: ProxySlowResponses
+        expr: >-
+          (histogram_quantile(0.95, sum by (job,le) (rate(ma_proxy_http_request_duration_seconds_bucket{job="ma-proxy"}[10m]))) > 5) and (sum by (job) (rate(ma_proxy_http_requests_total{job="ma-proxy",status_class!="aborted"}[10m])) > 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Client p95 exceeds five seconds"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyslowresponses
+      - alert: ProxyProviderThrottled
+        expr: >-
+          sum by (job,provider) (rate(ma_proxy_upstream_requests_total{job="ma-proxy",outcome="429"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained upstream throttling"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyproviderthrottled
+      - alert: ProxyIncompleteAggregates
+        expr: >-
+          sum by (job,kind) (rate(ma_proxy_aggregates_total{job="ma-proxy",result="incomplete"}[10m])) / (sum by (job,kind) (rate(ma_proxy_aggregates_total{job="ma-proxy"}[10m])) > 0.1) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than ten percent of aggregates are incomplete"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyincompleteaggregates
+      - alert: ProxyFleetRefusals
+        expr: >-
+          (increase(ma_proxy_fleet_refused_total{job="ma-proxy"}[5m]) > 0) or ((ma_proxy_fleet_refused_total{job="ma-proxy"} > 0) unless ma_proxy_fleet_refused_total{job="ma-proxy"} offset 5m) or ((ma_proxy_fleet_refused_total{job="ma-proxy"} > 0) and on(job,instance) (time() - process_start_time_seconds{job="ma-proxy"} < 300))
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fleet capacity refused a request"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyfleetrefusals
+      - alert: ProxyPostgresDown
+        expr: >-
+          ma_proxy_auth_postgres_down_seconds{job="ma-proxy"} > 900
+        labels:
+          severity: critical
+        annotations:
+          summary: "Primary unreachable for over fifteen minutes"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxypostgresdown
+      - alert: ProxyFailOpen
+        expr: >-
+          (increase(ma_proxy_tokens_issued_total{job="ma-proxy",mode="fail_open"}[5m]) > 0) or ((ma_proxy_tokens_issued_total{job="ma-proxy",mode="fail_open"} > 0) unless ma_proxy_tokens_issued_total{job="ma-proxy",mode="fail_open"} offset 5m) or ((ma_proxy_tokens_issued_total{job="ma-proxy",mode="fail_open"} > 0) and on(job,instance) (time() - process_start_time_seconds{job="ma-proxy"} < 300))
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker issued a fail-open token"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyfailopen
+      - alert: ProxyStoreErrors
+        expr: >-
+          sum by (job,store,operation) (rate(ma_proxy_store_errors_total{job="ma-proxy"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persistent storage failures"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxystoreerrors
+      - alert: ProxyQueueGrowth
+        expr: >-
+          delta((max by (job,queue) (ma_proxy_registration_queue_depth{job="ma-proxy"}))[15m:1m]) > 0
+          and on(job,queue) ma_proxy_registration_queue_depth{job="ma-proxy"}
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Registration backlog growing"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyqueuegrowth
+      - alert: ProxySecretEcho
+        expr: >-
+          (increase(ma_proxy_secret_echo_total{job="ma-proxy"}[5m]) > 0) or ((ma_proxy_secret_echo_total{job="ma-proxy"} > 0) unless ma_proxy_secret_echo_total{job="ma-proxy"} offset 5m) or ((ma_proxy_secret_echo_total{job="ma-proxy"} > 0) and on(job,instance) (time() - process_start_time_seconds{job="ma-proxy"} < 300))
+        labels:
+          severity: critical
+        annotations:
+          summary: "Provider echoed a configured secret"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxysecretecho
+      - alert: ProxyMintFailures
+        expr: >-
+          sum by (job,minter) (
+            (ma_proxy_minter_refresh_failed_total{job="ma-proxy"}
+              and on(job,instance) (time() - process_start_time_seconds{job="ma-proxy"} < 600))
+            or increase(ma_proxy_minter_refresh_failed_total{job="ma-proxy"}[10m])
+          ) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated token exchange failures"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxymintfailures
+      - alert: ProxyAppleExpiry
+        expr: >-
+          ma_proxy_credentials_apple_music_token_days_to_expiry{job="ma-proxy"} < 14
+        labels:
+          severity: warning
+        annotations:
+          summary: "Apple Music token expires in less than fourteen days"
+          runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyappleexpiry
