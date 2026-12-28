@@ -1,3 +1,4 @@
+import { MetricsService } from '../metrics/metrics.service.js'
 import { Global, Inject, Logger, Module, OnApplicationShutdown } from '@nestjs/common'
 import { ConfigModule, ConfigService } from '@nestjs/config'
 import { Redis } from 'ioredis'
@@ -94,6 +95,35 @@ export async function closeClient(
   }
 }
 
+/**
+ * Observe each state command once, including commands re-sent after reconnect.
+ * @param client Worker state connection.
+ * @param metrics Worker registry owner.
+ */
+export function observeStateCommands(client: Redis, metrics: MetricsService): void {
+  const send = client.sendCommand.bind(client)
+  const watched = new WeakSet<object>()
+  client.sendCommand = (command, stream): unknown => {
+    if (!watched.has(command)) {
+      watched.add(command)
+      // A defined script adopts the retry's promise on NOSCRIPT. The retry
+      // passes through sendCommand itself, so only count its own failure.
+      let cacheMiss: Error | undefined
+      if (command.name === 'evalsha') {
+        const reject = command.reject
+        command.reject = (error: Error): void => {
+          if (error.message.includes('NOSCRIPT')) cacheMiss = error
+          reject.call(command, error)
+        }
+      }
+      void command.promise.catch((error: unknown): void => {
+        if (!cacheMiss || cacheMiss === error) metrics.storeError('state', 'command')
+      })
+    }
+    return send(command, stream)
+  }
+}
+
 @Global()
 @Module({
   imports: [ConfigModule],
@@ -106,9 +136,12 @@ export async function closeClient(
     },
     {
       provide: STATE_REDIS_CLIENT,
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService): Redis =>
-        createClient(configService.getOrThrow<string>('STATE_REDIS_URL'), 'state'),
+      inject: [ConfigService, MetricsService],
+      useFactory: (configService: ConfigService, metrics: MetricsService): Redis => {
+        const client = createClient(configService.getOrThrow<string>('STATE_REDIS_URL'), 'state')
+        observeStateCommands(client, metrics)
+        return client
+      },
     },
     RedisCacheService,
     StateRedisService,

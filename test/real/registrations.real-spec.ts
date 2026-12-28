@@ -1,3 +1,4 @@
+import { MetricsService } from '../../src/metrics/metrics.service.js'
 import { type Kysely, sql } from 'kysely'
 import {
   DatabaseOverloadedError,
@@ -118,9 +119,13 @@ describe('KyselyRegistrationsRepository against real Postgres', (): void => {
       connectionString: 'postgres://proxy:proxy-dev-password@127.0.0.1:1/proxy',
       onIdleError: (): void => undefined,
     })
-    const unreachable = new KyselyRegistrationsRepository(down, down)
+    const m = new MetricsService()
+    const unreachable = new KyselyRegistrationsRepository(down, down, m)
     try {
       await expect(unreachable.findByClientId('a')).rejects.toBeInstanceOf(DatabaseUnavailableError)
+      expect(await m.prometheus()).toContain(
+        'ma_proxy_store_errors_total{store="postgres",operation="read"} 1',
+      )
       await expect(
         unreachable.insertIfAbsent({ clientId: 'a', publicJwk: JWK }),
       ).rejects.toBeInstanceOf(DatabaseUnavailableError)

@@ -51,6 +51,9 @@ export class UpstreamException extends AppException {
  */
 export class DownloadCapacityException extends UpstreamException {}
 
+/** A single response exceeded the hard fetch limit. */
+export class BodyLimitException extends UpstreamException {}
+
 /**
  * Exception thrown when the proxy refuses an upstream's redirect. The upstream
  * answered: the refusal is about this one request, not about the upstream.

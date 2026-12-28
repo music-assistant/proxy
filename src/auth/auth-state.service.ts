@@ -205,6 +205,7 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   private registrationsUnreadable = false
   private outageStartedAt: number | undefined
   private outageReported = false
+  private depths?: { pending: number; dead: number; at: number }
   private ticking = false
   private readonly timers: NodeJS.Timeout[] = []
 
@@ -221,6 +222,9 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     @Inject(STATE_REDIS_CLIENT) private readonly redis: Redis,
     metrics: MetricsService,
   ) {
+    metrics.registerQueues(() =>
+      this.depths && this.now() - this.depths.at < 2 * SYNC_INTERVAL_MS ? this.depths : undefined,
+    )
     metrics.registerAuthGauge('postgresDownSeconds', (): number => this.postgresDownSeconds())
   }
 
@@ -470,6 +474,16 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
       await this.syncRevoked()
       await this.reconcilePending()
       await this.retryDeferredFlush()
+      try {
+        const [pending, dead] = await Promise.all([
+          this.redis.hlen(AUTH_KEYS.pendingRegistrations),
+          this.redis.hlen(AUTH_KEYS.deadRegistrations),
+        ])
+        this.depths = { pending, dead, at: this.now() }
+      } catch (error) {
+        this.depths = undefined
+        this.logger.debug('Queue depths unavailable: ' + describeRedisError(error))
+      }
     } finally {
       this.ticking = false
     }

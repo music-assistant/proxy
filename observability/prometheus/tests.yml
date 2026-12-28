@@ -1,0 +1,154 @@
+rule_files: [rules.yml]
+evaluation_interval: 1m
+tests:
+  - name: worker down, optional expiry and recovery
+    interval: 1m
+    input_series:
+      - series: 'up{job="ma-proxy",instance="a"}'
+        values: '1 0 0 0 1'
+      - series: 'up{job="ma-proxy",instance="b"}'
+        values: '1x4'
+      - series: 'ma_proxy_credentials_apple_music_token_days_to_expiry{job="ma-proxy",instance="a"}'
+        values: '_ 14 13 13 30'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ProxyWorkerDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ProxyWorkerDown
+        exp_alerts:
+          - exp_labels: {job: ma-proxy, instance: a, severity: critical}
+            exp_annotations:
+              summary: Worker scrape failed
+              runbook_url: https://github.com/music-assistant/proxy/blob/main/observability/README.md#proxyworkerdown
+    promql_expr_test:
+      - expr: count(ALERTS{alertstate="firing"})
+        eval_time: 3m
+        exp_samples: [{labels: '{}', value: 2}]
+      - expr: ALERTS
+        eval_time: 4m
+        exp_samples: []
+  - name: idle, low traffic and absent optional gauges
+    interval: 1m
+    input_series:
+      - series: 'ma_proxy_http_requests_total{job="ma-proxy",status_class="5xx"}'
+        values: '0x15 1+1x20'
+      - series: 'ma_proxy_aggregates_total{job="ma-proxy",kind="album",result="incomplete"}'
+        values: '0x15 1+1x20'
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 15m
+        exp_samples: []
+      - expr: ALERTS
+        eval_time: 35m
+        exp_samples: []
+  - name: normal traffic, resets, sustained failures and recovery
+    interval: 1m
+    input_series:
+      - series: 'ma_proxy_http_requests_total{job="ma-proxy",status_class="2xx"}'
+        values: '0+120x14 0+120x50'
+      - series: 'ma_proxy_http_requests_total{job="ma-proxy",status_class="5xx"}'
+        values: '0+1x14 0+20x20 400x30'
+      - series: 'ma_proxy_http_request_duration_seconds_bucket{job="ma-proxy",le="5"}'
+        values: '0+120x15 1800x20 1800+120x29'
+      - series: 'ma_proxy_http_request_duration_seconds_bucket{job="ma-proxy",le="10"}'
+        values: '0+120x65'
+      - series: 'ma_proxy_http_request_duration_seconds_bucket{job="ma-proxy",le="+Inf"}'
+        values: '0+120x65'
+      - series: 'ma_proxy_aggregates_total{job="ma-proxy",kind="album",result="complete"}'
+        values: '0+60x65'
+      - series: 'ma_proxy_aggregates_total{job="ma-proxy",kind="album",result="incomplete"}'
+        values: '0x15 0+15x19 285x30'
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 15m
+        exp_samples: []
+      - expr: count(ALERTS{alertstate="firing",alertname=~"Proxy(HttpErrors|SlowResponses|IncompleteAggregates)"})
+        eval_time: 34m
+        exp_samples: [{labels: '{}', value: 3}]
+      - expr: ALERTS
+        eval_time: 60m
+        exp_samples: []
+  - name: first observation and reset
+    interval: 1m
+    input_series:
+      - series: 'ma_proxy_secret_echo_total{job="ma-proxy",instance="a",provider="spotify"}'
+        values: '1x6 0 1'
+      - series: 'ma_proxy_tokens_issued_total{job="ma-proxy",instance="a",mode="fail_open"}'
+        values: '1x8'
+      - series: 'ma_proxy_fleet_refused_total{job="ma-proxy",instance="a",priority="background",provider="musicbrainz"}'
+        values: '1x8'
+    promql_expr_test:
+      - expr: count(ALERTS{alertstate="firing"})
+        eval_time: 0m
+        exp_samples: [{labels: '{}', value: 3}]
+      - expr: ALERTS
+        eval_time: 7m
+        exp_samples: []
+      - expr: count(ALERTS{alertstate="firing",alertname="ProxySecretEcho"})
+        eval_time: 8m
+        exp_samples: [{labels: '{}', value: 1}]
+  - name: sustained infrastructure and provider problems
+    interval: 1m
+    input_series:
+      - series: 'ma_proxy_auth_postgres_down_seconds{job="ma-proxy",instance="a"}'
+        values: '0+60x20'
+      - series: 'ma_proxy_registration_queue_depth{job="ma-proxy",instance="a",queue="pending"}'
+        values: '0+2x20'
+      - series: 'ma_proxy_upstream_requests_total{job="ma-proxy",provider="tidal",outcome="429"}'
+        values: '0+10x20'
+      - series: 'ma_proxy_store_errors_total{job="ma-proxy",store="state",operation="command"}'
+        values: '0+1x20'
+      - series: 'ma_proxy_minter_refresh_failed_total{job="ma-proxy",minter="spotify"}'
+        values: '0+1x20'
+    promql_expr_test:
+      - expr: count(ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples: [{labels: '{}', value: 5}]
+  - name: startup failures before the first scrape age out
+    interval: 5s
+    input_series:
+      - series: 'process_start_time_seconds{job="ma-proxy",instance="a"}'
+        values: '0x144'
+      - series: 'ma_proxy_minter_refresh_failed_total{job="ma-proxy",instance="a",minter="spotify"}'
+        values: '3x144'
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="ProxyMintFailures",alertstate="firing",minter="spotify"})
+        eval_time: 1m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: ALERTS
+        eval_time: 11m
+        exp_samples: []
+  - name: combine failures across workers but keep minters separate
+    interval: 1m
+    input_series:
+      - series: 'ma_proxy_minter_refresh_failed_total{job="ma-proxy",instance="a",minter="spotify"}'
+        values: '0x5 2x5'
+      - series: 'ma_proxy_minter_refresh_failed_total{job="ma-proxy",instance="b",minter="spotify"}'
+        values: '0x5 2x5'
+      - series: 'ma_proxy_minter_refresh_failed_total{job="ma-proxy",instance="b",minter="tidal"}'
+        values: '0x5 1x5'
+    promql_expr_test:
+      - expr: count by (minter) (ALERTS{alertname="ProxyMintFailures",alertstate="firing"})
+        eval_time: 10m
+        exp_samples: [{labels: '{minter="spotify"}', value: 1}]
+  - name: stale queue and failed signing do not fire
+    interval: 1m
+    input_series:
+      - series: 'ma_proxy_registration_queue_depth{job="ma-proxy",instance="a",queue="pending"}'
+        values: '0 5 stale'
+      - series: 'ma_proxy_auth_fail_open_tokens_total{job="ma-proxy",instance="a"}'
+        values: '1+1x12'
+      - series: 'ma_proxy_tokens_issued_total{job="ma-proxy",instance="a",mode="fail_open"}'
+        values: '0x12'
+      - series: 'ma_proxy_tokens_issued_total{job="ma-proxy",instance="a",mode="normal"}'
+        values: '1+1x12'
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 1m
+        exp_samples:
+          - labels: 'ALERTS{alertname="ProxyQueueGrowth",alertstate="pending",job="ma-proxy",queue="pending",severity="warning"}'
+            value: 1
+      - expr: ALERTS
+        eval_time: 11m
+        exp_samples: []

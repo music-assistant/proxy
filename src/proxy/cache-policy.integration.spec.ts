@@ -1,3 +1,4 @@
+import { metricValue } from '../../test/metric-value.js'
 import { type INestApplication } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import type RedisMock from 'ioredis-mock'
@@ -735,13 +736,16 @@ describe('cache policy through the proxy', (): void => {
         leaderPays: (
           key: string,
           request: unknown,
-          onJoin: () => void,
           load: () => Promise<ProxyResult>,
           stale?: CachedEntry,
         ) => Promise<ProxyResult>
       }
       const original = internals.singleFlight.run
-      internals.singleFlight.run = async (): Promise<ProxyResult> => {
+      const joins = (): Promise<number> =>
+        metricValue(app.get(MetricsService), 'single_flight_wait_seconds_count{provider="lrclib"}')
+      const start = await joins()
+      internals.singleFlight.run = async (...args: unknown[]): Promise<ProxyResult> => {
+        ;(args[2] as () => void)()
         throw new BudgetExhaustedException(60)
       }
       const request = { provider: 'lrclib', method: 'GET', safePath: 'x', policy: { missCost: 1 } }
@@ -749,10 +753,11 @@ describe('cache policy through the proxy', (): void => {
         throw new Error('never loads')
       }
       try {
-        const served = await internals.leaderPays('k', request, () => {}, noLoad, entry)
-        const refused = await internals.leaderPays('k', request, () => {}, noLoad)
+        const served = await internals.leaderPays('k', request, noLoad, entry)
+        const refused = await internals.leaderPays('k', request, noLoad)
 
         expect(served.cache).toBe('STALE')
+        expect(await joins()).toBe(start + 6)
         expect(refused.status).toBe(503)
         expect(refused.cache).toBe('MISS')
         expect(refused.headers['retry-after']).toBe('1')

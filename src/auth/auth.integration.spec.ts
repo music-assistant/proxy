@@ -1,3 +1,4 @@
+import { metricValue } from '../../test/metric-value.js'
 import { Controller, Post, Req } from '@nestjs/common'
 import type { Request } from 'express'
 import { decodeJwt } from 'jose'
@@ -16,6 +17,7 @@ import { TEST_AUTH_ISSUER } from '../../test/setup-env.js'
 import type { Registration } from '../db/registrations.repository.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import type { FetchFn } from '../proxy/upstream-client.js'
+import { AuthKeyService } from './auth-key.service.js'
 import { AUTH_KEYS, AuthStateService } from './auth-state.service.js'
 import { AuthService } from './auth.service.js'
 
@@ -178,9 +180,16 @@ describe('/register and /token', (): void => {
       const client = newTestClient()
       const first = await register(registration(client)).expect(201)
 
+      const count = (): Promise<number> =>
+        metricValue(
+          testApp.moduleRef.get(MetricsService),
+          'registrations_total{outcome="existing"}',
+        )
+      const initial = await count()
       const second = await register(registration(client)).expect(200)
 
       expect(second.body).toEqual(first.body)
+      expect(await count()).toBe(initial + 1)
     })
 
     it('answers a replay with what was stored, not with what the replay says', async (): Promise<void> => {
@@ -343,6 +352,9 @@ describe('/register and /token', (): void => {
 
     it('queues the registration while Postgres is down, and writes it once it is back', async (): Promise<void> => {
       const client = newTestClient()
+      const count = (): Promise<number> =>
+        metricValue(testApp.moduleRef.get(MetricsService), 'registrations_total{outcome="queued"}')
+      const initial = await count()
       testApp.registrations.failure = 'unavailable'
 
       const res = await register(registration(client)).expect(201)
@@ -356,6 +368,7 @@ describe('/register and /token', (): void => {
       // The lock is left to expire, not released, so clear one an earlier test took.
       await testApp.stateRedis.del(AUTH_KEYS.reconcileLock)
       await state.reconcilePending()
+      expect(await count()).toBe(initial + 1)
 
       const row = await testApp.registrations.findByClientId(client.clientId)
       expect(Math.floor((row?.createdAt.getTime() ?? 0) / 1000)).toBe(res.body.client_id_issued_at)
@@ -822,6 +835,9 @@ describe('/register and /token', (): void => {
       const metrics = testApp.moduleRef.get(MetricsService)
       const failOpen = (): number =>
         (metrics.snapshot() as { auth: { failOpenTokens: number } }).auth.failOpenTokens
+      const count = (): Promise<number> =>
+        metricValue(metrics, 'tokens_issued_total{mode="fail_open"}')
+      const initial = await count()
       const before = failOpen()
       testApp.registrations.failure = 'unavailable'
 
@@ -830,8 +846,33 @@ describe('/register and /token', (): void => {
       const createdAt = decodeJwt(res.body.access_token as string).created_at as number
       expect(Math.abs(createdAt - Date.now() / 1000)).toBeLessThan(5)
       expect(failOpen()).toBe(before + 1)
+      expect(await count()).toBe(initial + 1)
       // Not known to be registered, so it adds nothing to the last_seen flush.
       expect(await testApp.stateRedis.hexists(AUTH_KEYS.lastSeen, client.clientId)).toBe(0)
+    })
+
+    it('records a fail-open decision without issuance if signing fails', async () => {
+      const client = await registered()
+      const keys = testApp.moduleRef.get(AuthKeyService)
+      const metrics = testApp.moduleRef.get(MetricsService)
+      const issued = (): Promise<number> =>
+        metricValue(metrics, 'tokens_issued_total{mode="fail_open"}')
+      const before = await issued()
+      const decisions = await metricValue(metrics, 'auth_fail_open_tokens_total')
+      const sign = keys.sign
+      testApp.registrations.failure = 'unavailable'
+      keys.sign = async (): Promise<string> => {
+        throw new Error('signing failed')
+      }
+      try {
+        await expect(
+          testApp.moduleRef.get(AuthService).issueToken(tokenForm(mintAssertion(client))),
+        ).rejects.toThrow('signing failed')
+        expect(await issued()).toBe(before)
+        expect(await metricValue(metrics, 'auth_fail_open_tokens_total')).toBe(decisions + 1)
+      } finally {
+        keys.sign = sign
+      }
     })
 
     it('still refuses a revoked client while failing open', async (): Promise<void> => {

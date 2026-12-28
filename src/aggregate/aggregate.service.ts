@@ -4,7 +4,11 @@ import { ConfigService } from '@nestjs/config'
 import type { Redis } from 'ioredis'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetService } from '../budget/budget.service.js'
-import { type AggregatePieceResult, MetricsService } from '../metrics/metrics.service.js'
+import {
+  type Deferral,
+  type AggregatePieceResult,
+  MetricsService,
+} from '../metrics/metrics.service.js'
 import { MUSICBRAINZ_MAX_BODY_BYTES, PROVIDERS } from '../providers/provider-registry.js'
 import type { ProxyResult } from '../proxy/proxy.models.js'
 import { type InternalMode, type MissRefusal, ProxyService } from '../proxy/proxy.service.js'
@@ -113,6 +117,7 @@ export class AggregateService {
     client: ProxyClient,
     arrivedAt: number,
   ): Promise<AggregateAnswer> {
+    const started = performance.now()
     const deadlineAt = arrivedAt + this.deadlineMs
     // A client its budget refuses cannot pay for a refresh, so it claims none.
     const claim =
@@ -149,7 +154,9 @@ export class AggregateService {
           deadlineAt - this.now(),
         )
       }
-      return this.answer(query, pieces, outcome, arrivedAt)
+      const answer = this.answer(query, pieces, outcome, arrivedAt)
+      this.metrics.aggregateAnswer(query.kind, started, pieces.attempts, pieces.reason)
+      return answer
     } finally {
       pieces.release()
     }
@@ -294,6 +301,9 @@ interface FetchLimits {
  * or the worker's, is deferred unparsed. release() gives the held bytes back.
  */
 class PieceFetcher implements PieceSource {
+  attempts = 0
+  reason?: Deferral
+  private refusal?: Deferral
   deferred = false
   retryAfter: number | null = null
   /** A miss was charged, whatever its points (0 while the budget limiter is unavailable). */
@@ -338,10 +348,11 @@ class PieceFetcher implements PieceSource {
     if (this.expired) {
       return undefined
     }
+    this.attempts++
     const remainingMs = this.limits.deadlineAt - this.now()
     if (remainingMs <= 0) {
       this.expired = true
-      return this.defer()
+      return this.defer('deadline')
     }
     const result = await this.withinDeadline(
       this.proxy.fetchInternal({
@@ -365,18 +376,21 @@ class PieceFetcher implements PieceSource {
     if (result === 'deadline') {
       // Still in flight: it finishes and is stored, for the next caller.
       this.expired = true
-      return this.defer()
+      return this.defer('deadline')
     }
-    if (result === 'failed' || this.heldBytes + result.body.length > this.limits.maxHeldBytes) {
-      return this.defer()
+    if (result === 'failed') return this.defer(this.refusal ?? 'other')
+    if (this.heldBytes + result.body.length > this.limits.maxHeldBytes) {
+      return this.defer('aggregate_size')
     }
     if (this.workerHeld.bytes + result.body.length > this.limits.maxWorkerHeldBytes) {
       this.onWorkerFull()
-      return this.defer()
+      return this.defer('worker_memory')
     }
     const answer = toMirrorAnswer(result)
     if (answer === undefined) {
-      return this.defer()
+      return this.defer(
+        this.refusal ?? result.refusal ?? (result.status >= 400 ? 'upstream' : 'other'),
+      )
     }
     this.heldBytes += result.body.length
     this.workerHeld.bytes += result.body.length
@@ -391,6 +405,7 @@ class PieceFetcher implements PieceSource {
    */
   private mode(): InternalMode {
     if (this.deferred || this.refused || this.cost + MIRROR_MISS_COST > this.limits.maxPoints) {
+      this.refusal ??= 'points'
       return 'cache-only'
     }
     return this.limits.refresh ? 'refresh' : 'normal'
@@ -420,6 +435,7 @@ class PieceFetcher implements PieceSource {
    * @param refusal - Who refused.
    */
   private noteRefusal(refusal: MissRefusal): void {
+    this.refusal ??= refusal.by
     this.refused = true
     if (refusal.by === 'budget') {
       this.retryAfter = Math.max(this.retryAfter ?? 0, refusal.retryAfterSec)
@@ -428,9 +444,11 @@ class PieceFetcher implements PieceSource {
 
   /**
    * Marks the piece deferred.
+   * @param reason Cause of the omitted piece.
    * @returns undefined, the plan's "not answered".
    */
-  private defer(): undefined {
+  private defer(reason: Deferral): undefined {
+    this.reason ??= reason
     this.deferred = true
     this.count('deferred')
     return undefined

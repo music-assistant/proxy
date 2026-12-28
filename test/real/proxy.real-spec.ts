@@ -1,3 +1,4 @@
+import { installHttpMetrics } from '../../src/metrics/http-metrics.js'
 import type { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import type { Redis } from 'ioredis'
@@ -51,6 +52,7 @@ describe('proxied requests through two workers on a real state store', (): void 
       .useValue(upstream)
       .compile()
     const app = moduleRef.createNestApplication(createHttpAdapter(), HTTP_APP_OPTIONS)
+    installHttpMetrics(app)
     await app.init()
     return app
   }

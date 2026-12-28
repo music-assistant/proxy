@@ -1,3 +1,6 @@
+import { REGISTRATIONS_REPOSITORY } from '../../src/db/registrations.repository.js'
+import { MetricsService } from '../../src/metrics/metrics.service.js'
+import { installHttpMetrics } from '../../src/metrics/http-metrics.js'
 import type { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import type { Redis } from 'ioredis'
@@ -35,6 +38,7 @@ describe('auth against real Postgres and Valkey', (): void => {
       .useValue(upstream)
       .compile()
     app = moduleRef.createNestApplication(createHttpAdapter(), HTTP_APP_OPTIONS)
+    installHttpMetrics(app)
     await app.init()
     db = app.get(KYSELY_PRIMARY)
     state = app.get(STATE_REDIS_CLIENT)
@@ -44,6 +48,14 @@ describe('auth against real Postgres and Valkey', (): void => {
     await db.deleteFrom('registrations').execute()
   })
 
+  it('reports empty queues after maintenance', async () => {
+    const m = new MetricsService()
+    const owner = new AuthStateService(app.get(REGISTRATIONS_REPOSITORY), state, m)
+    await owner.syncTick()
+    const text = await m.prometheus()
+    for (const queue of ['pending', 'dead'])
+      expect(text).toContain(`ma_proxy_registration_queue_depth{queue="${queue}"} 0`)
+  })
   afterAll(async (): Promise<void> => {
     // Leave nothing behind for the next real spec file.
     await state?.flushdb()

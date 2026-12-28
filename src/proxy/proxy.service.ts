@@ -29,6 +29,7 @@ import {
 import { normalizeQueryParamName } from '../credentials/credential-names.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import {
+  BodyLimitException,
   DownloadCapacityException,
   RedirectRefusedException,
 } from '../shared/exceptions/app.exceptions.js'
@@ -313,7 +314,12 @@ export class ProxyService {
     private readonly fleetCap: FleetCapService,
     private readonly pacer: UpstreamPacer,
     private readonly coolDown: CoolDownService,
-  ) {}
+  ) {
+    this.metrics.registerProxyGauges(
+      () => this.singleFlight.inFlightCount(),
+      (provider) => (this.coolDown.until(provider) - this.now()) / 1000,
+    )
+  }
 
   /**
    * Entry point for a proxied request.
@@ -692,12 +698,10 @@ export class ProxyService {
     // HEAD winning the flight would otherwise hand its 0-byte body to every GET
     // joined behind it.
     const flightKey = request.method === 'HEAD' ? `${key}:HEAD` : key
-    const onJoin = (): void => this.metrics.coalesced(request.provider)
 
     return this.leaderPays(
       flightKey,
       request,
-      onJoin,
       () =>
         this.loadMiss(
           resolved,
@@ -750,7 +754,6 @@ export class ProxyService {
    * outage per worker at most, is not worth that.
    * @param flightKey - The coalescing key.
    * @param request - The guarded request; its client pays when it leads.
-   * @param onJoin - Counts a join.
    * @param load - Loads the miss once the leader has paid.
    * @param stale - A stale fallback for this key, if one is stored.
    * @param payment - `prepaid` when this caller already paid for an upstream
@@ -765,13 +768,13 @@ export class ProxyService {
   private async leaderPays(
     flightKey: string,
     request: GuardedRequest,
-    onJoin: () => void,
     load: () => Promise<ProxyResult>,
     stale?: CachedEntry,
     payment: Payment = {},
   ): Promise<ProxyResult> {
     for (let attempt = 0; attempt < MAX_FLIGHT_ATTEMPTS; attempt += 1) {
       let led = false
+      let endWait: (() => void) | undefined
       const flight = this.singleFlight.run(
         flightKey,
         async (): Promise<ProxyResult> => {
@@ -836,7 +839,9 @@ export class ProxyService {
           }
           return result
         },
-        onJoin,
+        (): void => {
+          endWait = this.metrics.beginWait(request.provider)
+        },
       )
       try {
         return await flight
@@ -864,6 +869,8 @@ export class ProxyService {
           }
           throw error
         }
+      } finally {
+        endWait?.()
       }
     }
     // Reached only if every flight this caller joined was led by a refused
@@ -890,6 +897,7 @@ export class ProxyService {
     )
     return {
       status: 503,
+      refusal: 'other',
       headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(NOT_SERVED_RETRY_AFTER_SEC) },
       body: Buffer.from(NOT_SERVED_BODY),
       cache: 'MISS',
@@ -1117,7 +1125,15 @@ export class ProxyService {
         // and that difference alone would tell the two failures apart.
         return stale !== undefined
           ? this.serveStale(stale, request, 'fetch failed')
-          : this.proxyOwnedFailure()
+          : {
+              ...this.proxyOwnedFailure(),
+              refusal:
+                error.cause instanceof DownloadCapacityException
+                  ? 'worker_memory'
+                  : error.cause instanceof BodyLimitException
+                    ? 'body_size'
+                    : undefined,
+            }
       }
       throw error
     }
@@ -1709,6 +1725,7 @@ export class ProxyService {
     this.logger.debug(`PACED  ${request.provider} ${request.method} ${request.safePath}`)
     return {
       status: 429,
+      refusal: 'other',
       headers: { ...GENERIC_ERROR_HEADERS, 'retry-after': String(Math.ceil(waitMs / 1000)) },
       body: Buffer.from(GENERIC_ERROR_BODY),
       cache: 'MISS',
@@ -1913,6 +1930,7 @@ export class ProxyService {
     }
     return {
       status: 429,
+      refusal: 'cool_down',
       headers,
       body: Buffer.from(GENERIC_ERROR_BODY),
       cache: 'MISS',

@@ -1,3 +1,4 @@
+import { MetricsService } from '../metrics/metrics.service.js'
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { Redis } from 'ioredis'
 import { CachedEntry } from '../proxy/proxy.models.js'
@@ -67,7 +68,10 @@ return 0
 export class RedisCacheService {
   private readonly logger = new Logger(RedisCacheService.name)
 
-  constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
+  constructor(
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    private readonly metrics?: MetricsService,
+  ) {}
 
   /**
    * Reads a cached entry by key.
@@ -83,16 +87,19 @@ export class RedisCacheService {
       // One command, so the fields describe one write: two reads could pair
       // the body of one write with the headers and freshUntil of another
       // worker's refresh landing in between. Only the body stays binary.
-      const [body, ...fields] = await this.redis.hmgetBuffer(
-        key,
-        'body',
-        'status',
-        'headers',
-        'storedAt',
-        'freshUntil',
-        'upstream',
-        'canon',
-      )
+      const stop = this.metrics?.beginLookup()
+      const [body, ...fields] = await this.redis
+        .hmgetBuffer(
+          key,
+          'body',
+          'status',
+          'headers',
+          'storedAt',
+          'freshUntil',
+          'upstream',
+          'canon',
+        )
+        .finally(stop)
       if (!body) {
         return null
       }
@@ -117,6 +124,8 @@ export class RedisCacheService {
         version: [storedAt ?? '', freshUntil ?? ''],
       }
     } catch (error) {
+      this.metrics?.storeError('cache', 'read')
+
       // Deliberately also catches a JSON.parse of a corrupt `headers` field: an
       // entry that cannot be decoded is an entry that cannot be served, and
       // treating it as a miss re-fetches and overwrites it, where throwing would
@@ -174,6 +183,7 @@ export class RedisCacheService {
       // the cache just stopped filling, with nothing in the log to say so.
       const results = await pipeline.exec()
       const failed = results?.find(([commandError]): boolean => commandError !== null)
+      if (results === null || failed) this.metrics?.storeError('cache', 'write')
       if (failed) {
         this.logger.error(
           `Cache write failed for ${key}, response not cached: ${describe(failed[0])}`,
@@ -182,6 +192,8 @@ export class RedisCacheService {
       }
       return results !== null
     } catch (error) {
+      this.metrics?.storeError('cache', 'write')
+
       this.logger.error(`Cache write failed for ${key}, response not cached: ${describe(error)}`)
       return false
     }
@@ -208,6 +220,8 @@ export class RedisCacheService {
       const deleted = await this.redis.eval(DELETE_IF_UNCHANGED, 1, key, storedAt, freshUntil)
       return deleted === 1
     } catch (error) {
+      this.metrics?.storeError('cache', 'delete')
+
       this.logger.error(`Cache delete failed for ${key}: ${describe(error)}`)
       return false
     }
@@ -222,6 +236,8 @@ export class RedisCacheService {
       await this.redis.ping()
       return true
     } catch (error) {
+      this.metrics?.storeError('cache', 'ping')
+
       this.logger.warn(`Redis ping failed: ${(error as Error).message}`)
       return false
     }

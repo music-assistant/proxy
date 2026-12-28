@@ -1,3 +1,4 @@
+import { metricValue } from '../../test/metric-value.js'
 import http from 'node:http'
 import { AddressInfo } from 'node:net'
 import { INestApplication, Logger } from '@nestjs/common'
@@ -31,6 +32,7 @@ interface MockReply {
   body?: string | Buffer | null
   headers?: Record<string, string>
   delayMs?: number
+  release?: Promise<void>
 }
 interface MockCall {
   url: string
@@ -96,6 +98,7 @@ class MockUpstream {
     const handler = this.handlers.find((h): boolean => h.match(url, method))
     if (!handler) throw new Error(`No mock upstream registered for ${method} ${urlStr}`)
     const reply = handler.reply(url)
+    if (reply.release) await reply.release
     if (reply.delayMs) await new Promise((resolve): void => void setTimeout(resolve, reply.delayMs))
     const body = (reply.body ?? null) as BodyInit | null
     return new Response(body, { status: reply.status, headers: reply.headers })
@@ -188,6 +191,12 @@ describe('Proxy integration', (): void => {
   })
 
   it('a. serves MISS then HIT with identical JSON bytes', async (): Promise<void> => {
+    const count = (): Promise<number> =>
+      metricValue(
+        app.get(MetricsService),
+        'upstream_requests_total{provider="lrclib",outcome="2xx"}',
+      )
+    const initial = await count()
     const body = { lyrics: 'la' }
     upstream.on(
       (u): boolean => u.hostname === 'lrclib.net',
@@ -206,6 +215,7 @@ describe('Proxy integration', (): void => {
     expect(second.headers['content-type']).toBe(first.headers['content-type'])
 
     expect(upstream.countForHost('lrclib.net')).toBe(1)
+    expect(await count()).toBe(initial + 1)
   })
 
   it('b. preserves binary fidelity (PNG) across MISS then HIT', async (): Promise<void> => {
@@ -260,10 +270,14 @@ describe('Proxy integration', (): void => {
   })
 
   it('c2. D6: counts every request that joined the in-flight load as coalesced', async (): Promise<void> => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
     const body = { ok: true }
     upstream.on(
       (u): boolean => u.hostname === 'lrclib.net',
-      (): MockReply => ({ ...json(body), delayMs: 50 }),
+      (): MockReply => ({ ...json(body), release: gate }),
     )
 
     const metrics = app.get(MetricsService)
@@ -274,13 +288,30 @@ describe('Proxy integration', (): void => {
       return snapshot.providers['lrclib']?.coalesced ?? 0
     }
 
+    const joined = (): Promise<number> =>
+      metricValue(metrics, 'single_flight_wait_seconds_count{provider="lrclib"}')
+    const start = await joined()
     const before = coalescedForLrclib()
-    const responses = await Promise.all(
+    const pending = Promise.all(
       Array.from({ length: 8 }, (): request.Test =>
         api().get('/v1/lrclib/api/get?artist=coalesce&track=metric'),
       ),
     )
 
+    try {
+      for (let i = 0; i < 200 && coalescedForLrclib() - before < 7; i++)
+        await new Promise<void>((resolve) => setTimeout(resolve, 5))
+      expect(coalescedForLrclib() - before).toBe(7)
+      const active = await metrics.prometheus()
+      expect(active).toContain('ma_proxy_single_flight_in_flight 1\n')
+      expect(active).toContain('ma_proxy_http_requests_in_flight{route="provider"} 8\n')
+    } finally {
+      release()
+    }
+    const responses = await pending
+    expect(await metrics.prometheus()).toContain(
+      'ma_proxy_http_requests_in_flight{route="provider"} 0\n',
+    )
     for (const res of responses) {
       expect(res.status).toBe(200)
       expect(res.body).toEqual(body)
@@ -291,6 +322,8 @@ describe('Proxy integration', (): void => {
     // loader's post-queue re-check, which a joiner never runs - it awaits the
     // winner's shared promise instead.
     expect(coalescedForLrclib() - before).toBe(7)
+    expect(await joined()).toBe(start + 7)
+    expect(await metrics.prometheus()).toContain('ma_proxy_single_flight_in_flight 0')
   })
 
   it('d. rejects a non-allowlisted provider with 404 and no upstream call', async (): Promise<void> => {

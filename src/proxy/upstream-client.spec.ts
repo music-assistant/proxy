@@ -1,3 +1,4 @@
+import { MetricsService } from '../metrics/metrics.service.js'
 import { Logger } from '@nestjs/common'
 import { UpstreamClient } from './upstream-client.js'
 import { RedirectRefusedException, UpstreamException } from '../shared/exceptions/app.exceptions.js'
@@ -574,4 +575,35 @@ describe('UpstreamClient download cap', (): void => {
 
     expect(res.body.length).toBe(3000)
   })
+})
+
+it('observes redirects, body cancellation, network errors and deadline aborts once', async () => {
+  const m = new MetricsService()
+  let hop = 0
+  const client = new UpstreamClient(async (_url, init) => {
+    switch (++hop) {
+      case 1:
+        return new Response(null, { status: 302, headers: { location: '/other' } })
+      case 2:
+        return new Response(null, { status: 429 })
+      case 3:
+        return new Response('large')
+      case 4:
+        throw new Error('offline')
+      default:
+        return new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new Error('timeout'))),
+        )
+    }
+  }, m)
+  await client.fetch(baseInput())
+  await expect(client.fetch(baseInput({ maxFetchBytes: 2 }))).rejects.toThrow()
+  await expect(client.fetch(baseInput())).rejects.toThrow()
+  await expect(client.fetch(baseInput({ timeoutMs: 5 }))).rejects.toThrow()
+  const text = await m.prometheus()
+  for (const outcome of ['3xx', '429', 'cancelled', 'network_error', 'timeout'])
+    expect(text).toContain(
+      `ma_proxy_upstream_requests_total{provider="lastfm",outcome="${outcome}"} 1`,
+    )
+  expect(text).toContain('ma_proxy_upstream_request_duration_seconds_count{provider="lastfm"} 5')
 })

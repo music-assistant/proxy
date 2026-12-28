@@ -1,3 +1,5 @@
+import { observeStateCommands } from '../../src/redis/redis.module.js'
+import { MetricsService } from '../../src/metrics/metrics.service.js'
 import { Redis } from 'ioredis'
 import { StateRedisService } from '../../src/redis/state-redis.service.js'
 import { REAL_STATE_REDIS_URL } from './setup-real-env.js'
@@ -41,9 +43,14 @@ describe('StateRedisService against a real Valkey', (): void => {
   it('reports an unreachable state store as down rather than throwing', async (): Promise<void> => {
     // Port 1 on loopback: nothing listens there.
     const client = connect('redis://127.0.0.1:1')
+    const m = new MetricsService()
+    observeStateCommands(client, m)
     client.on('error', (): void => undefined)
     try {
       await expect(new StateRedisService(client).ping()).resolves.toBe(false)
+      expect(await m.prometheus()).toContain(
+        'ma_proxy_store_errors_total{store="state",operation="command"} 1',
+      )
     } finally {
       client.disconnect()
     }

@@ -1,3 +1,4 @@
+import { installHttpMetrics } from './metrics/http-metrics.js'
 import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { SwaggerModule } from '@nestjs/swagger'
@@ -42,6 +43,7 @@ async function bootstrap(): Promise<void> {
     logger: nestLogLevels(nodeEnv),
   })
 
+  installHttpMetrics(app)
   // x-powered-by is stripped by removePoweredByHeader, registered for every
   // route in AppModule. It moved there so it is covered by the suite: nothing
   // runs this function under test.

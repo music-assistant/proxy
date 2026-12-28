@@ -128,6 +128,7 @@ All settings are environment variables. [`.env.example`](.env.example) lists eve
 
 ## Deployment and operations
 
+- See the [worker metrics reference](docs/METRICS.md) for private Prometheus scraping and JSON compatibility.
 - Releases are made with [Release Please](https://github.com/googleapis/release-please). The release workflow publishes the container image to GHCR and rolls it out to the Nomad job, running the migrations first.
 - The production layout (nginx, workers, both Valkeys, Postgres) is in [Deployment](docs/DESIGN.md#deployment) in the design, with a reference nginx configuration in [docs/deploy/nginx.reference.conf](docs/deploy/nginx.reference.conf).
 - Procedures for outages, revoking a client, rotating keys and tokens, and migrations are in [docs/RUNBOOK.md](docs/RUNBOOK.md).

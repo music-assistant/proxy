@@ -1,3 +1,4 @@
+import { metricValue } from '../../test/metric-value.js'
 import { type INestApplication, Logger } from '@nestjs/common'
 import type RedisMock from 'ioredis-mock'
 import request from 'supertest'
@@ -373,6 +374,12 @@ describe('minted app tokens through the proxy', (): void => {
   })
 
   it('on a 401 refreshes the token once and retries with the new one', async (): Promise<void> => {
+    const attempts = (): Promise<number> =>
+      metricValue(
+        app.get(MetricsService),
+        'upstream_request_duration_seconds_count{provider="spotify"}',
+      )
+    const initial = await attempts()
     pastForcedRefreshFloor()
     const stale = minters.current('spotify')
     upstream.respond = (authorization): Response =>
@@ -391,6 +398,7 @@ describe('minted app tokens through the proxy', (): void => {
       `Bearer ${stale}`,
       `Bearer ${minters.current('spotify')}`,
     ])
+    expect(await attempts()).toBe(initial + 2)
     expect(minters.current('spotify')).not.toBe(stale)
     expect(metrics().providers['spotify']?.minterForcedRefresh).toBe(before + 1)
   })

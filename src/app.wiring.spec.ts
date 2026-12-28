@@ -5,6 +5,7 @@ import { HEARTBEAT_CHECK_TIMEOUT_MS, withDeadline } from './app.module.js'
 import { AuthStateService } from './auth/auth-state.service.js'
 import { KYSELY_PRIMARY, KYSELY_REPLICA } from './db/db.constants.js'
 import { REGISTRATIONS_REPOSITORY } from './db/registrations.repository.js'
+import { MetricsService } from './metrics/metrics.service.js'
 import type { FetchFn } from './proxy/upstream-client.js'
 
 /** A fake upstream that fails the spec if anything is fetched. */
@@ -14,7 +15,6 @@ const noUpstream: FetchFn = async (): Promise<Response> => {
 
 describe('AppModule wiring', (): void => {
   let testApp: TestApp
-
   beforeAll(async (): Promise<void> => {
     testApp = await createTestApp({ upstreamFetch: noUpstream })
   })
@@ -52,6 +52,43 @@ describe('AppModule wiring', (): void => {
     expect((response.body as { credentials: unknown }).credentials).toEqual({
       appleMusicTokenDaysToExpiry: null,
     })
+  })
+
+  it('negotiates Prometheus scrapes and keeps JSON for wildcard clients', async (): Promise<void> => {
+    const metrics = testApp.moduleRef.get(MetricsService)
+    metrics.cacheHit('spotify')
+    metrics.cacheHit('tidal')
+    metrics.rejected('unknown')
+    metrics.aggregate('album', false)
+    metrics.fleetRefused('musicbrainz', 'background')
+    const get = (): request.Test => request(testApp.app.getHttpServer()).get('/metrics')
+    const { text } = await get()
+      .set(
+        'Accept',
+        'application/openmetrics-text;version=1.0.0, text/plain;version=0.0.4;q=0.7, */*;q=0.1',
+      )
+      .expect(200)
+      .expect('Content-Type', /text\/plain; version=0\.0\.4/)
+      .expect('Vary', /Accept/)
+    expect(text).toContain('ma_proxy_rejected_total{reason="unknown"} 1')
+    expect(text).not.toContain('provider="unknown"')
+    expect(text.match(/# TYPE ma_proxy_cache_hit_total counter/g)).toHaveLength(1)
+    expect(text).toContain('ma_proxy_cache_hit_total{provider="spotify"} 1\n')
+    expect(text).toContain('ma_proxy_aggregates_total{kind="album",result="incomplete"} 1\n')
+    expect(text).toContain(
+      'ma_proxy_fleet_refused_total{provider="musicbrainz",priority="background"} 1\n',
+    )
+    expect(text).toContain('# TYPE ma_proxy_auth_postgres_down_seconds gauge')
+    expect(text).not.toContain('apple_music_token_days_to_expiry')
+    expect(text.endsWith('\n')).toBe(true)
+    await get()
+      .set('Accept', 'application/json')
+      .expect('Content-Type', /json/)
+      .expect('Cache-Control', 'no-store')
+    await get().set('Accept', '*/*').expect('Content-Type', /json/)
+    await get()
+      .set('Accept', 'text/plain')
+      .expect('Content-Type', /text\/plain/)
   })
 
   it('reports both stores and Postgres on the heartbeat', async (): Promise<void> => {
