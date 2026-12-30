@@ -454,8 +454,9 @@ does not hold Apple's key). It only reads `exp`.
 ## State Valkey outage
 
 The state Valkey (`STATE_REDIS_URL`, `noeviction`, AOF on) holds the budget
-counters, the per-address `/register` and `/token` limits, the Last.fm pace
-window (`pace:lastfm`), the MusicBrainz fleet cap windows (`fleet:musicbrainz:*`),
+counters, the per-address `/register` and `/token` limits, the Last.fm and
+Wikimedia pace windows (`pace:lastfm`, `pace:wikimedia`), the MusicBrainz fleet
+cap windows (`fleet:musicbrainz:*`),
 the provider cool-downs (`cooldown:<provider>`), the aggregate refresh marks
 (`aggrefresh:*`), assertion `jti` replay keys, the revoked-set mirror, the
 `last_seen_at` counts and the outage registration queue. It is separate from
@@ -478,6 +479,10 @@ the cache Valkey (`REDIS_URL`).
   with `Retry-After: 1`. Logged as `Upstream pacing unavailable (...); request
   refused`, counted as `paceRefused` for `lastfm` in `/metrics`. Hits are
   unaffected.
+- **Wikipedia and Wikidata misses** are refused the same way, because their
+  shared rate (`pace:wikimedia`) is counted only in the state Valkey and
+  Wikimedia limits the proxy as one client. Counted as `paceRefused` for
+  `wikipedia` and `wikidata`.
 - **MusicBrainz mirror misses** are refused, because the fleet cap
   (`fleet:musicbrainz:*`) is counted only in the state Valkey and workers
   counting on their own could together go over what the mirror allows. The

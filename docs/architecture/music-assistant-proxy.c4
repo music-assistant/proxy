@@ -87,6 +87,20 @@ model {
     icon https://icons.terrastruct.com/essentials%2F112-server.svg
   }
 
+  wikipedia = system 'Wikipedia' {
+    description 'Artist biographies: the lead of one article, per language edition'
+    technology 'MediaWiki Action API'
+    link https://www.wikipedia.org
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
+  wikidata = system 'Wikidata' {
+    description 'Wikipedia article titles of one entity'
+    technology 'MediaWiki Action API'
+    link https://www.wikidata.org
+    icon https://icons.terrastruct.com/essentials%2F112-server.svg
+  }
+
   // Credentialed providers: the proxy injects an app-level key or a token it mints
   applemusic = system 'Apple Music' {
     description 'Catalog metadata (static developer token, injected)'
@@ -266,6 +280,8 @@ model {
         -> archive 'fetches on miss' { technology 'HTTPS' }
         -> phishin 'fetches on miss' { technology 'HTTPS' }
         -> radiobrowser 'fetches on miss' { technology 'HTTPS' }
+        -> wikipedia 'fetches on miss' { technology 'HTTPS' }
+        -> wikidata 'fetches on miss' { technology 'HTTPS' }
         -> applemusic 'fetches on miss' { technology 'HTTPS' }
         -> lastfm 'fetches on miss' { technology 'HTTPS' }
         -> acoustid 'fetches on miss' { technology 'HTTPS' }
@@ -312,6 +328,8 @@ model {
   maProxy -> archive 'fetches on miss' { technology 'HTTPS' }
   maProxy -> phishin 'fetches on miss' { technology 'HTTPS' }
   maProxy -> radiobrowser 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> wikipedia 'fetches on miss' { technology 'HTTPS' }
+  maProxy -> wikidata 'fetches on miss' { technology 'HTTPS' }
   maProxy -> applemusic 'fetches on miss' { technology 'HTTPS' }
   maProxy -> lastfm 'fetches on miss' { technology 'HTTPS' }
   maProxy -> acoustid 'fetches on miss' { technology 'HTTPS' }
@@ -349,6 +367,8 @@ views {
       archive,
       phishin,
       radiobrowser,
+      wikipedia,
+      wikidata,
       applemusic,
       lastfm,
       acoustid,

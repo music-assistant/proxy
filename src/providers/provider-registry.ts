@@ -3,6 +3,7 @@ import {
   type BodyError,
   ProviderDefinition,
   ProviderKey,
+  type QueryShape,
   RegisteredProvider,
 } from './provider.types.js'
 
@@ -186,6 +187,92 @@ export const TIDAL_PLAYLIST_ROW: PolicyRow = {
 
 /** The OHF MusicBrainz mirror, unless MUSICBRAINZ_BASE_URL names another. */
 export const MUSICBRAINZ_DEFAULT_BASE_URL = 'https://musicbrainz-mirror.music-assistant.io'
+
+/** Stands for the host segment in the base URL of a provider with `hostSegments`. */
+export const HOST_SEGMENT = '{segment}'
+
+/**
+ * The Wikipedia editions Music Assistant asks for: the languages of its metadata
+ * locales (`LOCALES` in the server's metadata controller), with Norwegian
+ * Bokmål as `no`, the host of that edition.
+ */
+const WIKIPEDIA_LANGUAGES = `af ar bg cs da de el en es et fi fr hr hu is it ja ko lt lv nl no
+  pl pt ro ru sk sl sr sv tr uk zh`.split(/\s+/)
+
+/**
+ * Wikimedia allows 200 requests a minute to a client that identifies only by
+ * its User-Agent, over all its hosts; 3 a second is 180.
+ */
+const WIKIMEDIA_PER_SECOND = 3
+
+/**
+ * One MediaWiki title: no `|` and no control character, either of which would
+ * make it several (U+001F starts MediaWiki's other multi-value spelling).
+ */
+const MEDIAWIKI_TITLE = /^[^|\p{Cc}]{1,255}$/u
+
+/**
+ * The largest MediaWiki body read for an error or an empty answer; both are a
+ * short object, and any larger body is an answer.
+ */
+const MEDIAWIKI_READ_MAX_BYTES = 8 * 1024
+
+/** MediaWiki error codes that ask the caller to come back later. */
+const MEDIAWIKI_RATE_LIMITED = new Set(['ratelimited', 'maxlag'])
+
+/**
+ * Whether a parsed JSON value is a non-empty object or array.
+ * @param value - The value.
+ * @returns True when it holds at least one entry.
+ */
+function hasEntries(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && Object.keys(value).length > 0
+}
+
+/**
+ * Reads a MediaWiki API answer, which reports an error and "nothing found" in a
+ * `200`: `{"error":{"code":…}}`, a page marked `missing` or `invalid`, a
+ * Wikidata entity marked `missing` or without the sitelinks asked for. An
+ * article whose lead is empty is an answer like any other.
+ * @param body - The response body.
+ * @returns `rate-limited` for a rate limit or a lagging database, `failed` for
+ * any other error and for a body that is not JSON, `no-data` for nothing found,
+ * undefined for an answer and for a body too large to be anything else.
+ */
+function mediawikiErrorInBody(body: Buffer): BodyError | undefined {
+  if (body.length > MEDIAWIKI_READ_MAX_BYTES) {
+    return undefined
+  }
+  let parsed: {
+    error?: { code?: unknown }
+    query?: { pages?: Record<string, Record<string, unknown>> }
+    entities?: Record<string, Record<string, unknown>>
+  }
+  try {
+    parsed = JSON.parse(body.toString('utf8')) as typeof parsed
+  } catch {
+    return 'failed'
+  }
+  if (typeof parsed !== 'object' || parsed === null) {
+    return 'failed'
+  }
+  if (parsed.error !== undefined) {
+    const code = parsed.error?.code
+    return typeof code === 'string' && MEDIAWIKI_RATE_LIMITED.has(code) ? 'rate-limited' : 'failed'
+  }
+  const pages = Object.values(parsed.query?.pages ?? {})
+  if (pages.length > 0 && pages.every((page) => 'missing' in page || 'invalid' in page)) {
+    return 'no-data'
+  }
+  const entities = Object.values(parsed.entities ?? {})
+  if (
+    entities.length > 0 &&
+    entities.every((entity) => 'missing' in entity || !hasEntries(entity.sitelinks))
+  ) {
+    return 'no-data'
+  }
+  return undefined
+}
 
 /**
  * Static registry of supported upstream providers.
@@ -742,6 +829,72 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     redirectIsAnswer: musicbrainzRedirectIsAnswer,
     errorInBody: musicbrainzErrorInBody,
   },
+  wikipedia: {
+    key: 'wikipedia',
+    // One host per edition; the language is the first path segment.
+    baseUrl: `https://${HOST_SEGMENT}.wikipedia.org`,
+    hostSegments: WIKIPEDIA_LANGUAGES,
+    // Fixed: every API answer is `private`. An article's lead changes rarely.
+    policies: [
+      {
+        id: 'wikipedia.default',
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: DAY,
+        missCost: 1,
+      },
+    ],
+    errorTtlSec: 60,
+    errorInBody: mediawikiErrorInBody,
+    upstreamPerSecond: WIKIMEDIA_PER_SECOND,
+    upstreamPaceGroup: 'wikimedia',
+    // `api.php` also edits, logs in and runs expensive queries over GET, so the
+    // path and the query are both pinned to the one read Music Assistant makes:
+    // the plain-text lead of one article.
+    allowedPathPrefixes: ['/w/api.php'],
+    deniedPathPrefixes: ['/w/api.php/'],
+    allowedQueries: [
+      {
+        action: /^query$/,
+        prop: /^extracts$/,
+        exintro: /^true$/,
+        explaintext: /^true$/,
+        redirects: /^1$/,
+        titles: MEDIAWIKI_TITLE,
+        format: /^json$/,
+      },
+    ],
+  },
+  wikidata: {
+    key: 'wikidata',
+    baseUrl: 'https://www.wikidata.org',
+    policies: [
+      {
+        id: 'wikidata.default',
+        ttlSec: 30 * DAY,
+        mode: 'fixed',
+        negativeTtlSec: DAY,
+        missCost: 1,
+      },
+    ],
+    errorTtlSec: 60,
+    errorInBody: mediawikiErrorInBody,
+    upstreamPerSecond: WIKIMEDIA_PER_SECOND,
+    upstreamPaceGroup: 'wikimedia',
+    // The Wikipedia titles of one entity in one or two editions. `sitefilter`
+    // only narrows the answer, so it takes any edition's name.
+    allowedPathPrefixes: ['/w/api.php'],
+    deniedPathPrefixes: ['/w/api.php/'],
+    allowedQueries: [
+      {
+        action: /^wbgetentities$/,
+        ids: /^Q[1-9]\d{0,9}$/,
+        props: /^sitelinks$/,
+        sitefilter: /^[a-z]{2,3}wiki(?:\|[a-z]{2,3}wiki)?$/,
+        format: /^json$/,
+      },
+    ],
+  },
 }
 
 /**
@@ -831,7 +984,9 @@ function underPrefix(path: string, prefix: string): boolean {
  * and a provider that declares no allowed prefixes serves everything that is
  * not denied - which the type system now permits only for a provider that
  * carries none of our secrets. Matching is case-insensitive and tolerates a
- * missing leading slash on the caller's path.
+ * missing leading slash on the caller's path. For a provider with
+ * `hostSegments`, the first segment must be one of them, exactly, and the
+ * constraints apply to the path below it.
  *
  * The path must already have been through `canonicalizePath`. This check is
  * only as good as the agreement between the string it reads and the string that
@@ -841,7 +996,11 @@ function underPrefix(path: string, prefix: string): boolean {
  * @returns True if the provider will serve this path.
  */
 export function isPathAllowed(def: ProviderDefinition, canonicalPath: string): boolean {
-  const path = normalizeForMatch(canonicalPath)
+  const target = upstreamTarget(def, canonicalPath)
+  if (target === undefined) {
+    return false
+  }
+  const path = normalizeForMatch(target.path)
 
   const denied = def.deniedPathPrefixes ?? []
   if (denied.some((prefix: string): boolean => path.startsWith(normalizeForMatch(prefix)))) {
@@ -858,4 +1017,56 @@ export function isPathAllowed(def: ProviderDefinition, canonicalPath: string): b
     allowed.some((prefix: string): boolean => underPrefix(path, normalizeForMatch(prefix))) ||
     patterns.some((pattern: RegExp): boolean => pattern.test(path))
   )
+}
+
+/**
+ * True when the query is one the provider serves: any query for a provider
+ * without `allowedQueries`, else one that matches one of its shapes exactly.
+ * @param def - The provider definition holding the constraint.
+ * @param query - The credential-stripped, canonically ordered query string.
+ * @returns True if the provider will serve this query.
+ */
+export function isQueryAllowed(def: ProviderDefinition, query: string): boolean {
+  if (def.allowedQueries === undefined) {
+    return true
+  }
+  const params = [...new URLSearchParams(query)]
+  const names = new Set(params.map(([name]): string => name))
+  return def.allowedQueries.some(
+    (shape: QueryShape): boolean =>
+      names.size === params.length &&
+      names.size === Object.keys(shape).length &&
+      params.every(
+        ([name, value]): boolean =>
+          Object.prototype.hasOwnProperty.call(shape, name) && shape[name].test(value),
+      ),
+  )
+}
+
+/**
+ * Where a canonical path is fetched: the provider's base URL and the path below
+ * it. For a provider with `hostSegments`, the path's first segment picks the
+ * host and is left out of the path.
+ * @param def - The provider definition.
+ * @param canonicalPath - The canonical path, with or without a leading slash.
+ * @returns The base URL and the path; undefined when the first segment is not
+ * one of the provider's host segments.
+ */
+export function upstreamTarget(
+  def: ProviderDefinition,
+  canonicalPath: string,
+): { baseUrl: string; path: string } | undefined {
+  if (def.hostSegments === undefined) {
+    return { baseUrl: def.baseUrl, path: canonicalPath }
+  }
+  const path = canonicalPath.startsWith('/') ? canonicalPath.slice(1) : canonicalPath
+  const end = path.indexOf('/')
+  const segment = end === -1 ? path : path.slice(0, end)
+  if (!def.hostSegments.includes(segment)) {
+    return undefined
+  }
+  return {
+    baseUrl: def.baseUrl.replace(HOST_SEGMENT, segment),
+    path: end === -1 ? '' : path.slice(end + 1),
+  }
 }

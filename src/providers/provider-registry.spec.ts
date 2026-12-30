@@ -1,12 +1,15 @@
-import { canonicalizePath } from '../proxy/cache-key.service.js'
+import { canonicalizePath, canonicalQueryOrder } from '../proxy/cache-key.service.js'
 import {
+  HOST_SEGMENT,
   injectedCredentialNames,
   isPathAllowed,
   isProviderKey,
+  isQueryAllowed,
   MUSICBRAINZ_MAX_BODY_BYTES,
   PROVIDERS,
   TIDAL_PLAYLIST_PREFIX,
   TIDAL_PLAYLIST_ROW,
+  upstreamTarget,
   withTidalPlaylists,
 } from './provider-registry.js'
 import { SNAPSHOT_SOURCES } from '../proxy/playlist-snapshot.js'
@@ -35,6 +38,8 @@ const UNION_KEYS: Record<ProviderKey, true> = {
   spotify: true,
   tidal: true,
   musicbrainz: true,
+  wikipedia: true,
+  wikidata: true,
 }
 
 describe('PROVIDERS', (): void => {
@@ -82,7 +87,8 @@ describe('PROVIDERS', (): void => {
     // also counts clicks per caller address, which the proxy must not relay.
     // TuneIn's host also answers stream URLs and per-user listings.
     // The MusicBrainz mirror is reached only by paths the aggregate builds,
-    // and its allowlist bounds those to the web service.
+    // and its allowlist bounds those to the web service. MediaWiki's `api.php`
+    // also edits and logs in over GET.
     const scoped: Partial<Record<ProviderKey, string[]>> = {
       archive: ['/advancedsearch.php', '/metadata/'],
       musicbrainz: ['/ws/2/'],
@@ -95,6 +101,8 @@ describe('PROVIDERS', (): void => {
         '/json/tags',
       ],
       tunein: ['/Search.ashx', '/Describe.ashx'],
+      wikidata: ['/w/api.php'],
+      wikipedia: ['/w/api.php'],
     }
     for (const definition of Object.values(PROVIDERS)) {
       if ((definition.credentials?.length ?? 0) > 0) {
@@ -602,7 +610,7 @@ describe('spotify and tidal', (): void => {
     const none = [...windows].filter(([, window]) => window === 0).map(([id]) => id)
     expect(none).toEqual(['radioparadise.live'])
     const others = [...windows].filter(([, window]) => window !== hour && window !== 0)
-    expect(others.length).toBe(30)
+    expect(others.length).toBe(32)
     for (const [id, window] of others) {
       expect([id, window]).toEqual([id, week])
     }
@@ -696,4 +704,230 @@ describe('allowlist matching at a segment boundary', (): void => {
       expect(page.ttlSec).toBe(head.ttlSec)
     },
   )
+})
+
+describe('wikipedia and wikidata', (): void => {
+  const wikipedia = PROVIDERS.wikipedia
+  const wikidata = PROVIDERS.wikidata
+  /** The query Music Assistant sends for an article's lead. */
+  const lead = (title: string): string =>
+    new URLSearchParams({
+      action: 'query',
+      prop: 'extracts',
+      exintro: 'true',
+      explaintext: 'true',
+      redirects: '1',
+      titles: title,
+      format: 'json',
+    }).toString()
+  /** The query Music Assistant sends for an entity's Wikipedia titles. */
+  const sitelinks =
+    'action=wbgetentities&ids=Q44190&props=sitelinks&sitefilter=dewiki%7Cenwiki&format=json'
+  /** Whether a raw query is served, after the stripping and ordering the proxy applies. */
+  const serves = (definition: ProviderDefinition, query: string): boolean =>
+    isQueryAllowed(definition, canonicalQueryOrder(query))
+
+  it('fetches each listed language from its own host, without the language in the path', (): void => {
+    expect(upstreamTarget(wikipedia, 'de/w/api.php')).toEqual({
+      baseUrl: 'https://de.wikipedia.org',
+      path: 'w/api.php',
+    })
+    for (const language of wikipedia.hostSegments ?? []) {
+      expect(language).toMatch(/^[a-z]{2,3}$/)
+      const target = upstreamTarget(wikipedia, `/${language}/w/api.php`)
+      expect(new URL(`${target?.baseUrl}/${target?.path}`).host).toBe(`${language}.wikipedia.org`)
+    }
+  })
+
+  it('lists the languages of the Music Assistant metadata locales, Bokmål as its host', (): void => {
+    expect(wikipedia.hostSegments?.join(' ')).toBe(
+      'af ar bg cs da de el en es et fi fr hr hu is it ja ko lt lv nl no pl pt ro ru sk sl sr sv tr uk zh',
+    )
+  })
+
+  it('names a host segment in the base URL exactly when it lists host segments', (): void => {
+    for (const definition of Object.values(PROVIDERS)) {
+      expect([definition.key, definition.baseUrl.includes(HOST_SEGMENT)]).toEqual([
+        definition.key,
+        definition.hostSegments !== undefined,
+      ])
+    }
+  })
+
+  it.each([
+    ['a listed language', '/en/w/api.php', true],
+    ['another listed language', 'zh/w/api.php', true],
+    ['an unlisted language', '/xx/w/api.php', false],
+    ['Bokmål by its locale code', '/nb/w/api.php', false],
+    ['a language in capitals', '/EN/w/api.php', false],
+    ['a host spelled into the segment', '/en.evil.example/w/api.php', false],
+    ['no language', '/w/api.php', false],
+    ['the language alone', '/en', false],
+    ['a path below the script', '/en/w/api.php/x', false],
+    ['the article pages', '/en/wiki/Radiohead', false],
+    ['another script', '/en/w/index.php', false],
+  ])('serves %s on wikipedia: %s is %s', (_label, path, expected): void => {
+    expect(isPathAllowed(wikipedia, path)).toBe(expected)
+  })
+
+  it.each([
+    ['/w/api.php', true],
+    ['/en/w/api.php', false],
+    ['/w/api.php/x', false],
+    ['/wiki/Q44190', false],
+    ['/w/index.php', false],
+  ])('serves %s on wikidata: %s', (path, expected): void => {
+    expect(isPathAllowed(wikidata, path)).toBe(expected)
+  })
+
+  it('serves the article lead Music Assistant asks for, in any parameter order', (): void => {
+    expect(serves(wikipedia, lead('Radiohead'))).toBe(true)
+    expect(serves(wikipedia, lead('AC/DC & "Friends" (band)'))).toBe(true)
+    const reversed = [...new URLSearchParams(lead('Radiohead'))].reverse()
+    expect(serves(wikipedia, new URLSearchParams(reversed).toString())).toBe(true)
+    // An escape of an ordinary character is the same request.
+    expect(serves(wikipedia, lead('Radiohead').replace('action=', '%61ction='))).toBe(true)
+  })
+
+  it.each([
+    ['another action', lead('x').replace('action=query', 'action=edit')],
+    ['a second action', `${lead('x')}&action=edit`],
+    ['the action twice', `${lead('x')}&action=query`],
+    ['an array action', lead('x').replace('action=', 'action[]=')],
+    ['an action in capitals', lead('x').replace('action=', 'Action=')],
+    ['a value in capitals', lead('x').replace('action=query', 'action=QUERY')],
+    ['an encoded action', lead('x').replace('action=query', 'act%69on=login')],
+    ['two titles', lead('Radiohead|Muse')],
+    ['two titles, encoded', lead('x').replace('titles=x', 'titles=Radiohead%7CMuse')],
+    ['two titles, U+001F style', lead('\u001fRadiohead\u001fMuse')],
+    ['an empty title', lead('')],
+    ['a title past 255 characters', lead('x'.repeat(256))],
+    ['another property', lead('x').replace('prop=extracts', 'prop=extracts|revisions')],
+    ['a JSONP callback', `${lead('x')}&callback=f`],
+    ['an extra parameter', `${lead('x')}&formatversion=2`],
+    ['a missing parameter', lead('x').replace('&redirects=1', '')],
+    ['another format', lead('x').replace('format=json', 'format=php')],
+    ['a padded name', lead('x').replace('action=', '+action=')],
+    ['no query at all', ''],
+  ])('refuses %s on wikipedia', (_label, query): void => {
+    expect(serves(wikipedia, query)).toBe(false)
+  })
+
+  it('serves the sitelinks Music Assistant asks for, for one or two editions', (): void => {
+    expect(serves(wikidata, sitelinks)).toBe(true)
+    expect(serves(wikidata, sitelinks.replace('dewiki%7Cenwiki', 'nbwiki'))).toBe(true)
+  })
+
+  it.each([
+    ['another action', sitelinks.replace('wbgetentities', 'wbeditentity')],
+    ['the action twice', `${sitelinks}&action=wbgetentities`],
+    ['two ids', sitelinks.replace('Q44190', 'Q44190%7CQ1')],
+    ['a property id', sitelinks.replace('Q44190', 'P31')],
+    ['more than sitelinks', sitelinks.replace('props=sitelinks', 'props=sitelinks%7Cclaims')],
+    ['three editions', sitelinks.replace('dewiki%7Cenwiki', 'dewiki%7Cenwiki%7Cfrwiki')],
+    ['a site that is not a Wikipedia', sitelinks.replace('dewiki%7Cenwiki', 'commonswiki')],
+    ['an extra parameter', `${sitelinks}&languages=en`],
+    ['the Wikipedia read', lead('x')],
+  ])('refuses %s on wikidata', (_label, query): void => {
+    expect(serves(wikidata, query)).toBe(false)
+  })
+
+  it('serves any query of a provider that states no query shapes', (): void => {
+    expect(isQueryAllowed(PROVIDERS.lrclib, 'action=edit&action=login')).toBe(true)
+  })
+
+  it('declares only anchored, stateless query patterns', (): void => {
+    for (const definition of Object.values(PROVIDERS)) {
+      for (const shape of definition.allowedQueries ?? []) {
+        for (const pattern of Object.values(shape)) {
+          expect(pattern.source.startsWith('^')).toBe(true)
+          expect(pattern.source.endsWith('$')).toBe(true)
+          expect(pattern.global || pattern.sticky).toBe(false)
+        }
+      }
+    }
+  })
+
+  it('declares one rate per pace group', (): void => {
+    const rates = new Map<string, Set<number | undefined>>()
+    for (const definition of Object.values(PROVIDERS)) {
+      if (definition.upstreamPaceGroup !== undefined) {
+        const group = rates.get(definition.upstreamPaceGroup) ?? new Set()
+        rates.set(definition.upstreamPaceGroup, group.add(definition.upstreamPerSecond))
+      }
+    }
+    expect(Object.fromEntries([...rates].map(([group, rate]) => [group, [...rate]]))).toEqual({
+      wikimedia: [3],
+    })
+  })
+
+  it.each([
+    [
+      'an article',
+      '{"batchcomplete":"","query":{"pages":{"1":{"pageid":1,"title":"A","extract":"A band."}}}}',
+      undefined,
+    ],
+    [
+      'an article without a lead',
+      '{"batchcomplete":"","query":{"pages":{"1":{"pageid":1,"title":"A","extract":""}}}}',
+      undefined,
+    ],
+    [
+      'a missing article',
+      '{"batchcomplete":"","query":{"normalized":[{"from":"a","to":"A"}],"pages":{"-1":{"ns":0,"title":"A","missing":""}}}}',
+      'no-data',
+    ],
+    [
+      'an invalid title',
+      '{"batchcomplete":"","query":{"pages":{"-1":{"title":"<","invalidreason":"…","invalid":""}}}}',
+      'no-data',
+    ],
+    [
+      'an entity with sitelinks',
+      '{"entities":{"Q1":{"type":"item","id":"Q1","sitelinks":{"enwiki":{"site":"enwiki","title":"A","badges":[]}}}},"success":1}',
+      undefined,
+    ],
+    [
+      'an entity without the sitelinks asked for',
+      '{"entities":{"Q1":{"type":"item","id":"Q1","sitelinks":{}}},"success":1}',
+      'no-data',
+    ],
+    [
+      'an entity with an empty sitelink list',
+      '{"entities":{"Q1":{"type":"item","id":"Q1","sitelinks":[]}},"success":1}',
+      'no-data',
+    ],
+    ['a missing entity', '{"entities":{"Q1":{"id":"Q1","missing":""}},"success":1}', 'no-data'],
+    [
+      'a rate limit',
+      '{"error":{"code":"ratelimited","info":"…"},"servedby":"mw1"}',
+      'rate-limited',
+    ],
+    ['a lagging database', '{"error":{"code":"maxlag","info":"…"}}', 'rate-limited'],
+    ['another error', '{"error":{"code":"internal_api_error_DBQueryError","info":"…"}}', 'failed'],
+    ['a body that is not JSON', '<html>Wikimedia Error</html>', 'failed'],
+  ] as const)('reads %s as %s', (_label, body, expected): void => {
+    expect(wikipedia.errorInBody?.(Buffer.from(body))).toBe(expected)
+    expect(wikidata.errorInBody).toBe(wikipedia.errorInBody)
+  })
+
+  it('does not read a body past the size of an error or an empty answer', (): void => {
+    const missing = `{"query":{"pages":{"-1":{"title":"${'x'.repeat(9000)}","missing":""}}}}`
+    expect(wikipedia.errorInBody?.(Buffer.from(missing))).toBeUndefined()
+  })
+
+  it('keeps an answer 30 days and nothing found a day, the stale window of the other metadata', (): void => {
+    for (const definition of [wikipedia, wikidata]) {
+      expect(definition.policies).toEqual([
+        {
+          id: `${definition.key}.default`,
+          ttlSec: 30 * 86_400,
+          mode: 'fixed',
+          negativeTtlSec: 86_400,
+          missCost: 1,
+        },
+      ])
+      expect(staleWindowOf(definition.policies[0])).toBe(7 * 86_400)
+    }
+  })
 })

@@ -113,7 +113,7 @@ it('bounds a fully populated application scrape and observes live state', async 
   m.storeError('state', 'command')
   const text = await m.prometheus()
   const after = samples(text)
-  expect(after.size).toBe(1302)
+  expect(after.size).toBe(1428)
   for (const key of alertSeries) expect(after.get(key)).toBe(1)
   expect(text).toContain('ma_proxy_cool_down_remaining_seconds{provider="tidal"} 4')
   rest = -1

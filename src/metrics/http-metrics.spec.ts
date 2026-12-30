@@ -59,7 +59,7 @@ it('bounds untrusted labels, sees parser errors and tolerates a failed scrape', 
     expect(text).toContain('ma_proxy_http_requests_total{route="provider",status_class="4xx"} 40')
     expect(text).toContain('ma_proxy_http_requests_total{route="register",status_class="4xx"} 1')
     expect(text.match(/^ma_proxy_http_requests_total\{/gm)).toHaveLength(30)
-    expect(text.match(/^ma_proxy_cache_hit_total\{/gm)).toHaveLength(16)
+    expect(text.match(/^ma_proxy_cache_hit_total\{/gm)).toHaveLength(18)
     m.registerAuthGauge('postgresDownSeconds', () => {
       throw new Error('fixture')
     })

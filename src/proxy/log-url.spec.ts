@@ -44,6 +44,11 @@ describe('redactUrlForLog', (): void => {
       'https://musicbrainz.example/ws/2/release/f5093c06-23e3-404f-aeaa-40f72885ee3a?inc=labels',
       'https://musicbrainz.example/ws/2/release/<id>?inc=<v>',
     ],
+    [
+      'a Wikipedia article',
+      '/v1/wikipedia/en/w/api.php?action=query&prop=extracts&titles=Radiohead&format=json',
+      '/v1/wikipedia/<id>/w/api.php?action=<v>&prop=<v>&titles=<v>&format=<v>',
+    ],
     ['a provider key nothing serves', '/v1/folklore/api/get', '/v1/<id>/api/get'],
   ])('keeps only the endpoint words of %s', (_case: string, url: string, logged: string): void => {
     expect(redactUrlForLog(url)).toBe(logged)
