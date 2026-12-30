@@ -21,6 +21,7 @@ import {
   isPathAllowed,
   isProviderKey,
   isQueryAllowed,
+  limitedTogether,
   PROVIDERS,
   upstreamTarget,
 } from '../providers/provider-registry.js'
@@ -1142,7 +1143,8 @@ export class ProxyService {
       throw error
     }
     const { raw, upstreamUrl } = fetched
-    const bodyError = this.errorInBody(resolved, raw)
+    // A HEAD has no body to read an error from.
+    const bodyError = request.method === 'HEAD' ? undefined : this.errorInBody(resolved, raw)
     // Last.fm may report a rate limit or a backend failure inside a 200: each
     // is handled as the status it stands for, so it is never stored as data.
     const bodyErrorStatus =
@@ -1966,7 +1968,7 @@ export class ProxyService {
    * @returns Settles once every worker's rest is known here (this worker rests
    *   at once); never rejects.
    */
-  private noteRetryAfter(
+  private async noteRetryAfter(
     resolved: ResolvedProvider,
     retryAfter: string | undefined,
     status: number,
@@ -1978,14 +1980,20 @@ export class ProxyService {
     }
     let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
     if (!(delaySec > 0)) {
-      return Promise.resolve()
+      return
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
     if (this.hasCredentials(resolved) && askedSec !== undefined) {
       delaySec =
         CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
-    return this.coolDown.start(resolved.key, this.now(), delaySec * 1000, reason)
+    // A 429 is about the limit, which a pace group shares; a 503 is about one host.
+    const resting = status === 429 ? limitedTogether(resolved) : [resolved.key]
+    await Promise.all(
+      resting.map((key): Promise<void> =>
+        this.coolDown.start(key, this.now(), delaySec * 1000, reason),
+      ),
+    )
   }
 
   /**

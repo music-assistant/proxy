@@ -91,7 +91,8 @@ export interface ProviderDefinition {
    * For an upstream that limits a client rather than an address (Wikimedia
    * counts per User-Agent, over all its hosts): every provider naming the same
    * group shares one `upstreamPerSecond` for the whole deployment, whatever
-   * `UPSTREAM_EGRESS_ID` says. They declare the same rate.
+   * `UPSTREAM_EGRESS_ID` says, and a 429 to one of them rests them all. They
+   * declare the same rate.
    */
   upstreamPaceGroup?: string
   /** Secrets injected server-side. Absent for anonymous providers. */

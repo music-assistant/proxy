@@ -1044,6 +1044,21 @@ export function isQueryAllowed(def: ProviderDefinition, query: string): boolean 
 }
 
 /**
+ * The providers an upstream limits as one: those of the provider's pace group,
+ * or the provider alone.
+ * @param def - The provider definition.
+ * @returns Their keys, the provider's own included.
+ */
+export function limitedTogether(def: ProviderDefinition): ProviderKey[] {
+  if (def.upstreamPaceGroup === undefined) {
+    return [def.key]
+  }
+  return Object.values(PROVIDERS)
+    .filter((other): boolean => other.upstreamPaceGroup === def.upstreamPaceGroup)
+    .map((other): ProviderKey => other.key)
+}
+
+/**
  * Where a canonical path is fetched: the provider's base URL and the path below
  * it. For a provider with `hostSegments`, the path's first segment picks the
  * host and is left out of the path.

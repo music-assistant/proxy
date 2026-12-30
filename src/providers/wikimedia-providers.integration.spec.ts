@@ -19,11 +19,16 @@ const DAY = 86_400
 class Upstream {
   readonly urls: string[] = []
   body = '{"batchcomplete":"","query":{"pages":{"1":{"pageid":1,"title":"A","extract":"A band."}}}}'
-  readonly fetch: FetchFn = async (input): Promise<Response> => {
+  /** The `Retry-After` of a 429; unset, the upstream answers. */
+  retryAfter: string | undefined
+  readonly fetch: FetchFn = async (input, init): Promise<Response> => {
     this.urls.push(
       typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
     )
-    return new Response(this.body, {
+    if (this.retryAfter !== undefined) {
+      return new Response('', { status: 429, headers: { 'retry-after': this.retryAfter } })
+    }
+    return new Response(init?.method === 'HEAD' ? null : this.body, {
       status: 200,
       // What Wikimedia sends on every API answer.
       headers: {
@@ -74,6 +79,7 @@ describe('wikipedia and wikidata through the proxy', (): void => {
 
   beforeEach(async (): Promise<void> => {
     upstream.urls.length = 0
+    upstream.retryAfter = undefined
     upstream.body =
       '{"batchcomplete":"","query":{"pages":{"1":{"pageid":1,"title":"A","extract":"A band."}}}}'
     await redis.flushall()
@@ -199,6 +205,23 @@ describe('wikipedia and wikidata through the proxy', (): void => {
       expect(await redis.keys('mapx:v4:*')).toHaveLength(0)
     },
   )
+
+  it('answers a HEAD, which has no body to read an error from', async (): Promise<void> => {
+    await api().head(lead()).expect(200)
+  })
+
+  it.each([
+    ['Wikipedia', lead, sitelinks],
+    ['Wikidata', sitelinks, lead],
+  ])('rests both providers when %s answers 429', async (_label, limited, other): Promise<void> => {
+    upstream.retryAfter = '30'
+    await api().get(limited()).expect(429)
+    upstream.retryAfter = undefined
+
+    await api().get(other()).expect(429)
+
+    expect(upstream.urls).toHaveLength(1)
+  })
 
   it('refuses a Range request, which would take no upstream slot', async (): Promise<void> => {
     const res = await api().get(lead()).set('Range', 'bytes=0-10')
