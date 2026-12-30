@@ -35,6 +35,7 @@ import {
   DownloadCapacityException,
   RedirectRefusedException,
 } from '../shared/exceptions/app.exceptions.js'
+import { upstreamUserAgent } from '../shared/user-agent.js'
 import {
   CacheKeyService,
   canonicalizePath,
@@ -89,7 +90,6 @@ const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
 const DEFAULT_MAX_DOWNLOADING_BYTES = 536870912
 const DEFAULT_ERROR_TTL_SEC = 60
-const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 
 /** The largest body compared with a provider's `noDataBodies`. */
 const NO_DATA_MAX_BYTES = 256
@@ -2032,7 +2032,7 @@ export class ProxyService {
    * @returns The configured or default User-Agent string.
    */
   private userAgent(): string {
-    return this.config.get<string>('PROXY_USER_AGENT') ?? DEFAULT_USER_AGENT
+    return upstreamUserAgent(this.config.get<string>('PROXY_USER_AGENT'))
   }
 
   /**

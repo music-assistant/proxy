@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { MIN_RESPONSE_SWEEP_LENGTH } from '../credentials/redaction.js'
 import { type FetchFn, UPSTREAM_FETCH } from '../proxy/upstream-client.js'
+import { upstreamUserAgent } from '../shared/user-agent.js'
 import type { MinterDefinition } from './minter-definitions.js'
 
 /** The most a token response may be; a real one is a few hundred bytes. */
@@ -11,7 +12,6 @@ export const TOKEN_RESPONSE_MAX_BYTES = 64 * 1024
 export const DEFAULT_TOKEN_LIFETIME_SEC = 300
 
 const DEFAULT_TIMEOUT_MS = 10_000
-const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 
 /** A token as the endpoint issued it. */
 export interface IssuedToken {
@@ -89,7 +89,7 @@ export class TokenEndpointClient {
     const headers: Record<string, string> = {
       'content-type': 'application/x-www-form-urlencoded',
       accept: 'application/json',
-      'user-agent': this.config.get<string>('PROXY_USER_AGENT') ?? DEFAULT_USER_AGENT,
+      'user-agent': upstreamUserAgent(this.config.get<string>('PROXY_USER_AGENT')),
     }
     if (minter.credentialsIn === 'basic') {
       // RFC 6749 §2.3.1: each half form-urlencoded, then joined and base64'd.
