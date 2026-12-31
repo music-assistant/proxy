@@ -18,6 +18,6 @@ pnpm audit --prod --audit-level high
 
 # The GitHub runner provides Docker for the isolated two-worker smoke test.
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-  TEST_VM=1 node --test --test-name-pattern=VictoriaMetrics observability/nomad/render.test.mjs
+  TEST_VM=1 TEST_GRAFANA=1 node --test --test-name-pattern="VictoriaMetrics|Grafana" observability/nomad/render.test.mjs
   bash observability/check --smoke
 fi

@@ -164,5 +164,7 @@ if (import.meta.main) {
   for (const [host, entries] of inputs)
     write('host_vars', host, { ma_proxy_prometheus_inputs: entries })
   write('dashboards.v1.dashboard.grafana.app', dashboard.metadata.name, dashboard)
-  for (const rule of rules) write('resources/alertrules', rule.uid, rule)
+  // OHF discovers [0-9][0-9]-*.json. Keep the numeric prefix out of Grafana UIDs.
+  for (const [index, rule] of rules.entries())
+    write('resources/alertrules', 40 + index + '-' + rule.uid, rule)
 }

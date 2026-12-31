@@ -46,11 +46,12 @@ stable slot names. Their values are integer loopback ports.
 
 ```sh
 node observability/nomad/render.mjs /path/to/slots.json /path/to/new-directory
-TEST_VM=1 node --test observability/nomad/render.test.mjs
+TEST_VM=1 TEST_GRAFANA=1 node --test observability/nomad/render.test.mjs
 ```
 
-The destination must be new. The test starts a disposable VictoriaMetrics
-container on loopback. It checks all 28 dashboard queries and 13 alert
+The destination must be new. The tests start disposable VictoriaMetrics and
+Grafana containers on loopback. They check alert discovery, creation, updates
+and pause preservation. They also check all 28 dashboard queries and 13 alert
 queries, including absence, recovery, startup events, negative expiry,
 counter resets, zero traffic and shared queues. The [source rules](../prometheus/rules.yml)
 and [dashboard](../grafana/dashboards/proxy.json) remain the common definitions.
@@ -94,6 +95,29 @@ execution failures enter Error. The absence query generates a match for
 each missing slot even when the entire fleet disappears. If all slots on
 one host disappear, compare that host's baseline CPU and memory samples
 before diagnosing an application failure.
+
+### Provision paused rules
+
+The files in `resources/alertrules/` use prefixes 40 through 52 so the OHF
+glob `[0-9][0-9]-*.json` finds all 13 rules. Use the JSON `uid` for API calls.
+Remove any earlier unnumbered copies from the review directory and check
+that each UID occurs once. Run the following procedure only against the
+intended environment's reviewed files.
+
+1. Confirm `isPaused: true` in each file. Send
+   `GET /api/v1/provisioning/alert-rules/<uid>` to check for an existing rule.
+2. For a missing UID (404), send the file as JSON with
+   `POST /api/v1/provisioning/alert-rules`. Expect 201. Grafana 12.1.1
+   returns 404 for a PUT to a missing rule.
+3. For an existing rule (200), confirm its folder and ownership before
+   sending `PUT /api/v1/provisioning/alert-rules/<uid>`. Expect 200.
+   Reapplying the generated file will pause an active rule.
+4. On both writes, use `Content-Type: application/json` and the OHF header
+   `X-Disable-Provenance: true`. Read the rule back by UID and verify the
+   intended changes and `isPaused: true`. Stop on unexpected responses or
+   a pause mismatch. Verify the procedure in staging before Cloud rollout.
+
+### Verify and roll back
 
 Keep all rules paused until an isolated staging evaluation is available.
 Verify one worker disappears and recovers while others remain observable.
