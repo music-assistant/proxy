@@ -81,22 +81,34 @@ describe('RedisCacheService against a real Valkey', (): void => {
     expect(await client.exists(key)).toBe(1)
   })
 
-  it('leaves no hash if Valkey rejects the cold write expiry', async () => {
-    // Inject an EXPIREAT error on the server without changing shared ACLs.
-    const pipeline = client.pipeline()
-    const fault = new RedisCacheService({
-      pipeline: () => ({
-        evalBuffer: (script: string, count: number, ...args: string[]): void => {
-          args[args.length - 1] = 'invalid-expiry'
-          pipeline.eval(script, count, ...args)
-        },
-        exec: (): ReturnType<typeof pipeline.exec> => pipeline.exec(),
-      }),
-    } as unknown as Redis)
-    const expiresAt = Math.floor(Date.now() / 1000) + 60
-    expect(await fault.setMany([{ key, entry, expiresAt }])).toEqual(['failed'])
-    expect(await client.exists(key)).toBe(0)
-  })
+  it.each(['absent', 'expiring', 'persistent'])(
+    'preserves the %s key state when Valkey rejects the write expiry',
+    async (state) => {
+      if (state !== 'absent') await service.set(key, entry, 120)
+      if (state === 'persistent') await client.persist(key)
+      const previous = (await service.get(key)) ?? undefined
+      const before = await client.pexpiretime(key)
+      // Inject an EXPIREAT error on the server without changing shared ACLs.
+      const pipeline = client.pipeline()
+      const fault = new RedisCacheService({
+        pipeline: () => ({
+          evalBuffer: (script: string, count: number, ...args: string[]): void => {
+            args[args.length - 1] = 'invalid-expiry'
+            pipeline.eval(script, count, ...args)
+          },
+          exec: (): ReturnType<typeof pipeline.exec> => pipeline.exec(),
+        }),
+      } as unknown as Redis)
+      const expiresAt = Math.floor(Date.now() / 1000) + 60
+      const replacement = { ...entry, body: Buffer.from('replacement') }
+      expect(await fault.setMany([{ key, entry: replacement, previous, expiresAt }])).toEqual([
+        'failed',
+      ])
+      expect(await service.get(key)).toEqual(previous ?? null)
+      expect(await client.pexpiretime(key)).toBe(before)
+      if (previous) expect(await service.deleteIfUnchanged(key, previous)).toBe(true)
+    },
+  )
 
   it('accepts one concurrent cold writer, keeps binary bytes and uses the absolute expiry', async () => {
     const second = client.duplicate()

@@ -49,14 +49,16 @@ return 0
 const STORE_IF_UNCHANGED =
   SAME_VERSION +
   `
+local ttl = redis.call('PTTL', KEYS[1])
 if ARGV[4] == 'absent' then
-  if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
-  -- Lua errors do not roll back HSET. Check expiry permission and arguments
-  -- while this key is absent, when EXPIREAT cannot change any data.
-  redis.call('EXPIREAT', KEYS[1], ARGV[13])
-elseif not matches or redis.call('EXISTS', KEYS[1]) == 0 then
+  if ttl ~= -2 then return 0 end
+elseif not matches or ttl == -2 then
   return 0
 end
+-- Lua errors do not roll back HSET. Validate the expiry and its ACL first.
+-- NX cannot change an expiring key, XX cannot change a persistent or absent
+-- key. No other command can interleave between this probe and the write.
+redis.call('EXPIREAT', KEYS[1], ARGV[13], ttl >= 0 and 'NX' or 'XX')
 redis.call('HSET', KEYS[1], 'generation', ARGV[5], 'status', ARGV[6],
   'headers', ARGV[7], 'body', ARGV[8], 'storedAt', ARGV[9], 'freshUntil', ARGV[10],
   'upstream', ARGV[11], 'canon', ARGV[12])
