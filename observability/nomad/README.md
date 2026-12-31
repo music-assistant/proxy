@@ -79,8 +79,9 @@ Confirm the same names and units on staging, including `le="+Inf"` equal
 to count. Verify exactly one recent series per expected identity with
 `count by (host,instance) (present_over_time(prometheus_process_start_time_seconds{job="ma-proxy",environment="staging"}[60s]))`.
 Compare with the desired map. Inspect scrape cost, flush delay and cardinality
-over a traffic cycle. Allow for up to 1,302 application series per worker
-plus runtime series. Restart one worker and check that only its counters reset.
+over a traffic cycle. Start with the [fully populated exporter sample count](../../docs/METRICS.md#request-and-runtime-telemetry)
+per worker and budget separately for runtime series and ingestion overhead.
+Restart one worker and check that only its counters reset.
 
 ## Grafana and rollback
 
