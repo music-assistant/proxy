@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { FactoryProvider } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import type { Redis } from 'ioredis'
@@ -86,28 +87,66 @@ function shapes(settings: BudgetSettings): Record<keyof BudgetLimiters, LimiterS
 // burst request then has exactly one counter to refund.
 const RESERVE = `
 local cost, cap, duration, block = tonumber(ARGV[1]), tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4])
+local expiry = redis.call('PEXPIRETIME', KEYS[1])
+-- A counter can be replaced while an earlier receipt is still live.
+-- Never move a previous window's receipts onto the new deadline.
+if redis.call('PEXPIRETIME', KEYS[2]) ~= expiry then redis.call('DEL', KEYS[2]) end
+if expiry > 0 and redis.call('HEXISTS', KEYS[2], ARGV[5]) == 1 then
+  return {1, expiry}
+end
 local used = tonumber(redis.call('GET', KEYS[1]) or '0')
 if used + cost > cap then
   if used <= cap and block > 0 then
+    redis.call('DEL', KEYS[2])
     redis.call('SET', KEYS[1], used + cost, 'EX', block)
     return {0, block * 1000}
   end
   return {0, redis.call('PTTL', KEYS[1])}
 end
-redis.call('SET', KEYS[1], 0, 'EX', duration, 'NX')
-local expiry = redis.call('PEXPIRETIME', KEYS[1])
+if expiry == -2 then
+  redis.call('SET', KEYS[1], 0, 'EX', duration)
+  expiry = redis.call('PEXPIRETIME', KEYS[1])
+end
 if expiry <= 0 then return redis.error_reply('Missing budget expiry') end
-redis.call('INCRBY', KEYS[1], cost)
+-- A receipt lives exactly as long as its counter. Check permissions before
+-- creating the hash: a script error would not roll back earlier commands.
+if not redis.acl_check_cmd('PEXPIREAT', KEYS[2], expiry)
+  or not redis.acl_check_cmd('HDEL', KEYS[2], ARGV[5]) then
+  return redis.error_reply('Budget receipt commands unavailable')
+end
+redis.call('HSET', KEYS[2], ARGV[5], cost)
+redis.call('PEXPIREAT', KEYS[2], expiry)
+local result = redis.pcall('INCRBY', KEYS[1], cost)
+if type(result) == 'table' and result.err then
+  redis.call('HDEL', KEYS[2], ARGV[5])
+  return result
+end
 return {1, expiry}
 `
 
-// Fixed windows keep one absolute expiry across increments. A block always
-// stores more than the cap, even if it happens to share that same expiry.
+// An ordinary sustained overrun increments the counter without replacing it.
+// Explicit blocks retire every receipt, even if the deadline is unchanged.
+const BLOCK = `
+redis.call('DEL', KEYS[2])
+if tonumber(ARGV[2]) > 0 then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+end
+return 1
+`
+
 const REFUND = `
-if redis.call('PEXPIRETIME', KEYS[1]) ~= tonumber(ARGV[1]) then return 0 end
+local cost = tonumber(redis.call('HGET', KEYS[2], ARGV[1]))
+if not cost then return 0 end
+local expiry = redis.call('PEXPIRETIME', KEYS[1])
+if expiry <= 0 or expiry ~= redis.call('PEXPIRETIME', KEYS[2]) then return 0 end
 local used = tonumber(redis.call('GET', KEYS[1]))
-if not used or used > tonumber(ARGV[2]) or used < tonumber(ARGV[3]) then return 0 end
-return redis.call('INCRBY', KEYS[1], -tonumber(ARGV[3]))
+-- A burst overrun always blocks, including automatic blocks installed by
+-- rate-limiter-flexible itself. Sustained overruns do not.
+if not used or used < cost or (tonumber(ARGV[2]) > 0 and used > tonumber(ARGV[3])) then return 0 end
+redis.call('HDEL', KEYS[2], ARGV[1])
+return redis.call('INCRBY', KEYS[1], -cost)
 `
 
 /** In-memory counters are replaced on block, reset and rollover. Capture
@@ -123,13 +162,10 @@ class WindowLimiter extends RateLimiterMemory {
     )._memoryStorage?._storage
     const id = this.getKey(key)
     const current = records?.get(id)
-    if (
-      !this.blockDuration &&
-      current &&
-      current.expiresAt > Date.now() &&
-      current.value + points > this.points
-    )
-      throw new RateLimiterRes(0, current.expiresAt - Date.now(), current.value, false)
+    const now = Date.now()
+    const live = current && current.expiresAt > now ? current : undefined
+    if (!this.blockDuration && (live?.value ?? 0) + points > this.points)
+      throw new RateLimiterRes(0, live ? live.expiresAt - now : 0, live?.value ?? 0, false)
     const debit = this.consume(key, points)
     const original = records?.get(id)
     await debit
@@ -191,28 +227,59 @@ export function buildRedisBudgetLimiters(
       rejectIfRedisNotReady: true,
       insuranceLimiter: insurance,
     })
+    const receipts = (id: string): string => 'bud:holds:' + id
+    limiter.block = async (key, seconds): Promise<RateLimiterRes> => {
+      const id = limiter.getKey(key)
+      if (redis.status !== 'ready') return insurance.block(key, seconds)
+      try {
+        await redis.eval(BLOCK, 2, id, receipts(id), shape.points + 1, seconds)
+        return new RateLimiterRes(0, seconds > 0 ? seconds * 1000 : -1, shape.points + 1)
+      } catch {
+        return insurance.block(key, seconds)
+      }
+    }
     limiter.reserveDebit = async (key, points): Promise<Refund> => {
       const id = limiter.getKey(key)
       if (redis.status !== 'ready') return insurance.reserveDebit(key, points)
-      let receipt: [number, number]
-      try {
-        receipt = (await redis.eval(
+      const token = randomUUID()
+      const ledger = receipts(id)
+      const refund = async (): Promise<void> => {
+        await redis.eval(REFUND, 2, id, ledger, token, shape.blockDuration ?? 0, shape.points)
+      }
+      const reserve = async (): Promise<[number, number]> =>
+        (await redis.eval(
           RESERVE,
-          1,
+          2,
           id,
+          ledger,
           points,
           shape.points,
           shape.duration,
           shape.blockDuration ?? 0,
+          token,
         )) as [number, number]
-      } catch {
-        return insurance.reserveDebit(key, points)
+      // Replay with the same token once. A successful first attempt returns
+      // its existing receipt, while an active block still refuses admission.
+      const receipt = await reserve().catch(() =>
+        redis.status === 'ready' ? reserve().catch(() => undefined) : undefined,
+      )
+      if (!receipt) {
+        // Even if both replies were lost, cancellation can still identify
+        // the original shared debit alongside the insurance reservation.
+        let undo: Refund
+        try {
+          undo = await insurance.reserveDebit(key, points)
+        } catch (error) {
+          await refund().catch(() => undefined)
+          throw error
+        }
+        return async (): Promise<void> => {
+          await Promise.all([undo(), refund()])
+        }
       }
-      const [accepted, expiry] = receipt
-      if (!accepted) throw new RateLimiterRes(0, Math.max(0, expiry), shape.points + points, false)
-      return async (): Promise<void> => {
-        if (expiry > 0) await redis.eval(REFUND, 1, id, expiry, shape.points, points)
-      }
+      const [accepted, wait] = receipt
+      if (!accepted) throw new RateLimiterRes(0, Math.max(0, wait), shape.points + points, false)
+      return refund
     }
     return limiter
   }

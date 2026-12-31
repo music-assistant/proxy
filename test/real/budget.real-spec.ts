@@ -122,9 +122,66 @@ describe('budget against a real Valkey', (): void => {
       await redis.pexpireat(key, 1)
       await limiter.set(client.clientId, 2, 15)
       const expiry = await redis.pexpiretime(key)
+      const another = await budget.reserve(client, 2, 'spotify')
       await hold.release()
+      expect(await redis.get(key)).toBe('4')
+      await another.release()
       expect(await redis.get(key)).toBe('2')
       expect(await redis.pexpiretime(key)).toBe(expiry)
+    },
+  )
+
+  it('refunds sustained holds after an ordinary charge spills into burst', async () => {
+    const client = establishedClient()
+    const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+    const other = new BudgetService(peer, new MetricsService(), new ConfigService())
+    await peer.sustained.consume(client.clientId, 56)
+    const one = await budget.reserve(client, 2, 'spotify')
+    const two = await budget.reserve(client, 2, 'spotify')
+    await other.charge(client, 2, 'spotify')
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(62)
+    await Promise.all([one.release(), two.release()])
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(58)
+    expect((await peer.burst.get(client.clientId))?.consumedPoints).toBe(2)
+  })
+
+  it.each([
+    ['sustained', false],
+    ['burst', false],
+    ['sustained', true],
+    ['burst', true],
+  ] as const)(
+    'reconciles a lost %s receipt after Valkey executed the debit (second reply also lost=%s)',
+    async (window, loseRetry) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      if (window === 'burst') await peer.sustained.consume(client.clientId, 60)
+      const counter = peer[window].getKey(client.clientId)
+      let lost = false
+      const original = redis.eval.bind(redis)
+      const wrapped = new Proxy(redis, {
+        get(target, prop): unknown {
+          if (prop !== 'eval') return Reflect.get(target, prop, target)
+          return async (script: string, count: number, ...args: string[]): Promise<unknown> => {
+            const result = await original(script, count, ...args)
+            if ((!lost || loseRetry) && args[0] === counter && args.length === 7) {
+              lost = true
+              throw new Error('Command timed out')
+            }
+            return result
+          }
+        },
+      })
+      const service = new BudgetService(
+        buildRedisBudgetLimiters(wrapped, SETTINGS),
+        new MetricsService(),
+        new ConfigService(),
+      )
+      const hold = await service.reserve(client, 2, 'spotify')
+      expect(lost).toBe(true)
+      await peer[window].consume(client.clientId, 4)
+      await hold.release()
+      expect(await redis.get(counter)).toBe('4')
     },
   )
 

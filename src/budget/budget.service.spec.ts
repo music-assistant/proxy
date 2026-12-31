@@ -77,6 +77,25 @@ describe('BudgetService', (): void => {
     throw new Error('never refused')
   }
 
+  it.each([false, true])(
+    'skips an unaffordable sustained debit in an empty memory window (expired=%s)',
+    async (expired) => {
+      const small = buildMemoryBudgetLimiters({ ...SETTINGS, pointsPerMinute: 1 })
+      const service = new BudgetService(small, metrics, NO_CONFIG)
+      service.now = (): number => NOW_MS
+      const client = clientAged('small', 30 * DAY)
+      if (expired) {
+        await small.sustained.set(client.clientId, 1, 0.001)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      const hold = await service.reserve(client, 2, 'spotify')
+      expect((await small.burst.get(client.clientId))?.consumedPoints).toBe(2)
+      await hold.release()
+      expect((await small.burst.get(client.clientId))?.consumedPoints).toBe(0)
+      expect(await small.sustained.get(client.clientId)).toBeNull()
+    },
+  )
+
   it('returns provisional burst and sustained debits once without recording a charge', async () => {
     const client = clientAged('held', 30 * DAY)
     await limiters.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
