@@ -232,6 +232,8 @@ export interface InternalRequest {
 interface Payment {
   /** Shared only among the leaders of one incoming Spotify multi-get. */
   chargeOnce?: () => Promise<number>
+  /** Account for a fallback before holding it across an upstream wait. */
+  retainStale?: (bytes: number) => boolean
   /** Already paid for by an upstream call made on this request's behalf. */
   prepaid?: boolean
   /** Told once this request's charge has gone through, with the points charged. */
@@ -515,43 +517,61 @@ export class ProxyService {
     this.catalogBytes += reservation
     try {
       let retained = 0
-      // A throttle replaces assembly. Use the output reservation to keep
-      // only the first 429 in request order, even if results arrive out of order.
-      let throttle: { index: number; result: ProxyResult } | undefined
+      // One error replaces assembly. Keep only the highest priority response,
+      // breaking ties by request order, within the output reservation.
+      let failure: { index: number; result: ProxyResult } | undefined
       const settled = await Promise.allSettled(
         ids.map(async (id, index) => {
-          try {
-            const normPath = 'v1/' + catalog.kind + '/' + id
-            const item: GuardedRequest = {
-              ...request,
-              normPath,
-              safePath: this.safePath(normPath, []),
-              query: catalog.query,
-              catalog: { ...catalog, ids: [id] },
-              policy: resolvePolicy(resolved.policies, normPath, catalog.query),
-            }
-            const result = await this.serveCached(resolved, item, negotiation, { chargeOnce })
-            // Do not retain an entire set of oversized legacy singles while
-            // waiting for the slower items. Assembly counts duplicated slots too.
-            if (result.status === 429) {
-              if (!throttle || index < throttle.index) throttle = { index, result }
-              return { result: this.proxyOwnedFailure(), at: this.nowSec() }
-            }
-            retained += result.body.length
-            return {
-              result: retained > limit ? this.proxyOwnedFailure() : result,
-              at: this.nowSec(),
-            }
-          } finally {
-            this.spotify.release()
+          const normPath = 'v1/' + catalog.kind + '/' + id
+          const item: GuardedRequest = {
+            ...request,
+            normPath,
+            safePath: this.safePath(normPath, []),
+            query: catalog.query,
+            catalog: { ...catalog, ids: [id] },
+            policy: resolvePolicy(resolved.policies, normPath, catalog.query),
           }
+          let held = 0
+          // Replace a stale reservation with the final body in one step.
+          const retain = (bytes: number): boolean => {
+            retained -= held
+            held = 0
+            if (retained + bytes > limit) return false
+            retained += bytes
+            held = bytes
+            return true
+          }
+          let result: ProxyResult
+          try {
+            result = await this.serveCached(resolved, item, negotiation, {
+              chargeOnce,
+              retainStale: retain,
+            })
+          } finally {
+            retain(0)
+          }
+          if (result.status === 200 && !retain(result.body.length))
+            result = this.proxyOwnedFailure()
+          if (result.status === 404 || result.status === 410) {
+            result = { ...result, body: Buffer.alloc(0) }
+          } else if (result.status !== 200) {
+            const priority = result.status === 429
+            if (
+              !failure ||
+              (priority && failure.result.status !== 429) ||
+              (priority === (failure.result.status === 429) && index < failure.index)
+            )
+              failure = { index, result }
+            result = this.proxyOwnedFailure()
+          }
+          return { result, at: this.nowSec() }
         }),
       )
       const answers = settled.map((answer) => {
         if (answer.status === 'rejected') throw answer.reason
         return answer.value
       })
-      if (throttle) return throttle.result
+      if (failure) return failure.result.status >= 400 ? failure.result : this.proxyOwnedFailure()
       const now = this.nowSec()
       const byId = new Map(
         ids.map((id, i) => {
@@ -561,6 +581,7 @@ export class ProxyService {
       )
       return assembleCatalog(catalog, byId, limit) ?? this.proxyOwnedFailure()
     } finally {
+      this.spotify.release(ids.length)
       this.catalogBytes -= reservation
     }
   }
@@ -799,6 +820,8 @@ export class ProxyService {
     // row's stale window, so whatever is still here is a stale fallback. The
     // request goes on as a miss and keeps it, to answer with if the upstream
     // fails or the caller cannot pay. A refresh keeps a fresh entry the same way.
+    if (cached && payment.retainStale && !payment.retainStale(cached.body.length))
+      return this.proxyOwnedFailure()
     const stale = cached ?? undefined
     if (payment.cacheOnly === true) {
       return stale !== undefined

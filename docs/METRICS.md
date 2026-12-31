@@ -104,7 +104,7 @@ All names below include the `ma_proxy_` prefix in the scrape. The provider loade
 | --- | --- | --- |
 | `spotify_batch_size` | kind | Histogram of dispatched IDs. Use _count for batches and _sum for items. |
 | `spotify_batch_wait_seconds` | kind | Histogram from opening a group until dispatch, including slot waits |
-| `spotify_batch_item_failures_total` | kind | Failed or missing slots, including nulls |
+| `spotify_batch_item_failures_total` | kind | Failed or missing slots, including nulls, transport slot timeouts and queued items dropped at shutdown |
 | `cache_pending_writes` | none | Scheduled, waiting and active jobs on this worker |
 | `cache_pending_bytes` | none | Reserved job payload and framing bytes |
 | `cache_pipeline_size` | none | Histogram of writes submitted per pipeline |

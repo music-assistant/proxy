@@ -446,6 +446,41 @@ describe('Spotify multi-get', (): void => {
     expect(cached.body.toString()).not.toContain(old)
   })
 
+  it.each([404, 410])('drops large %i bodies before assembling null slots', async (status) => {
+    await lookup(worker, 'artists/' + a, 'seed')
+    const [key] = await worker.redis.keys('mapx:*')
+    await worker.redis.hset(key, 'status', String(status), 'body', Buffer.alloc(10 * 1024 * 1024))
+    const answer = await lookup(worker, 'artists?ids=' + [a, b].join(','), 'caller')
+    expect(answer.status).toBe(200)
+    expect(JSON.parse(answer.body.toString())).toEqual({ artists: [null, item(b)] })
+  })
+
+  it('bounds stale fallbacks before dispatch and releases reservations after failure', async () => {
+    await lookup(worker, 'artists?ids=' + [a, b].join(','), 'seed')
+    const keys = await worker.redis.keys('mapx:*')
+    expect(keys).toHaveLength(2)
+    for (const key of keys)
+      await worker.redis.hset(key, 'freshUntil', '1', 'body', Buffer.alloc(6 * 1024 * 1024))
+    const answer = await lookup(worker, 'artists?ids=' + [a, b].join(','), 'caller')
+    expect(answer.status).toBe(502)
+    expect(catalog.calls[1].searchParams.get('ids')?.split(',')).toHaveLength(1)
+    expect(worker.app.get(SpotifyBatch)['admitted']).toBe(0)
+    expect(worker.app.get(ProxyService)['catalogBytes']).toBe(0)
+  })
+
+  it('holds completed hit slots until the slow sibling finishes', async () => {
+    await lookup(worker, 'artists/' + a, 'seed')
+    const batch = worker.app.get(SpotifyBatch)
+    let during = 0
+    catalog.respond = (keys): Response => {
+      during = batch['admitted']
+      return Response.json({ artists: keys.map(item) })
+    }
+    expect((await lookup(worker, 'artists?ids=' + [a, b].join(','), 'caller')).status).toBe(200)
+    expect(during).toBe(2)
+    expect(batch['admitted']).toBe(0)
+  })
+
   it('preserves throttling after cached siblings exhaust the assembly limit', async () => {
     await lookup(worker, 'artists/' + a, 'seed')
     const [key] = await worker.redis.keys('mapx:*')

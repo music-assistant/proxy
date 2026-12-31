@@ -133,8 +133,8 @@ export class SpotifyBatch {
     return true
   }
 
-  release(): void {
-    this.admitted--
+  release(count = 1): void {
+    this.admitted -= count
   }
 
   /** Bound scheduled, queued and active IDs together. Each group owns at most one open window. */
@@ -213,10 +213,16 @@ export class SpotifyBatch {
     opened: number,
     dispatch: Dispatch,
   ): Promise<(UpstreamResponse | Error)[]> {
-    await this.acquire()
+    try {
+      await this.acquire()
+      // Shutdown wakes all waiters without transferring transport slots.
+      if (this.expired) throw new BadGatewayException()
+    } catch (error) {
+      this.metrics.spotifyBatchFailures(kind, entries.length)
+      throw error
+    }
     const ids: string[] = []
     try {
-      if (this.expired) throw new BadGatewayException()
       // The slot is ours. A refused leader must not prevent independent
       // callers in the same batch from dispatching, or pay for their IDs.
       const admissions = await Promise.allSettled(entries.map(async (entry) => entry.admit?.()))

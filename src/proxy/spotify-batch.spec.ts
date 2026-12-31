@@ -156,8 +156,12 @@ describe('SpotifyBatch', (): void => {
     expect(sent).toEqual([b])
   })
 
-  it('never charges a leader that times out waiting for a slot', async () => {
-    const batch = make({ SPOTIFY_BATCH_CONCURRENCY: '1' })
+  it.each(['timeout', 'shutdown'])('counts uncharged slots lost to %s', async (reason) => {
+    const metrics = new MetricsService()
+    const batch = new SpotifyBatch(
+      new ConfigService({ SPOTIFY_BATCH_CONCURRENCY: '1', SPOTIFY_BATCH_WINDOW_MS: '1' }),
+      metrics,
+    )
     let resume!: () => void
     const blocked = new Promise<void>((resolve) => {
       resume = resolve
@@ -168,12 +172,22 @@ describe('SpotifyBatch', (): void => {
     })
     let charged = false
     try {
-      await expect(
-        batch.load('US', 'artists', b, catalog, false, async () => {
-          charged = true
-        }),
-      ).rejects.toThrow(BadGatewayException)
+      const refused = [a, b].map((id) =>
+        expect(
+          batch.load('US', 'artists', id, catalog, false, async () => {
+            charged = true
+          }),
+        ).rejects.toThrow(BadGatewayException),
+      )
+      if (reason === 'shutdown') await batch.sealAndDrain()
+      await Promise.all(refused)
       expect(charged).toBe(false)
+      expect(
+        (await metrics.prometheus()).includes(
+          'ma_proxy_spotify_batch_item_failures_total{kind="artists"} 2\n',
+        ),
+      ).toBe(true)
+      expect(batch['active']).toBe(1)
     } finally {
       resume()
       await first
