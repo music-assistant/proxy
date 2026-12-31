@@ -2,6 +2,8 @@
 
 The [metric reference](../docs/METRICS.md) defines event boundaries and label domains. These assets are examples for a private network. They configure no notification destinations. The local fixture generates synthetic events against two instances of the built Nest MetricsModule and never contacts a provider or database.
 
+For the Ansible-owned Nomad deployment, use the [OHF integration procedure](nomad/README.md). The following Prometheus setup is for standalone testing.
+
 ## Reproduce locally
 
 With Docker Compose v2, the repository Node version and Corepack, run from the repository root.

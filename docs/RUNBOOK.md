@@ -3,8 +3,26 @@
 Procedures for operating the proxy. Each section says what you will see, what
 recovers on its own, and what to do.
 
-Each worker runs with `LISTEN_HOST=127.0.0.1`, so only nginx and the node
-itself reach it, and is started as the image starts it,
+## Release and monitor the Nomad workers
+
+The [release workflow](../.github/workflows/release.yml) publishes and attests the
+image, then updates `server` and `migrate` together in the existing staging
+`ma-proxy` job. Ansible owns the job definition, worker count and configuration.
+Nomad handles the canary, rolling replacements and automatic rollback. Check
+the deployment result and each worker's `/__version__` against the released
+commit. The exporter was merged in `83c13e2`. A release must contain
+that commit before collection can work. Do not infer production promotion from
+a successful staging workflow.
+
+Use the [OHF monitoring procedure](../observability/nomad/README.md) to compare
+the desired slots with running allocations, verify Telegraf ingestion, generate
+paused Grafana resources and roll them back. The separate local Prometheus stack
+is a test fixture. Keep a single alert evaluator for the deployment.
+
+## Inspect a worker
+
+Check the private listener for each worker. Only nginx and the node
+itself should reach it. Use the image entry point,
 `node --import ./dist/instrument.js dist/main.js`: without the preload,
 Sentry is off and the alerts below that go to Sentry never arrive. Where to look, on any node (these paths are kept off the
 public hostname by nginx; read them from the node, on a worker's loopback
