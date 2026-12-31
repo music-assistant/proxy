@@ -1,5 +1,10 @@
 import type { ProxyResult } from './proxy.models.js'
-import { validateSpotifyItem, SPOTIFY_BATCH_LIMITS, type SpotifyKind } from './spotify-batch.js'
+import {
+  isSpotifyId,
+  validateSpotifyItem,
+  SPOTIFY_BATCH_LIMITS,
+  type SpotifyKind,
+} from './spotify-batch.js'
 
 export interface CatalogQuery {
   kind: SpotifyKind
@@ -17,8 +22,7 @@ export function catalogQuery(path: string, query: string): CatalogQuery | undefi
   const bulk = !match[2]
   if (params.getAll('ids').length !== (bulk ? 1 : 0)) return
   const ids = bulk ? (params.get('ids') ?? '').split(',') : [match[2]]
-  if (ids.length > SPOTIFY_BATCH_LIMITS[kind] || ids.some((id) => !/^[A-Za-z0-9]{22}$/.test(id)))
-    return
+  if (ids.length > SPOTIFY_BATCH_LIMITS[kind] || ids.some((id) => !isSpotifyId(id))) return
   params.delete('ids')
   if (
     params.size &&

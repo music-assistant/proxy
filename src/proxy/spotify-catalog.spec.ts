@@ -2,8 +2,8 @@ import { catalogChecks } from '../../test/fixtures/spotify-batching/contract.js'
 import { assembleCatalog, catalogQuery } from './spotify-catalog.js'
 import type { ProxyResult } from './proxy.models.js'
 
-const id = 'A'.repeat(22)
-const other = 'B'.repeat(22)
+const id = '1'.repeat(22)
+const other = '2'.repeat(22)
 const result = (body: string, ageSec = 0): ProxyResult => ({
   status: 200,
   body: Buffer.from(body),
@@ -14,6 +14,10 @@ const result = (body: string, ageSec = 0): ProxyResult => ({
 })
 
 describe('Spotify collection contract', () => {
+  it('accepts the largest Spotify ID and excludes the next base-62 value', () => {
+    expect(catalogQuery('v1/artists/7N42dgm5tFLK9N8MT7fHC7', '')).toBeDefined()
+    expect(catalogQuery('v1/artists/7N42dgm5tFLK9N8MT7fHC8', '')).toBeUndefined()
+  })
   it.each([
     ['v1/albums/' + id + '/tracks', ''],
     ['v1/albums', 'ids=' + id + '&ids=' + other],

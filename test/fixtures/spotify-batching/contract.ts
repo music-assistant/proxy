@@ -4,7 +4,7 @@
  * status codes and array positions are retained. Real IDs are replaced.
  * Before reduction each single response appeared verbatim in the bulk body.
  */
-const present = 'A'.repeat(22)
+const present = '1'.repeat(22)
 const missing = '0'.repeat(22)
 export const catalogChecks = (['artists', 'albums', 'tracks'] as const).map((kind) => ({
   kind,

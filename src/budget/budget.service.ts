@@ -4,7 +4,12 @@ import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-errors.js'
 import { BudgetExhaustedException } from './budget-exhausted.exception.js'
-import { BUDGET_LIMITERS, type BudgetLimiters, type Refund } from './budget-limiters.js'
+import {
+  BUDGET_LIMITERS,
+  type BudgetLimiters,
+  PendingLimit,
+  type Settlement,
+} from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
 
 /** A provisional debit can be committed or returned once, even for shared collections. */
@@ -118,10 +123,13 @@ export class BudgetService {
     const now = this.now()
     const points = cost * rampMultiplier(client.createdAt, now, this.rampExemptUntilSec)
     const { sustained, burst } = this.limiters
-    let refund: Refund | undefined
-    const debit = async (limiter: BudgetLimiters['sustained']): Promise<void> => {
-      if (refundable && limiter.reserveDebit)
-        refund = await limiter.reserveDebit(client.clientId, points)
+    let settle: Settlement | undefined
+    const debit = async (
+      limiter: BudgetLimiters['sustained'],
+      allowBlock = true,
+    ): Promise<void> => {
+      if (limiter.debit)
+        settle = await limiter.debit(client.clientId, points, refundable, allowBlock)
       else await limiter.consume(client.clientId, points)
     }
     try {
@@ -131,12 +139,13 @@ export class BudgetService {
         return this.unlimited(sustainedRefusal)
       }
       try {
-        await debit(burst)
+        await debit(burst, !(sustainedRefusal instanceof PendingLimit))
       } catch (burstRefusal) {
         if (!isLimiterRes(burstRefusal)) {
           return this.unlimited(burstRefusal)
         }
         this.metrics.budgetRejected(provider)
+        if (burstRefusal instanceof PendingLimit) throw new BudgetExhaustedException(1)
         // Over its points, the burst limiter reports the rest of its block.
         const waitMs = burstRefusal.msBeforeNext
         await this.blockSustained(client.clientId, sustainedRefusal.msBeforeNext, waitMs)
@@ -149,7 +158,13 @@ export class BudgetService {
     let settled = false
     return {
       commit: (): number => {
-        if (!settled) this.metrics.budgetCharged(provider, points)
+        if (!settled) {
+          this.metrics.budgetCharged(provider, points)
+          void settle?.(true).catch((error: unknown) => {
+            this.metrics.budgetUnavailable()
+            this.logger.warn('Budget commit unavailable (' + errorClass(error) + ')')
+          })
+        }
         settled = true
         return points
       },
@@ -157,7 +172,7 @@ export class BudgetService {
         if (settled) return
         settled = true
         try {
-          await refund?.()
+          await settle?.(false)
         } catch (error) {
           this.metrics.budgetUnavailable()
           this.logger.warn('Budget refund unavailable (' + errorClass(error) + ')')

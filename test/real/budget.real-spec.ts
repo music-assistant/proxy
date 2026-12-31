@@ -90,6 +90,28 @@ describe('budget against a real Valkey', (): void => {
     throw new Error('never refused')
   }
 
+  it.each(['burst', 'sustained'] as const)(
+    'only temporarily refuses misses when a %s hold could fund them',
+    async (window) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      const other = new BudgetService(peer, new MetricsService(), new ConfigService())
+      await peer.sustained.consume(client.clientId, window === 'burst' ? 60 : 58)
+      await peer.burst.consume(client.clientId, window === 'burst' ? 298 : 300)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      await expect(other.reserve(client, 2, 'spotify')).rejects.toMatchObject({ retryAfterSec: 1 })
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({ retryAfterSec: 1 })
+      expect(other.refuses(client)).toBe(false)
+      await hold.release()
+      const next = await other.reserve(client, 2, 'spotify')
+      next.commit()
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({
+        retryAfterSec: expect.any(Number),
+      })
+      expect(other.refuses(client)).toBe(true)
+    },
+  )
+
   it.each(['sustained', 'burst'] as const)(
     'protects a replacement %s block, even at the same expiry',
     async (window) => {
@@ -139,9 +161,9 @@ describe('budget against a real Valkey', (): void => {
     const one = await budget.reserve(client, 2, 'spotify')
     const two = await budget.reserve(client, 2, 'spotify')
     await other.charge(client, 2, 'spotify')
-    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(62)
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(60)
     await Promise.all([one.release(), two.release()])
-    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(58)
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(56)
     expect((await peer.burst.get(client.clientId))?.consumedPoints).toBe(2)
   })
 
@@ -164,7 +186,7 @@ describe('budget against a real Valkey', (): void => {
           if (prop !== 'eval') return Reflect.get(target, prop, target)
           return async (script: string, count: number, ...args: string[]): Promise<unknown> => {
             const result = await original(script, count, ...args)
-            if ((!lost || loseRetry) && args[0] === counter && args.length === 7) {
+            if ((!lost || loseRetry) && args[0] === counter && args.length === 8) {
               lost = true
               throw new Error('Command timed out')
             }

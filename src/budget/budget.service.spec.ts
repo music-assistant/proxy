@@ -77,6 +77,28 @@ describe('BudgetService', (): void => {
     throw new Error('never refused')
   }
 
+  it.each(['burst', 'sustained'] as const)(
+    'only temporarily refuses misses when a %s hold could fund them',
+    async (window) => {
+      const client = clientAged('pending', 30 * DAY)
+      const peer = limiters
+      const other = budget
+      await peer.sustained.consume(client.clientId, window === 'burst' ? 60 : 58)
+      await peer.burst.consume(client.clientId, window === 'burst' ? 298 : 300)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      await expect(other.reserve(client, 2, 'spotify')).rejects.toMatchObject({ retryAfterSec: 1 })
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({ retryAfterSec: 1 })
+      expect(other.refuses(client)).toBe(false)
+      await hold.release()
+      const next = await other.reserve(client, 2, 'spotify')
+      next.commit()
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({
+        retryAfterSec: expect.any(Number),
+      })
+      expect(other.refuses(client)).toBe(true)
+    },
+  )
+
   it.each([false, true])(
     'skips an unaffordable sustained debit in an empty memory window (expired=%s)',
     async (expired) => {

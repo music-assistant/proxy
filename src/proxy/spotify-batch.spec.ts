@@ -4,8 +4,8 @@ import { MetricsService } from '../metrics/metrics.service.js'
 import type { UpstreamResponse } from './proxy.models.js'
 import { SpotifyBatch, SpotifyBatchFull, type SpotifyKind } from './spotify-batch.js'
 
-const a = 'A'.repeat(22)
-const b = 'B'.repeat(22)
+const a = '1'.repeat(22)
+const b = '2'.repeat(22)
 const make = (config: Record<string, string> = {}): SpotifyBatch =>
   new SpotifyBatch(
     new ConfigService({ SPOTIFY_BATCH_WINDOW_MS: '1', ...config }),

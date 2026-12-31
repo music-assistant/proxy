@@ -103,6 +103,28 @@ async function spent(worker: TestApp, clientId: string): Promise<number> {
 }
 
 describe('Spotify catalog on a worker', (): void => {
+  it('keeps overflow IDs on the ordinary path without poisoning valid leaders', async () => {
+    const catalog = new Catalog()
+    const overflow = 'z'.repeat(22)
+    catalog.respond = (keys, kind): Response =>
+      keys.includes(overflow)
+        ? new Response('{}', { status: 400 })
+        : Response.json({ [kind]: keys.map(item) })
+    const worker = await catalog.start()
+    try {
+      const results = await Promise.all([
+        lookup(worker, 'artists/' + a, 'valid'),
+        lookup(worker, 'artists/' + overflow, 'invalid'),
+        lookup(worker, 'artists?ids=' + a + ',' + overflow, 'mixed'),
+      ])
+      expect(results.map((result) => result.status)).toEqual([200, 400, 400])
+      expect(
+        catalog.calls.map((url) => url.searchParams.get('ids') ?? url.pathname).sort(),
+      ).toEqual([a, '/v1/artists/' + overflow, a + ',' + overflow].sort())
+    } finally {
+      await worker.app.close()
+    }
+  })
   it.each([
     [false, false],
     [false, true],

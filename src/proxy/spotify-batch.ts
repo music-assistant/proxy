@@ -24,7 +24,19 @@ const MAX_ENVELOPE_BYTES = 10 * 1024 * 1024
 const MAX_ITEM_BYTES = 2 * 1024 * 1024
 const HEADER = /^[ \r\n\t]*\{[ \r\n\t]*"(artists|tracks|albums)"[ \r\n\t]*:[ \r\n\t]*\[/
 const END = /^[ \r\n\t]*\}[ \r\n\t]*$/
-const SPOTIFY_ID = /^[a-zA-Z0-9]{22}$/
+const BASE62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+
+/** Spotify encodes an unsigned 128-bit identifier in 22 base-62 digits. */
+export function isSpotifyId(value: string): boolean {
+  if (value.length !== 22) return false
+  let decoded = 0n
+  for (const char of value) {
+    const digit = BASE62.indexOf(char)
+    if (digit < 0) return false
+    decoded = decoded * 62n + BigInt(digit)
+  }
+  return decoded < 1n << 128n
+}
 
 /** Accept a relink only when Spotify explicitly names the requested track. */
 export function validateSpotifyItem(kind: SpotifyKind, id: string, json: string): boolean {
@@ -32,7 +44,7 @@ export function validateSpotifyItem(kind: SpotifyKind, id: string, json: string)
   if (
     item !== null &&
     (typeof item.id !== 'string' ||
-      !SPOTIFY_ID.test(item.id) ||
+      !isSpotifyId(item.id) ||
       (item.id !== id && !(kind === 'tracks' && item.linked_from?.id === id)))
   ) {
     throw new BadGatewayException()
@@ -154,7 +166,7 @@ export class SpotifyBatch {
     reserved = false,
     admit?: BatchItem['admit'],
   ): Promise<UpstreamResponse> {
-    if (this.sealed || !SPOTIFY_ID.test(id)) throw new BadGatewayException()
+    if (this.sealed || !isSpotifyId(id)) throw new BadGatewayException()
     if (Buffer.byteLength(group) > 4096 || (!reserved && !this.reserve(1)))
       throw new SpotifyBatchFull()
     const key = kind + ':' + group

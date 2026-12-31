@@ -21,9 +21,16 @@ export interface BudgetLimiters {
   burst: BudgetLimiter
 }
 
-export type Refund = () => Promise<void>
+/** A pending debit, if cancelled, would make room for this request. */
+export class PendingLimit extends RateLimiterRes {}
+export type Settlement = (commit: boolean) => Promise<void>
 type BudgetLimiter = RateLimiterAbstract & {
-  reserveDebit?: (key: string, points: number) => Promise<Refund>
+  debit?: (
+    key: string,
+    points: number,
+    provisional: boolean,
+    allowBlock: boolean,
+  ) => Promise<Settlement | undefined>
 }
 
 /** Injection token for BudgetLimiters; the default suite swaps in memory limiters. */
@@ -96,6 +103,15 @@ if expiry > 0 and redis.call('HEXISTS', KEYS[2], ARGV[5]) == 1 then
 end
 local used = tonumber(redis.call('GET', KEYS[1]) or '0')
 if used + cost > cap then
+  -- Only outstanding receipts are holds. A committed debit stays in the
+  -- counter but loses its receipt. Check both windows before blocking.
+  if used <= cap then
+    local committed = used
+    for _, held in ipairs(redis.call('HVALS', KEYS[2])) do
+      committed = committed - tonumber(held)
+    end
+    if ARGV[6] == '0' or committed + cost <= cap then return {-1, 1000} end
+  end
   if used <= cap and block > 0 then
     redis.call('DEL', KEYS[2])
     redis.call('SET', KEYS[1], used + cost, 'EX', block)
@@ -108,6 +124,10 @@ if expiry == -2 then
   expiry = redis.call('PEXPIRETIME', KEYS[1])
 end
 if expiry <= 0 then return redis.error_reply('Missing budget expiry') end
+if ARGV[5] == '' then
+  redis.call('INCRBY', KEYS[1], cost)
+  return {1, expiry}
+end
 -- A receipt lives exactly as long as its counter. Check permissions before
 -- creating the hash: a script error would not roll back earlier commands.
 if not redis.acl_check_cmd('PEXPIREAT', KEYS[2], expiry)
@@ -124,7 +144,6 @@ end
 return {1, expiry}
 `
 
-// An ordinary sustained overrun increments the counter without replacing it.
 // Explicit blocks retire every receipt, even if the deadline is unchanged.
 const BLOCK = `
 redis.call('DEL', KEYS[2])
@@ -152,7 +171,13 @@ return redis.call('INCRBY', KEYS[1], -cost)
 /** In-memory counters are replaced on block, reset and rollover. Capture
  * the exact record synchronously with consume, before any other caller runs. */
 class WindowLimiter extends RateLimiterMemory {
-  async reserveDebit(key: string, points: number): Promise<Refund> {
+  private readonly held = new WeakMap<object, number>()
+  async debit(
+    key: string,
+    points: number,
+    provisional: boolean,
+    allowBlock: boolean,
+  ): Promise<Settlement | undefined> {
     // rate-limiter-flexible 11.7.1 does not expose record identity publicly.
     // Keep this adapter isolated and fail closed on refund if the shape changes.
     const records = (
@@ -164,14 +189,26 @@ class WindowLimiter extends RateLimiterMemory {
     const current = records?.get(id)
     const now = Date.now()
     const live = current && current.expiresAt > now ? current : undefined
-    if (!this.blockDuration && (live?.value ?? 0) + points > this.points)
-      throw new RateLimiterRes(0, live ? live.expiresAt - now : 0, live?.value ?? 0, false)
+    const used = live?.value ?? 0
+    if (used + points > this.points) {
+      const held = live ? (this.held.get(live) ?? 0) : 0
+      if (used <= this.points && (!allowBlock || used - held + points <= this.points))
+        throw new PendingLimit(0, 1000, used, false)
+      if (!this.blockDuration)
+        throw new RateLimiterRes(0, live ? live.expiresAt - now : 0, used, false)
+    }
     const debit = this.consume(key, points)
     const original = records?.get(id)
+    if (!provisional || !original || original.value > this.points) {
+      await debit
+      return
+    }
+    this.held.set(original, (this.held.get(original) ?? 0) + points)
     await debit
-    return async (): Promise<void> => {
+    return async (commit): Promise<void> => {
+      this.held.set(original, (this.held.get(original) ?? points) - points)
+      if (commit) return
       if (
-        original &&
         records?.get(id) === original &&
         original.expiresAt > Date.now() &&
         original.value >= points
@@ -238,12 +275,21 @@ export function buildRedisBudgetLimiters(
         return insurance.block(key, seconds)
       }
     }
-    limiter.reserveDebit = async (key, points): Promise<Refund> => {
+    limiter.debit = async (
+      key,
+      points,
+      provisional,
+      allowBlock,
+    ): Promise<Settlement | undefined> => {
       const id = limiter.getKey(key)
-      if (redis.status !== 'ready') return insurance.reserveDebit(key, points)
-      const token = randomUUID()
+      if (redis.status !== 'ready') return insurance.debit(key, points, provisional, allowBlock)
+      const token = provisional ? randomUUID() : ''
       const ledger = receipts(id)
-      const refund = async (): Promise<void> => {
+      const settle: Settlement = async (commit): Promise<void> => {
+        if (commit) {
+          await redis.hdel(ledger, token)
+          return
+        }
         await redis.eval(REFUND, 2, id, ledger, token, shape.blockDuration ?? 0, shape.points)
       }
       const reserve = async (): Promise<[number, number]> =>
@@ -257,29 +303,32 @@ export function buildRedisBudgetLimiters(
           shape.duration,
           shape.blockDuration ?? 0,
           token,
+          allowBlock ? 1 : 0,
         )) as [number, number]
       // Replay with the same token once. A successful first attempt returns
       // its existing receipt, while an active block still refuses admission.
       const receipt = await reserve().catch(() =>
-        redis.status === 'ready' ? reserve().catch(() => undefined) : undefined,
+        provisional && redis.status === 'ready' ? reserve().catch(() => undefined) : undefined,
       )
       if (!receipt) {
         // Even if both replies were lost, cancellation can still identify
         // the original shared debit alongside the insurance reservation.
-        let undo: Refund
+        if (!provisional) return insurance.debit(key, points, false, allowBlock)
+        let local: Settlement | undefined
         try {
-          undo = await insurance.reserveDebit(key, points)
+          local = await insurance.debit(key, points, provisional, allowBlock)
         } catch (error) {
-          await refund().catch(() => undefined)
+          await settle(false).catch(() => undefined)
           throw error
         }
-        return async (): Promise<void> => {
-          await Promise.all([undo(), refund()])
+        return async (commit): Promise<void> => {
+          await Promise.all([local?.(commit), settle(commit)])
         }
       }
       const [accepted, wait] = receipt
+      if (accepted === -1) throw new PendingLimit(0, wait, shape.points, false)
       if (!accepted) throw new RateLimiterRes(0, Math.max(0, wait), shape.points + points, false)
-      return refund
+      return provisional ? settle : undefined
     }
     return limiter
   }
