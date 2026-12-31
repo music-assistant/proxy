@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0](https://github.com/music-assistant/proxy/compare/v1.2.3...v1.3.0) (2026-12-31)
+
+
+### Features
+
+* expose per-worker Prometheus metrics and provision Grafana monitoring ([#236](https://github.com/music-assistant/proxy/issues/236)) ([83c13e2](https://github.com/music-assistant/proxy/commit/83c13e29039812937267e26c89b523264a1da5fa))
+* **providers:** add Wikipedia and Wikidata ([#240](https://github.com/music-assistant/proxy/issues/240)) ([46337ae](https://github.com/music-assistant/proxy/commit/46337ae83ee6aac4764fa98d58c33b207a16d200))
+
+
+### Documentation
+
+* bring the README up to date and shorten it ([#234](https://github.com/music-assistant/proxy/issues/234)) ([c3807c4](https://github.com/music-assistant/proxy/commit/c3807c4d83ed8fab375af697357f855be60ee120))
+
 ## [1.2.3](https://github.com/music-assistant/proxy/compare/v1.2.2...v1.2.3) (2026-12-24)
 
 
