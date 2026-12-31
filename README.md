@@ -67,6 +67,8 @@ The full design is in [docs/DESIGN.md](docs/DESIGN.md), and the C4 model in [doc
 | `qobuz`         | Qobuz            | App ID                    |
 | `spotify`       | Spotify          | App token it mints itself |
 | `tidal`         | Tidal            | App token it mints itself |
+| `wikipedia`     | Wikipedia        | None                      |
+| `wikidata`      | Wikidata         | None                      |
 
 - The proxy only ever adds app-level credentials. It never holds or forwards a user's token.
 - Most providers are limited to the paths a shared, metadata-only cache may serve. Any other path answers `404`.

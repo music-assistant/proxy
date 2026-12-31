@@ -20,7 +20,10 @@ import {
   injectedCredentialNames,
   isPathAllowed,
   isProviderKey,
+  isQueryAllowed,
+  limitedTogether,
   PROVIDERS,
+  upstreamTarget,
 } from '../providers/provider-registry.js'
 import {
   CredentialRegistryService,
@@ -33,6 +36,7 @@ import {
   DownloadCapacityException,
   RedirectRefusedException,
 } from '../shared/exceptions/app.exceptions.js'
+import { upstreamUserAgent } from '../shared/user-agent.js'
 import {
   CacheKeyService,
   canonicalizePath,
@@ -87,7 +91,6 @@ const DEFAULT_MAX_BYTES = 10485760
 const DEFAULT_MAX_FETCH_BYTES = 104857600
 const DEFAULT_MAX_DOWNLOADING_BYTES = 536870912
 const DEFAULT_ERROR_TTL_SEC = 60
-const DEFAULT_USER_AGENT = 'music-assistant-proxy'
 
 /** The largest body compared with a provider's `noDataBodies`. */
 const NO_DATA_MAX_BYTES = 256
@@ -444,7 +447,7 @@ export class ProxyService {
       policy: resolvePolicy(resolved.policies, normPath, query),
     }
 
-    if (!isPathAllowed(resolved, request.normPath)) {
+    if (!isPathAllowed(resolved, request.normPath) || !isQueryAllowed(resolved, request.query)) {
       this.metrics.pathRejected(request.provider)
       // 404, not 403: a 403 would confirm the path exists on the upstream. The
       // body is the shared refusal message, byte-identical to the rejections
@@ -476,8 +479,8 @@ export class ProxyService {
    * @returns The result. A miss that was not fetched (cache-only, or refused by
    *   the caller's budget or the fleet cap with no stale copy) is the 503
    *   "not served" answer.
-   * @throws NotFoundException when the provider does not resolve or the path is
-   *   outside its allowlist: a bug in the caller, never a client's doing.
+   * @throws NotFoundException when the provider does not resolve or the path or
+   *   query is outside its allowlist: a bug in the caller, never a client's doing.
    */
   async fetchInternal(input: InternalRequest): Promise<ProxyResult> {
     const resolved = this.providerConfig.get(input.provider)
@@ -488,6 +491,9 @@ export class ProxyService {
     const normPath = canonicalPath.path
     const injectedNames = injectedCredentialNames(resolved)
     const query = canonicalQueryOrder(stripCredentialParams(input.query, injectedNames.query))
+    if (!isQueryAllowed(resolved, query)) {
+      throw new NotFoundException(REFUSED_MESSAGE)
+    }
     const request: GuardedRequest = {
       provider: input.provider,
       client: input.client,
@@ -968,17 +974,18 @@ export class ProxyService {
    * A range read is refused outright for a provider whose requests carry one of
    * our secrets: it is not a real use case for a metadata API, and allowing it
    * would turn the proxy into an unmetered, uncached credentialed upstream that
-   * a client could drive one byte range at a time.
+   * a client could drive one byte range at a time. It is refused for a paced
+   * provider too, because a bypass takes no upstream slot.
    * @param resolved - The resolved provider definition.
    * @param request - The guarded request.
    * @returns The uncached upstream response.
-   * @throws NotFoundException for a credentialed provider.
+   * @throws NotFoundException for a credentialed or a paced provider.
    */
   private async handleBypass(
     resolved: ResolvedProvider,
     request: GuardedRequest,
   ): Promise<ProxyResult> {
-    if (this.hasCredentials(resolved)) {
+    if (this.hasCredentials(resolved) || resolved.upstreamPerSecond !== undefined) {
       this.metrics.bypassRefused(request.provider)
       // The shared 404, not the 400 that named the reason. This refusal is only
       // reachable once the provider resolved, which means its secret IS
@@ -989,9 +996,7 @@ export class ProxyService {
       // of resolution without answering for a provider that may not be in
       // service at all, so the diagnostic goes to the log and the counter
       // instead, where an operator can still see it and a caller cannot.
-      this.logger.debug(
-        `REFUSE ${request.provider} ${request.method} ${request.safePath} (range, credentialed)`,
-      )
+      this.logger.debug(`REFUSE ${request.provider} ${request.method} ${request.safePath} (range)`)
       throw new NotFoundException(REFUSED_MESSAGE)
     }
 
@@ -1138,7 +1143,8 @@ export class ProxyService {
       throw error
     }
     const { raw, upstreamUrl } = fetched
-    const bodyError = this.errorInBody(resolved, raw)
+    // A HEAD has no body to read an error from.
+    const bodyError = request.method === 'HEAD' ? undefined : this.errorInBody(resolved, raw)
     // Last.fm may report a rate limit or a backend failure inside a 200: each
     // is handled as the status it stands for, so it is never stored as data.
     const bodyErrorStatus =
@@ -1772,8 +1778,13 @@ export class ProxyService {
    * @returns The real upstream URL plus a secret-free variant for logs/storage.
    */
   private buildUpstreamUrl(resolved: ResolvedProvider, request: GuardedRequest): UpstreamUrl {
-    const base = resolved.baseUrl.replace(/\/+$/, '')
-    const baseAndPath = `${base}/${request.normPath}`
+    const target = upstreamTarget(resolved, request.normPath)
+    if (target === undefined) {
+      // Unreachable: isPathAllowed refused this path before anything was fetched.
+      throw new Error('No upstream host for a path that was not admitted')
+    }
+    const base = target.baseUrl.replace(/\/+$/, '')
+    const baseAndPath = `${base}/${target.path}`
 
     const injections = this.injections(resolved)
     // Our credentials go FIRST. Placed last, they were the first thing an
@@ -1957,7 +1968,7 @@ export class ProxyService {
    * @returns Settles once every worker's rest is known here (this worker rests
    *   at once); never rejects.
    */
-  private noteRetryAfter(
+  private async noteRetryAfter(
     resolved: ResolvedProvider,
     retryAfter: string | undefined,
     status: number,
@@ -1969,14 +1980,20 @@ export class ProxyService {
     }
     let delaySec = askedSec ?? DEFAULT_COOL_DOWN_SEC
     if (!(delaySec > 0)) {
-      return Promise.resolve()
+      return
     }
     delaySec = Math.min(delaySec, MAX_COOL_DOWN_SEC)
     if (this.hasCredentials(resolved) && askedSec !== undefined) {
       delaySec =
         CREDENTIALED_COOL_DOWN_STEPS_SEC.find((step) => delaySec <= step) ?? MAX_COOL_DOWN_SEC
     }
-    return this.coolDown.start(resolved.key, this.now(), delaySec * 1000, reason)
+    // A 429 is about the limit, which a pace group shares; a 503 is about one host.
+    const resting = status === 429 ? limitedTogether(resolved) : [resolved.key]
+    await Promise.all(
+      resting.map((key): Promise<void> =>
+        this.coolDown.start(key, this.now(), delaySec * 1000, reason),
+      ),
+    )
   }
 
   /**
@@ -2023,7 +2040,7 @@ export class ProxyService {
    * @returns The configured or default User-Agent string.
    */
   private userAgent(): string {
-    return this.config.get<string>('PROXY_USER_AGENT') ?? DEFAULT_USER_AGENT
+    return upstreamUserAgent(this.config.get<string>('PROXY_USER_AGENT'))
   }
 
   /**

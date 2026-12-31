@@ -29,9 +29,11 @@ describe('UpstreamPacer', (): void => {
     metrics = new MetricsService()
   })
 
-  it('paces Last.fm at 4 requests a second', (): void => {
+  it('paces Last.fm at 4 requests a second, and Wikimedia at 3 for both its providers', (): void => {
     expect(PROVIDERS.lastfm.upstreamPerSecond).toBe(4)
-    expect(Object.keys(limiters)).toEqual(['lastfm'])
+    expect(PROVIDERS.wikipedia.upstreamPerSecond).toBe(3)
+    expect(PROVIDERS.wikidata.upstreamPerSecond).toBe(3)
+    expect(Object.keys(limiters)).toEqual(['lastfm', 'wikimedia'])
   })
 
   it('lets a provider without a rate through at once', async (): Promise<void> => {
@@ -107,6 +109,22 @@ describe('UpstreamPacer', (): void => {
 
     await expect(refusal(nodeB, 'lastfm')).resolves.toBeUndefined()
     await expect(refusal(nodeAWorker2, 'lastfm')).resolves.toBeGreaterThan(0)
+  })
+
+  it('keeps one limit for Wikipedia and Wikidata together, over every egress address', async (): Promise<void> => {
+    const nodeA = pacer({ UPSTREAM_EGRESS_ID: 'node-a' })
+    const nodeB = pacer({ UPSTREAM_EGRESS_ID: 'node-b' })
+    nodeA.maxWaitMs = 0
+    nodeB.maxWaitMs = 0
+    await nodeA.take('wikipedia')
+    await nodeB.take('wikidata')
+    const given = await nodeA.take('wikipedia')
+    await given.release()
+    await expect(refusal(nodeB, 'wikidata')).resolves.toBeUndefined()
+
+    await expect(refusal(nodeB, 'wikipedia')).resolves.toBeGreaterThan(0)
+    await expect(refusal(nodeA, 'wikidata')).resolves.toBeGreaterThan(0)
+    expect([refused('wikipedia'), refused('wikidata')]).toEqual([1, 1])
   })
 
   it('frees a slot that is given back', async (): Promise<void> => {

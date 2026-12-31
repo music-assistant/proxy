@@ -55,6 +55,8 @@ const ENDPOINT_WORDS: ReadonlyMap<string, string> = spellings(
     'countrycodes countries languages stats states codecs byuuid bytag bytagexact byname bynameexact',
     'bycountry bycountryexact bycountrycodeexact bystate bystateexact bylanguage bylanguageexact',
     'bycodec bycodecexact topclick topvote lastclick lastchange broken',
+    // Wikipedia and Wikidata.
+    'w api.php',
   ]
     .flatMap((words): string[] => words.split(' '))
     // The provider keys, and the placeholder for a credential masked earlier.
@@ -117,6 +119,8 @@ const PARAMETER_NAMES: ReadonlyMap<string, string> = spellings(
     // radio-browser, TuneIn, Radio Paradise, iTunes and AcoustID.
     'hidebroken name tagList uuids is_https has_geo_info c render formats chan bitrate info',
     'media entity attribute explicit meta',
+    // Wikipedia and Wikidata.
+    'action prop exintro explaintext redirects titles props sitefilter',
   ]
     .flatMap((names): string[] => names.split(' '))
     // A credential a caller must not send: a refused request still shows which one.

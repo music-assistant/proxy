@@ -517,4 +517,12 @@ export class EnvironmentVariables {
     message: 'TTL_FLOOR_MUSICBRAINZ must be whole seconds, at most 8 digits',
   })
   TTL_FLOOR_MUSICBRAINZ?: string
+
+  @IsOptional()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_WIKIPEDIA must be whole seconds, at most 8 digits' })
+  TTL_FLOOR_WIKIPEDIA?: string
+
+  @IsOptional()
+  @Matches(TTL_SECONDS, { message: 'TTL_FLOOR_WIKIDATA must be whole seconds, at most 8 digits' })
+  TTL_FLOOR_WIKIDATA?: string
 }

@@ -20,6 +20,8 @@ export type ProviderKey =
   | 'spotify'
   | 'tidal'
   | 'musicbrainz'
+  | 'wikipedia'
+  | 'wikidata'
 
 /**
  * How one shared secret is attached to an outbound upstream request.
@@ -42,9 +44,23 @@ export type CredentialInjection =
 /** An error an upstream reports in a 2xx body (ProviderDefinition.errorInBody). */
 export type BodyError = 'no-data' | 'rate-limited' | 'credential' | 'failed'
 
+/**
+ * One query a provider serves (ProviderDefinition.allowedQueries): each
+ * parameter name it takes, with the pattern its decoded value must match.
+ */
+export type QueryShape = Readonly<Record<string, RegExp>>
+
 export interface ProviderDefinition {
   key: ProviderKey
+  /** For a provider with `hostSegments`, `{segment}` stands for the host segment. */
   baseUrl: string
+  /**
+   * For an upstream with one host per language: the first path segment must be
+   * one of these, it takes the place of `{segment}` in `baseUrl`, and it is not
+   * sent as part of the path. Any other first segment answers the shared refusal,
+   * so a caller can only pick a listed host.
+   */
+  hostSegments?: readonly string[]
   /**
    * The cache policy, first match wins; the last row has no match and is the
    * provider's default. `TTL_FLOOR_<KEY>` overrides the default row's TTL only.
@@ -71,6 +87,14 @@ export interface ProviderDefinition {
    * UpstreamPacer); unset for no limit beyond the budget.
    */
   upstreamPerSecond?: number
+  /**
+   * For an upstream that limits a client rather than an address (Wikimedia
+   * counts per User-Agent, over all its hosts): every provider naming the same
+   * group shares one `upstreamPerSecond` for the whole deployment, whatever
+   * `UPSTREAM_EGRESS_ID` says, and a 429 to one of them rests them all. They
+   * declare the same rate.
+   */
+  upstreamPaceGroup?: string
   /** Secrets injected server-side. Absent for anonymous providers. */
   credentials?: CredentialInjection[]
   /**
@@ -96,6 +120,15 @@ export interface ProviderDefinition {
    * over GET, which no method filter can catch.
    */
   deniedPathPrefixes?: string[]
+  /**
+   * The only queries this provider serves, for an upstream whose endpoint also
+   * serves what the proxy must not relay over GET (MediaWiki's `api.php` also
+   * edits and logs in). A query must match one shape exactly: the same names,
+   * each once, each value matching its pattern; anything else answers the
+   * shared refusal. Tested against the stripped, canonically ordered query the
+   * upstream is sent, so each pattern must be anchored and have no `g` or `y` flag.
+   */
+  allowedQueries?: readonly QueryShape[]
   /**
    * Path prefixes whose immediately following segment is credential material.
    *

@@ -7,11 +7,12 @@ import {
   RateLimiterRedis,
 } from 'rate-limiter-flexible'
 import { MetricsService } from '../metrics/metrics.service.js'
-import { PROVIDERS } from '../providers/provider-registry.js'
+import { isProviderKey, PROVIDERS } from '../providers/provider-registry.js'
+import type { ProviderDefinition } from '../providers/provider.types.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
 import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-errors.js'
 
-/** One limiter per paced provider, keyed by provider key. */
+/** One limiter per pace: a provider's key, or the pace group it shares. */
 export type PaceLimiters = Record<string, RateLimiterAbstract>
 
 /** Injection token for PaceLimiters; the default suite swaps in memory limiters. */
@@ -40,13 +41,26 @@ export interface PaceOutcome {
 const NO_SLOT: Omit<PaceOutcome, 'waited'> = { release: (): Promise<void> => Promise.resolve() }
 
 /**
- * The providers the registry gives an upstream rate, with that rate.
- * @returns Provider key and requests per second.
+ * The pace a provider counts against: its group's, or its own.
+ * @param provider - The provider definition.
+ * @returns The limiter key.
+ */
+function paceOf(provider: ProviderDefinition): string {
+  return provider.upstreamPaceGroup ?? provider.key
+}
+
+/**
+ * The paces the registry gives an upstream rate, with that rate.
+ * @returns Limiter key and requests per second, once per pace.
  */
 function pacedProviders(): Array<[string, number]> {
-  return Object.values(PROVIDERS).flatMap((provider): Array<[string, number]> =>
-    provider.upstreamPerSecond === undefined ? [] : [[provider.key, provider.upstreamPerSecond]],
-  )
+  const paces = new Map<string, number>()
+  for (const provider of Object.values(PROVIDERS)) {
+    if (provider.upstreamPerSecond !== undefined) {
+      paces.set(paceOf(provider), provider.upstreamPerSecond)
+    }
+  }
+  return [...paces]
 }
 
 /**
@@ -94,7 +108,8 @@ export const paceLimitersProvider: FactoryProvider<PaceLimiters> = {
 /**
  * Keeps the upstream requests of a provider with an `upstreamPerSecond` rate
  * below that rate per egress address (`UPSTREAM_EGRESS_ID`), across every
- * worker that shares the address.
+ * worker that shares the address. The providers of an `upstreamPaceGroup`
+ * share one rate for the whole deployment.
  *
  * A request over the rate waits for the next free slot, up to
  * MAX_PACE_WAIT_MS, and is refused after that, or at once when as many
@@ -105,7 +120,7 @@ export const paceLimitersProvider: FactoryProvider<PaceLimiters> = {
 export class UpstreamPacer {
   private readonly logger = new Logger(UpstreamPacer.name)
   private readonly egressId: string
-  /** Requests waiting for a slot right now, per provider. */
+  /** Requests waiting for a slot right now, per pace. */
   private readonly waiting = new Map<string, number>()
 
   /** How long a request may wait for a slot; replaceable in specs. */
@@ -126,31 +141,38 @@ export class UpstreamPacer {
    * @throws A programming error the limiter rejected with.
    */
   async take(provider: string): Promise<PaceOutcome> {
-    const limiter = this.limiters[provider]
+    const definition = isProviderKey(provider) ? PROVIDERS[provider] : undefined
+    const pace = definition === undefined ? provider : paceOf(definition)
+    const limiter = this.limiters[pace]
     if (limiter === undefined) {
       return { ...NO_SLOT, waited: false }
     }
+    // A group's upstream counts the client, whatever address it leaves from.
+    const counter = definition?.upstreamPaceGroup === undefined ? this.egressId : 'all'
     const deadline = Date.now() + this.maxWaitMs
     for (let waited = false; ; waited = true) {
       try {
-        const taken = await limiter.consume(this.egressId)
+        const taken = await limiter.consume(counter)
         const windowEndsAt = Date.now() + taken.msBeforeNext
-        return { waited, release: (): Promise<void> => this.release(limiter, windowEndsAt) }
+        return {
+          waited,
+          release: (): Promise<void> => this.release(limiter, counter, windowEndsAt),
+        }
       } catch (refusal) {
         if (!isLimiterRes(refusal)) {
           return { ...NO_SLOT, waited, refusedForMs: this.unavailable(provider, refusal) }
         }
         const waitMs = Math.max(1, refusal.msBeforeNext)
-        const waiting = this.waiting.get(provider) ?? 0
+        const waiting = this.waiting.get(pace) ?? 0
         if (Date.now() + waitMs > deadline || waiting >= this.maxWaiting(provider)) {
           this.metrics.paceRefused(provider)
           return { ...NO_SLOT, waited, refusedForMs: waitMs }
         }
-        this.waiting.set(provider, waiting + 1)
+        this.waiting.set(pace, waiting + 1)
         try {
           await new Promise((resolve): void => void setTimeout(resolve, waitMs))
         } finally {
-          this.waiting.set(provider, (this.waiting.get(provider) ?? 1) - 1)
+          this.waiting.set(pace, (this.waiting.get(pace) ?? 1) - 1)
         }
       }
     }
@@ -174,16 +196,21 @@ export class UpstreamPacer {
   /**
    * Gives a slot back while its window lasts; in a later window it is no
    * longer counted.
-   * @param limiter - The provider's limiter.
+   * @param limiter - The pace's limiter.
+   * @param counter - The key the slot was taken under.
    * @param windowEndsAt - When the slot's window ends, in epoch ms.
    * @returns Nothing; a slot that cannot be given back only lowers the rate.
    */
-  private async release(limiter: RateLimiterAbstract, windowEndsAt: number): Promise<void> {
+  private async release(
+    limiter: RateLimiterAbstract,
+    counter: string,
+    windowEndsAt: number,
+  ): Promise<void> {
     if (Date.now() >= windowEndsAt) {
       return
     }
     try {
-      await limiter.reward(this.egressId, 1)
+      await limiter.reward(counter, 1)
     } catch {
       this.logger.debug('Could not give back an upstream slot')
     }

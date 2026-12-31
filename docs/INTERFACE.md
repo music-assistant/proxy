@@ -427,8 +427,12 @@ The provider key is the first path segment after `/v1/`. Only the listed paths a
 | `qobuz` | https://www.qobuz.com | `/api.json/0.2/` minus login, logout, `track/getFileUrl` and the favorite/playlist mutations. **Not usable today:** Qobuz requires a user token. | 1 |
 | `spotify` | https://api.spotify.com | `/v1/albums`, `/v1/artists`, `/v1/tracks`, `/v1/search`, `/v1/playlists/{id}` and its `/tracks`, `/items`, `/images` | 2 |
 | `tidal` | https://openapi.tidal.com | `/v2/albums`, `/v2/artists`, `/v2/tracks`, `/v2/searchResults`, `/v2/searchSuggestions`; `/v2/playlists` unless the deployment switches it off | 2 |
+| `wikipedia` | https://{lang}.wikipedia.org | `/{lang}/w/api.php` for the languages of Music Assistant's metadata locales (Norwegian Bokmål as `no`), only with `action=query&prop=extracts&exintro=true&explaintext=true&redirects=1&titles=<one title>&format=json` | 1 |
+| `wikidata` | https://www.wikidata.org | `/w/api.php`, only with `action=wbgetentities&ids=<one Q-id>&props=sitelinks&sitefilter=<one or two xxwiki>&format=json` | 1 |
 
 A prefix without a trailing slash matches at a path-segment boundary: `/v1/albums` serves `/v1/albums` and `/v1/albums/...`, not `/v1/albumsX`.
+
+For `wikipedia` and `wikidata` the query must be exactly the one listed, in any order: each parameter once, no other parameter. Anything else is the shared `404`, and so is a `Range` request.
 
 A deployment that has no credential for a provider answers that provider with the shared `404`, the same as an unknown key.
 
