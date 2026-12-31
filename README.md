@@ -19,7 +19,7 @@ The contract an install codes against is [docs/INTERFACE.md](docs/INTERFACE.md).
 
 - **Known clients.** Each install registers its own Ed25519 key and exchanges a signed assertion for a short-lived proxy token. Every `/v1/` request needs that token.
 - **One cache for everyone.** A hit replays the stored answer. A miss goes to the service, is stored, and is shared with the requests for the same answer that arrive meanwhile.
-- **Answers as the service sent them.** The proxy does not rewrite a provider's payload.
+- **Spotify catalog.** Workers can [batch compatible requests and populate Valkey asynchronously](docs/RUNBOOK.md#spotify-batching-rollout). Both options default off. Individual item bytes are preserved when composing collections.
 - **A budget per client.** Each fetch a client starts costs it points; hits and shared fetches are free. Outside a rollout window, a new key starts with a smaller budget.
 - **Policy per endpoint.** A table per provider sets how long an answer stays fresh, and how long an expired copy may be served while the service fails.
 - **The aggregate.** `GET /v1/aggregate/{kind}` answers one artist, album or track lookup from the Open Home Foundation's MusicBrainz mirror, in one request.

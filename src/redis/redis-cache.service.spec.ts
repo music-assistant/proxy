@@ -41,6 +41,7 @@ function fakeRedis(behaviour: FakeRedisBehaviour): Redis {
       )()
       return [body, ...fields.map((field) => (field === null ? null : Buffer.from(field, 'utf8')))]
     },
+    eval: async (): Promise<number> => 0,
     multi: (): unknown => ({
       hset,
       expire,

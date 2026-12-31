@@ -689,3 +689,15 @@ grants only, not the column grant above).
 
 Revocation (`UPDATE ... SET revoked_at`) is done by an operator with their own
 role, not with either of these.
+
+## Spotify batching rollout
+
+All switches default off. Upgrade every worker before enabling background writes so that every writer records a generation. Confirm multi-get access with the deployed Spotify application. Compare single and bulk metadata for each market and resource, including duplicate IDs, unavailable items and track relinking. Leave any incompatible kind disabled.
+
+1. Canary `SPOTIFY_BATCH_KINDS=artists` on one worker. Add `albums` and `tracks` as comma-separated values after verifying response parity. Start with `SPOTIFY_BATCH_WINDOW_MS=5` (1–50), `SPOTIFY_BATCH_MAX_IDS=512` (1–4096 outstanding IDs) and `SPOTIFY_BATCH_CONCURRENCY=4` (1–16 concurrent batches). Allow at least 50 ID slots for a full artist or track collection and 20 for albums. Under contention, a collection that cannot reserve every distinct ID falls back to whole-query caching, so even warm single items may incur one collection miss. A group waits at most two seconds for a free transport slot. Check physical upstream attempts per logical miss and client latency. A longer window costs latency even for a singleton.
+2. Enable `ASYNC_CACHE_KINDS=artists` independently. The same three kinds are supported. Initial per-worker limits are `ASYNC_CACHE_MAX_JOBS=256` (1–4096), `ASYNC_CACHE_MAX_BYTES=16777216` (1–134217728) and `ASYNC_CACHE_PIPELINES=2` (1–16). Budget separately for HTTP buffers, JS objects and Valkey socket memory. Check [pending bytes and saturation](METRICS.md#batching) and confirm a pending MISS becomes a HIT after acknowledgement. Persistent saturation warrants checking Valkey latency before raising limits.
+3. Set `SPOTIFY_MULTI_GET=true` only with at least one batch kind. This enables decomposition for those kinds. Verify overlapping calls reuse cached IDs and billed points stay stable. The [client contract](INTERFACE.md#optional-spotify-catalog-behavior) covers headers and errors.
+
+For a local synthetic comparison run `SPOTIFY_REPLAY=1 pnpm test --runInBand spotify-batching.integration -t replay`. This uses fake provider responses and delayed or failed cache acknowledgements. Measure real latency separately.
+
+If provider compatibility, memory or error rates regress, turn off multi-get first, then clear the affected kind lists and restart gracefully. Disabling decomposition restores whole-query caching. Previously cached whole answers can reappear until their original TTL expires. Avoid a fleet-wide cache flush. Allow at least the existing 40 s termination grace for HTTP drain (30 s), batch flush (1 s), cache drain (5 s) and Valkey close (2 s). Check pending write counts before rolling back to binaries without generations. Forced shutdown can lose pending cache entries.

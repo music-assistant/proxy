@@ -1,3 +1,4 @@
+import { SpotifyBatch } from './spotify-batch.js'
 import { Module } from '@nestjs/common'
 import { RedisModule } from '../redis/redis.module.js'
 import { CredentialsModule } from '../credentials/credentials.module.js'
@@ -24,6 +25,7 @@ import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
   controllers: [AggregateController, ProxyController],
   providers: [
     ProxyService,
+    SpotifyBatch,
     AggregateService,
     CacheKeyService,
     CoolDownService,
@@ -35,6 +37,6 @@ import { paceLimitersProvider, UpstreamPacer } from './upstream-pacer.js'
     // UPSTREAM_FETCH comes from the global MintingModule, shared with the token
     // exchanges.
   ],
-  exports: [ProxyService],
+  exports: [ProxyService, SpotifyBatch],
 })
 export class ProxyModule {}

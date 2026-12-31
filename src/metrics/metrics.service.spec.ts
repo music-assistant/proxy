@@ -111,9 +111,17 @@ it('bounds a fully populated application scrape and observes live state', async 
     for (const store of ['postgres', 'cache'] as const) m.storeError(store, op)
   m.storeError('cache', 'delete')
   m.storeError('state', 'command')
+  m.writerPending(1, 123)
+  m.writerPipeline(3, 0.01)
+  for (const event of ['saturated', 'skipped', 'conflict', 'drain_timeout', 'reuse'] as const)
+    m.writerEvent(event)
+  for (const kind of ['artists', 'albums', 'tracks']) {
+    m.spotifyBatch(kind, 2, 0.005)
+    m.spotifyBatchFailures(kind, 1)
+  }
   const text = await m.prometheus()
   const after = samples(text)
-  expect(after.size).toBe(1428)
+  expect(after.size).toBe(1548)
   for (const key of alertSeries) expect(after.get(key)).toBe(1)
   expect(text).toContain('ma_proxy_cool_down_remaining_seconds{provider="tidal"} 4')
   rest = -1

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { Redis } from 'ioredis'
@@ -27,20 +28,55 @@ function parseEpoch(value: string | null): number {
   return value !== null && value !== '' && Number.isFinite(parsed) ? parsed : 0
 }
 
-/** Deletes KEYS[1] only while its storedAt and freshUntil equal ARGV[1] and ARGV[2]. */
-const DELETE_IF_UNCHANGED = `
--- A missing field is false in Redis (a null in some clients' emulation): any
--- non-string reads as '', as the client side records an absent field.
+/** The exact read version, distinguishing same-second updates and old hashes. */
+const SAME_VERSION = `
 local function raw(value)
   if type(value) == 'string' then return value end
   return ''
 end
-local fields = redis.call('HMGET', KEYS[1], 'storedAt', 'freshUntil')
-if raw(fields[1]) == ARGV[1] and raw(fields[2]) == ARGV[2] then
-  return redis.call('DEL', KEYS[1])
-end
+local v = redis.call('HMGET', KEYS[1], 'storedAt', 'freshUntil', 'generation')
+local matches = raw(v[1]) == ARGV[1] and raw(v[2]) == ARGV[2] and raw(v[3]) == ARGV[3]
+`
+
+const DELETE_IF_UNCHANGED =
+  SAME_VERSION +
+  `
+if matches then return redis.call('DEL', KEYS[1]) end
 return 0
 `
+
+/** One compare-and-store per pipeline command. EXPIREAT never extends a delayed write. */
+const STORE_IF_UNCHANGED =
+  SAME_VERSION +
+  `
+if ARGV[4] == 'absent' then
+  if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+elseif not matches or redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'generation', ARGV[5], 'status', ARGV[6],
+  'headers', ARGV[7], 'body', ARGV[8], 'storedAt', ARGV[9], 'freshUntil', ARGV[10],
+  'upstream', ARGV[11], 'canon', ARGV[12])
+return redis.call('EXPIREAT', KEYS[1], ARGV[13])
+`
+
+export type ReadVersion = Pick<CachedEntry, 'storedAt' | 'freshUntil' | 'version' | 'generation'>
+export interface CacheWrite {
+  key: string
+  entry: CachedEntry
+  previous?: ReadVersion
+  expiresAt: number
+}
+export type WriteOutcome = 'stored' | 'conflict' | 'failed' | 'expired'
+
+/** Upper bound on the Lua script, command framing and fixed-size numeric and UUID fields. */
+export const WRITE_OVERHEAD = Buffer.byteLength(STORE_IF_UNCHANGED) + 512
+
+function versionOf(read?: ReadVersion): [string, string, string] {
+  if (!read) return ['', '', '']
+  const [storedAt, freshUntil] = read.version ?? [String(read.storedAt), String(read.freshUntil)]
+  return [storedAt, freshUntil, read.generation ?? '']
+}
 
 /**
  * Binary-safe Redis-backed cache for proxied upstream responses.
@@ -98,30 +134,50 @@ export class RedisCacheService {
           'freshUntil',
           'upstream',
           'canon',
+          'generation',
         )
         .finally(stop)
-      if (!body) {
+      if (!body && fields.every((field) => field === null)) {
         return null
       }
-      const [status, headers, storedAt, freshUntil, upstream, canon] = fields.map((field) =>
-        field === null ? null : field.toString('utf8'),
+      const [status, headers, storedAt, freshUntil, upstream, canon, generation] = fields.map(
+        (field) => (field === null ? null : field.toString('utf8')),
       )
 
-      if (status === null || headers === null) {
+      // Only a successful read can identify a broken entry. A failed read
+      // never authorizes removal. Compare generations even on the repair path.
+      const version: ReadVersion = {
+        storedAt: parseEpoch(storedAt),
+        freshUntil: parseEpoch(freshUntil),
+        generation: generation ?? undefined,
+        version: [storedAt ?? '', freshUntil ?? ''],
+      }
+      if (!body || status === null || headers === null) {
+        await this.deleteIfUnchanged(key, version)
         return null
       }
-
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(headers)
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          Array.isArray(parsed) ||
+          Object.values(parsed).some((v) => typeof v !== 'string')
+        )
+          throw new SyntaxError('Invalid header map')
+      } catch {
+        await this.deleteIfUnchanged(key, version)
+        throw new SyntaxError('Invalid cached headers')
+      }
       return {
+        ...version,
         status: Number(status),
-        headers: JSON.parse(headers) as Record<string, string>,
+        headers: parsed as Record<string, string>,
         body,
-        storedAt: parseEpoch(storedAt),
-        // Missing or unparsable reads as 0, already stale: an entry whose
-        // freshness cannot be told is never served as fresh.
-        freshUntil: parseEpoch(freshUntil),
+
         upstreamUrl: upstream ?? '',
         canon: canon ?? '',
-        version: [storedAt ?? '', freshUntil ?? ''],
       }
     } catch (error) {
       this.metrics?.storeError('cache', 'read')
@@ -164,6 +220,7 @@ export class RedisCacheService {
     try {
       const pipeline = this.redis.multi()
       pipeline.hset(key, {
+        generation: randomUUID(),
         status: String(entry.status),
         headers: JSON.stringify(entry.headers),
         storedAt: String(entry.storedAt),
@@ -199,8 +256,65 @@ export class RedisCacheService {
     }
   }
 
+  /** Queue independent conditional writes in one round trip, preserving reply positions. */
+  async setMany(writes: readonly CacheWrite[]): Promise<WriteOutcome[]> {
+    const results: WriteOutcome[] = writes.map(() => 'expired')
+    const indexes: number[] = []
+    try {
+      // Do not keep filling a stalled socket after individual command timeouts
+      // or enqueue optional writes while the server is disconnected.
+      const oldest = this.redis.commandQueue?.peekFront()?.command
+      if (
+        (this.redis.status && this.redis.status !== 'ready') ||
+        (oldest && 'isSettled' in oldest && oldest.isSettled)
+      ) {
+        this.metrics?.storeError('cache', 'write')
+        return writes.map(() => 'failed')
+      }
+      const pipeline = this.redis.pipeline() as ReturnType<Redis['pipeline']> & {
+        evalBuffer: ReturnType<Redis['pipeline']>['eval']
+      }
+      const now = Math.floor(Date.now() / 1000)
+      for (const [index, { key, entry, previous, expiresAt }] of writes.entries()) {
+        if (!Number.isSafeInteger(expiresAt) || expiresAt <= now || expiresAt > 253402300799)
+          continue
+        indexes.push(index)
+        // The buffer variant also handles binary arguments in ioredis-mock.
+        const args = [
+          ...versionOf(previous),
+          previous ? 'present' : 'absent',
+          randomUUID(),
+          String(entry.status),
+          JSON.stringify(entry.headers),
+          entry.body,
+          String(entry.storedAt),
+          String(entry.freshUntil),
+          entry.upstreamUrl,
+          entry.canon,
+          String(expiresAt),
+        ]
+        pipeline.evalBuffer(STORE_IF_UNCHANGED, 1, key, ...args)
+      }
+      if (!indexes.length) return results
+      const replies = await pipeline.exec()
+      for (const [pos, index] of indexes.entries()) {
+        const reply = replies?.[pos]
+        if (reply && !reply[0] && (reply[1] === 1 || reply[1] === 0)) {
+          results[index] = reply[1] === 1 ? 'stored' : 'conflict'
+        } else {
+          results[index] = 'failed'
+          this.metrics?.storeError('cache', 'write')
+        }
+      }
+      return results
+    } catch {
+      this.metrics?.storeError('cache', 'write')
+      return writes.map(() => 'failed')
+    }
+  }
+
   /**
-   * Removes an entry only if it is still the write that was read: same
+   * Removes an entry only if it is still the write that was read: same generation,
    * `storedAt` and `freshUntil`, compared and deleted in one script. Another
    * worker may have stored a fresh answer under the same key since, and an
    * unconditional DEL would throw that away along with the fallback. A
@@ -211,13 +325,9 @@ export class RedisCacheService {
    * @param read - The entry as it was read.
    * @returns True when the entry was deleted.
    */
-  async deleteIfUnchanged(
-    key: string,
-    read: Pick<CachedEntry, 'storedAt' | 'freshUntil' | 'version'>,
-  ): Promise<boolean> {
-    const [storedAt, freshUntil] = read.version ?? [String(read.storedAt), String(read.freshUntil)]
+  async deleteIfUnchanged(key: string, read: ReadVersion): Promise<boolean> {
     try {
-      const deleted = await this.redis.eval(DELETE_IF_UNCHANGED, 1, key, storedAt, freshUntil)
+      const deleted = await this.redis.eval(DELETE_IF_UNCHANGED, 1, key, ...versionOf(read))
       return deleted === 1
     } catch (error) {
       this.metrics?.storeError('cache', 'delete')

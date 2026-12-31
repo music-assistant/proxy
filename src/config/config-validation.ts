@@ -113,5 +113,18 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     )
   }
 
+  const limits = {
+    SPOTIFY_BATCH_WINDOW_MS: 50,
+    SPOTIFY_BATCH_MAX_IDS: 4096,
+    SPOTIFY_BATCH_CONCURRENCY: 16,
+    ASYNC_CACHE_MAX_JOBS: 4096,
+    ASYNC_CACHE_MAX_BYTES: 134217728,
+    ASYNC_CACHE_PIPELINES: 16,
+  } as const
+  for (const key of Object.keys(limits) as Array<keyof typeof limits>) {
+    if (Number(validatedConfig[key]) > limits[key]) throw new Error(key + ' exceeds ' + limits[key])
+  }
+  if (validatedConfig.SPOTIFY_MULTI_GET === 'true' && !validatedConfig.SPOTIFY_BATCH_KINDS)
+    throw new Error('SPOTIFY_MULTI_GET requires SPOTIFY_BATCH_KINDS')
   return validatedConfig
 }

@@ -40,6 +40,7 @@
     "@sentry/nestjs": "^11.0.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.0",
+    "dataloader": "2.2.3",
     "ioredis": "^6.0.0",
     "jose": "6.2.18",
     "kysely": "0.29.9",
