@@ -256,6 +256,14 @@ export class RedisCacheService {
     }
   }
 
+  private socketBlocked(): boolean {
+    const oldest = this.redis.commandQueue?.peekFront()?.command
+    return Boolean(
+      (this.redis.status && this.redis.status !== 'ready') ||
+      (oldest && 'isSettled' in oldest && oldest.isSettled),
+    )
+  }
+
   /** Queue independent conditional writes in one round trip, preserving reply positions. */
   async setMany(writes: readonly CacheWrite[]): Promise<WriteOutcome[]> {
     const results: WriteOutcome[] = writes.map(() => 'expired')
@@ -263,14 +271,7 @@ export class RedisCacheService {
     try {
       // Do not keep filling a stalled socket after individual command timeouts
       // or enqueue optional writes while the server is disconnected.
-      const oldest = this.redis.commandQueue?.peekFront()?.command
-      if (
-        (this.redis.status && this.redis.status !== 'ready') ||
-        (oldest && 'isSettled' in oldest && oldest.isSettled)
-      ) {
-        this.metrics?.storeError('cache', 'write')
-        return writes.map(() => 'failed')
-      }
+      if (this.socketBlocked()) throw new Error('Cache socket disconnected or stalled')
       const pipeline = this.redis.pipeline() as ReturnType<Redis['pipeline']> & {
         evalBuffer: ReturnType<Redis['pipeline']>['eval']
       }
@@ -297,17 +298,21 @@ export class RedisCacheService {
       }
       if (!indexes.length) return results
       const replies = await pipeline.exec()
+      let firstError: unknown
       for (const [pos, index] of indexes.entries()) {
         const reply = replies?.[pos]
         if (reply && !reply[0] && (reply[1] === 1 || reply[1] === 0)) {
           results[index] = reply[1] === 1 ? 'stored' : 'conflict'
         } else {
           results[index] = 'failed'
+          firstError ??= reply?.[0] ?? new Error('Missing or invalid pipeline reply')
           this.metrics?.storeError('cache', 'write')
         }
       }
+      if (firstError) this.logger.error('Cache pipeline failed: ' + describe(firstError))
       return results
-    } catch {
+    } catch (error) {
+      this.logger.error('Cache pipeline failed: ' + describe(error))
       this.metrics?.storeError('cache', 'write')
       return writes.map(() => 'failed')
     }
@@ -327,6 +332,10 @@ export class RedisCacheService {
    */
   async deleteIfUnchanged(key: string, read: ReadVersion): Promise<boolean> {
     try {
+      if (this.socketBlocked()) {
+        this.metrics?.storeError('cache', 'delete')
+        return false
+      }
       const deleted = await this.redis.eval(DELETE_IF_UNCHANGED, 1, key, ...versionOf(read))
       return deleted === 1
     } catch (error) {

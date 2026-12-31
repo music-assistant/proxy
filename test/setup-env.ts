@@ -78,6 +78,16 @@ export function setupTestEnv(): void {
   // ConfigModule reads process.env even with the file ignored, so a local
   // TTL_FLOOR_<KEY> would quietly change every default policy row under test,
   // and a local UPSTREAM_EGRESS_ID the pace key the specs reset.
+  // Allow explicit test configuration to override the deployment environment.
+  delete process.env.SPOTIFY_BATCH_KINDS
+  delete process.env.SPOTIFY_MULTI_GET
+  delete process.env.SPOTIFY_BATCH_WINDOW_MS
+  delete process.env.SPOTIFY_BATCH_MAX_IDS
+  delete process.env.SPOTIFY_BATCH_CONCURRENCY
+  delete process.env.ASYNC_CACHE_KINDS
+  delete process.env.ASYNC_CACHE_MAX_JOBS
+  delete process.env.ASYNC_CACHE_MAX_BYTES
+  delete process.env.ASYNC_CACHE_PIPELINES
   delete process.env.UPSTREAM_EGRESS_ID
   // A past date closes the rollout window, so every key ramps whatever the
   // built-in window or a local BUDGET_RAMP_EXEMPT_UNTIL says.

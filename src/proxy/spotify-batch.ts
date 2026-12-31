@@ -6,6 +6,10 @@ import type { UpstreamResponse } from './proxy.models.js'
 
 export const SPOTIFY_BATCH_LIMITS = { artists: 50, albums: 20, tracks: 50 } as const
 export type SpotifyKind = keyof typeof SPOTIFY_BATCH_LIMITS
+interface BatchItem {
+  id: string
+  admit?: () => Promise<void>
+}
 type Dispatch = (ids: readonly string[], waitSeconds: number) => Promise<UpstreamResponse>
 
 /** Only a refusal before dispatch can fall back to an ordinary single fetch. */
@@ -97,7 +101,7 @@ function splitItems(
 export class SpotifyBatch {
   private readonly groups = new Map<
     string,
-    { loader: DataLoader<string, UpstreamResponse>; size: number }
+    { loader: DataLoader<BatchItem, UpstreamResponse>; size: number }
   >()
   private readonly timers = new Set<() => void>()
   private readonly pending = new Set<Promise<UpstreamResponse>>()
@@ -140,6 +144,7 @@ export class SpotifyBatch {
     id: string,
     dispatch: Dispatch,
     reserved = false,
+    admit?: BatchItem['admit'],
   ): Promise<UpstreamResponse> {
     if (this.sealed || !SPOTIFY_ID.test(id)) throw new BadGatewayException()
     if (Buffer.byteLength(group) > 4096 || (!reserved && !this.reserve(1)))
@@ -148,7 +153,7 @@ export class SpotifyBatch {
     let slot = this.groups.get(key)
     if (!slot) {
       const opened = performance.now()
-      const loader = new DataLoader<string, UpstreamResponse>(
+      const loader = new DataLoader<BatchItem, UpstreamResponse>(
         (ids) => this.run(kind, ids, opened, dispatch),
         {
           cache: false,
@@ -171,7 +176,7 @@ export class SpotifyBatch {
     // Each dispatch borrows the first leader’s token holds. Retire the group
     // when full so a later batch cannot outlive its owner.
     if (++slot.size === SPOTIFY_BATCH_LIMITS[kind]) this.groups.delete(key)
-    const pending = slot.loader.load(id)
+    const pending = slot.loader.load({ id, admit })
     this.pending.add(pending)
     try {
       return await pending
@@ -204,28 +209,39 @@ export class SpotifyBatch {
   /** A released slot goes directly to the oldest waiting batch. */
   private async run(
     kind: SpotifyKind,
-    ids: readonly string[],
+    entries: readonly BatchItem[],
     opened: number,
     dispatch: Dispatch,
-  ): Promise<UpstreamResponse[]> {
+  ): Promise<(UpstreamResponse | Error)[]> {
     await this.acquire()
-    if (this.expired) throw new BadGatewayException()
+    const ids: string[] = []
     try {
-      const raw = await dispatch(ids, (performance.now() - opened) / 1000)
+      if (this.expired) throw new BadGatewayException()
+      // The slot is ours. A refused leader must not prevent independent
+      // callers in the same batch from dispatching, or pay for their IDs.
+      const admissions = await Promise.allSettled(entries.map(async (entry) => entry.admit?.()))
+      const positions = admissions.map((result, i) => {
+        if (result.status === 'fulfilled') return ids.push(entries[i].id) - 1
+        return result.reason instanceof Error ? result.reason : new BadGatewayException()
+      })
+      if (!ids.length) return positions as Error[]
       let items: UpstreamResponse[]
       try {
-        items = splitItems(kind, ids, raw, this.maxCacheBytes)
-      } catch {
-        // A SyntaxError can contain raw provider text.
-        throw new BadGatewayException()
-      }
-      const failures = items.filter((item) => item.status !== 200).length
-      if (failures) this.metrics.spotifyBatchFailures(kind, failures)
-      return items
-    } catch (error) {
-      if (!(error instanceof SpotifyCoolingDown))
+        const raw = await dispatch(ids, (performance.now() - opened) / 1000)
+        try {
+          items = splitItems(kind, ids, raw, this.maxCacheBytes)
+        } catch {
+          // A SyntaxError can contain raw provider text.
+          throw new BadGatewayException()
+        }
+        const failures = items.filter((item) => item.status !== 200).length
+        if (failures) this.metrics.spotifyBatchFailures(kind, failures)
+        return positions.map((pos) => (typeof pos === 'number' ? items[pos] : pos))
+      } catch (error) {
         this.metrics.spotifyBatchFailures(kind, ids.length)
-      throw error
+        const failure = error instanceof Error ? error : new BadGatewayException()
+        return positions.map((pos) => (typeof pos === 'number' ? failure : pos))
+      }
     } finally {
       const next = this.waiting.shift()
       if (next) next()

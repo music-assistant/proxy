@@ -46,7 +46,7 @@ describe('Spotify collection contract', () => {
       maxAgeSec: 60,
     })
   })
-  it.each(['{}', 'null', '{', '[]', '{"id":"' + other + '"}'])(
+  it.each(['\uFEFF' + JSON.stringify({ id }), '{}', 'null', '{', '[]', '{"id":"' + other + '"}'])(
     'refuses unexpected legacy value %s',
     (body) => {
       const items = new Map([

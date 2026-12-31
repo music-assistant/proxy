@@ -105,7 +105,7 @@ export class CacheWriter {
     this.bytes += bytes
     this.pending.set(key, job)
     const ticket: Ticket = { job }
-    const task = this.finish(ticket, job).finally(() => {
+    const task = this.finish(ticket).finally(() => {
       ticket.job = undefined
       if (this.pending.get(key) === job) this.pending.delete(key)
       this.bytes -= bytes
@@ -117,19 +117,10 @@ export class CacheWriter {
     return true
   }
 
-  private async finish(ticket: Ticket, job: WriteJob): Promise<void> {
+  private async finish(ticket: Ticket): Promise<void> {
     try {
-      const result = await this.loader.load(ticket).catch((): WriteOutcome => {
-        this.metrics.storeError('cache', 'write')
-        return 'failed'
-      })
-      if (result === 'stored') return
-      if (this.pending.get(job.key) === job) this.pending.delete(job.key)
-      if (result === 'conflict') this.metrics.writerEvent('conflict')
-      else if (job.previous && !this.stopped)
-        await this.cache.deleteIfUnchanged(job.key, job.previous)
+      if ((await this.loader.load(ticket)) === 'conflict') this.metrics.writerEvent('conflict')
     } catch {
-      // Population is best effort, including cleanup after a lost ACK.
       this.metrics.storeError('cache', 'write')
     }
   }
@@ -157,10 +148,16 @@ export class CacheWriter {
           this.metrics.storeError('cache', 'write')
           for (const _job of group) outcomes.push('failed')
         } finally {
-          // The next byte-limited pipeline may stall. Retire these entries
-          // immediately while keeping reservations until DataLoader settles.
-          for (const job of group)
-            if (this.pending.get(job.key) === job) this.pending.delete(job.key)
+          // Keep each pending value visible until its stale predecessor has
+          // been conditionally removed. A later pipeline can stall independently.
+          await Promise.all(
+            group.map(async (job, i) => {
+              const outcome = outcomes[start + i]
+              if ((outcome === 'failed' || outcome === 'expired') && job.previous && !this.stopped)
+                await this.cache.deleteIfUnchanged(job.key, job.previous)
+              if (this.pending.get(job.key) === job) this.pending.delete(job.key)
+            }),
+          )
           this.metrics.writerPipeline(group.length, (performance.now() - began) / 1000)
         }
         start = end

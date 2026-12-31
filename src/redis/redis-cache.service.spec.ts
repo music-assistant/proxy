@@ -42,6 +42,13 @@ function fakeRedis(behaviour: FakeRedisBehaviour): Redis {
       return [body, ...fields.map((field) => (field === null ? null : Buffer.from(field, 'utf8')))]
     },
     eval: async (): Promise<number> => 0,
+    pipeline: (): unknown => ({
+      evalBuffer: (): void => {},
+      exec: async (): Promise<PipelineResult[] | null> => {
+        if (behaviour.execRejects) throw behaviour.execRejects
+        return behaviour.execResults ?? null
+      },
+    }),
     multi: (): unknown => ({
       hset,
       expire,
@@ -100,6 +107,29 @@ const ENTRY: CachedEntry = {
 }
 
 describe('RedisCacheService', (): void => {
+  it.each([true, false])(
+    'logs one error per failed async pipeline (rejected=%s)',
+    async (rejected) => {
+      const failure = new Error('OOM test')
+      const service = new RedisCacheService(
+        fakeRedis(
+          rejected
+            ? { execRejects: failure }
+            : {
+                execResults: [
+                  [failure, null],
+                  [new Error('later'), null],
+                ],
+              },
+        ),
+      )
+      const job = { key: KEY, entry: ENTRY, expiresAt: Math.floor(Date.now() / 1000) + 60 }
+      const logs = await captureLogs(async () => {
+        expect(await service.setMany([job, job])).toEqual(['failed', 'failed'])
+      })
+      expect(logs).toEqual([expect.stringContaining('OOM test')])
+    },
+  )
   describe('get', (): void => {
     it('decodes a stored entry', async (): Promise<void> => {
       const service = new RedisCacheService(

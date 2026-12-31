@@ -54,7 +54,13 @@ export function assembleCatalog(
     // Older, directly fetched entries have never passed through the splitter.
     if (item.status === 200 && !checked.has(id)) {
       try {
-        if (!validateSpotifyItem(kind, id, new TextDecoder('utf-8', { fatal: true }).decode(body)))
+        if (
+          !validateSpotifyItem(
+            kind,
+            id,
+            new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body),
+          )
+        )
           return
       } catch {
         return

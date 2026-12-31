@@ -1,3 +1,4 @@
+import { BudgetService } from '../budget/budget.service.js'
 import { localeChecks } from '../../test/fixtures/spotify-batching/contract.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { CoolDownService } from '../proxy/cool-down.service.js'
@@ -335,8 +336,22 @@ describe('Spotify multi-get', (): void => {
       reason: expect.any(BudgetExhaustedException),
     })
     expect(joiner).toMatchObject({ status: 'fulfilled', value: { status: 200 } })
+    expect(worker.app.get(ProxyService)['catalogBytes']).toBe(0)
     expect(await spent(worker, 'funded')).toBe(2)
     expect(catalog.calls).toHaveLength(1)
+  })
+
+  it('checks the collection budget only in the shared charge', async () => {
+    const budget = worker.app.get(BudgetService)
+    let checks = 0
+    const check = budget.assertNotRefused.bind(budget)
+    budget.assertNotRefused = (...args): void => {
+      checks++
+      check(...args)
+    }
+    expect((await lookup(worker, 'artists?ids=' + [a, b, c].join(','), 'buyer')).status).toBe(200)
+    expect(checks).toBe(1)
+    expect(await spent(worker, 'buyer')).toBe(2)
   })
 
   it('charges one cold 50-ID collection once and only fetches missing IDs on the next request', async (): Promise<void> => {
@@ -431,6 +446,35 @@ describe('Spotify multi-get', (): void => {
     expect(cached.body.toString()).not.toContain(old)
   })
 
+  it('preserves throttling after cached siblings exhaust the assembly limit', async () => {
+    await lookup(worker, 'artists/' + a, 'seed')
+    const [key] = await worker.redis.keys('mapx:*')
+    await worker.redis.hset(key, 'body', Buffer.alloc(10 * 1024 * 1024))
+    catalog.respond = (): Response =>
+      new Response('throttle', { status: 429, headers: { 'retry-after': '5' } })
+    const answer = await lookup(worker, 'artists?ids=' + [a, b].join(','), 'caller')
+    expect(answer.status).toBe(429)
+    expect(answer.headers['retry-after']).toBe('5')
+  })
+
+  it('bounds concurrent collection assembly and releases the reservation after completion', async () => {
+    const proxy = worker.app.get(ProxyService)
+    const scheduler = worker.app.get(SpotifyBatch)
+    const reserve = scheduler.reserve.bind(scheduler)
+    let admitted = 0
+    scheduler.reserve = (count): boolean => {
+      admitted++
+      return reserve(count)
+    }
+    const requests = Array.from({ length: 20 }, (_, i) =>
+      lookup(worker, 'artists?ids=' + id(i + 100), 'caller' + i),
+    )
+    await Promise.all(requests)
+    expect(admitted).toBeLessThan(20)
+    expect(admitted).toBeGreaterThan(0)
+    expect(proxy['catalogBytes']).toBe(0)
+  })
+
   it('drops freshness if a hit expires while waiting for a sibling', async () => {
     const proxy = worker.app.get(ProxyService)
     let now = Date.now()
@@ -466,6 +510,7 @@ describe('Spotify multi-get', (): void => {
     }
     const answer = await lookup(worker, 'artists/' + a, 'client')
     expect(answer.status).toBe(429)
+    expect(await spent(worker, 'client')).toBe(0)
     expect(catalog.calls).toHaveLength(0)
     const text = await worker.app.get(MetricsService).prometheus()
     expect(text).toContain('ma_proxy_cool_down_refused_total{provider="spotify"} 1\n')

@@ -139,6 +139,47 @@ describe('SpotifyBatch', (): void => {
     expect(sizes).toEqual([limit, 1, 1])
   })
 
+  it('dispatches only funded IDs and returns the refusal to the correct leader', async () => {
+    const batch = make()
+    const refused = new Error('refused')
+    const sent: string[] = []
+    const send = async (ids: readonly string[]): Promise<UpstreamResponse> => {
+      sent.push(...ids)
+      return catalog(ids)
+    }
+    const denied = batch.load('GB', 'artists', a, send, false, async () => {
+      throw refused
+    })
+    const accepted = batch.load('GB', 'artists', b, send)
+    await expect(denied).rejects.toBe(refused)
+    await expect(accepted).resolves.toHaveProperty('status', 200)
+    expect(sent).toEqual([b])
+  })
+
+  it('never charges a leader that times out waiting for a slot', async () => {
+    const batch = make({ SPOTIFY_BATCH_CONCURRENCY: '1' })
+    let resume!: () => void
+    const blocked = new Promise<void>((resolve) => {
+      resume = resolve
+    })
+    const first = batch.load('GB', 'artists', a, async (ids) => {
+      await blocked
+      return catalog(ids)
+    })
+    let charged = false
+    try {
+      await expect(
+        batch.load('US', 'artists', b, catalog, false, async () => {
+          charged = true
+        }),
+      ).rejects.toThrow(BadGatewayException)
+      expect(charged).toBe(false)
+    } finally {
+      resume()
+      await first
+    }
+  })
+
   it('bounds all active and scheduled leaders and isolates dispatch failure', async (): Promise<void> => {
     const batch = make({ SPOTIFY_BATCH_MAX_IDS: '2', SPOTIFY_BATCH_CONCURRENCY: '1' })
     let fail!: (error: Error) => void

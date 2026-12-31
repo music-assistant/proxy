@@ -97,7 +97,7 @@ describe('CacheWriter', () => {
     expect(groups).toEqual([1, 1])
   })
 
-  it.each(['conflict', 'stored', 'failed'] as const)(
+  it.each(['conflict', 'stored', 'failed', 'expired'] as const)(
     'retires a %s before the next split pipeline finishes',
     async (outcome) => {
       const second = gate(),
@@ -109,11 +109,16 @@ describe('CacheWriter', () => {
         await second.wait
         return ['stored']
       }
-      expect(writer.tryAdmit('first', big, 0)).toBe(true)
+      await cache.set('first', entry(), 60)
+      const previous = (await cache.get('first'))!
+      expect(writer.tryAdmit('first', big, 0, previous)).toBe(true)
       expect(writer.tryAdmit('second', big, 0)).toBe(true)
       try {
         await started.wait
         expect(writer.peekFresh('first')).toBeUndefined()
+        expect((await cache.get('first')) === null).toBe(
+          outcome === 'failed' || outcome === 'expired',
+        )
         expect(writer.peekFresh('second')).toBeDefined()
         expect(await metrics.prometheus()).toContain('ma_proxy_cache_pending_writes 2')
       } finally {
@@ -182,6 +187,10 @@ describe('CacheWriter', () => {
       {
         status: 'ready',
         commandQueue: { peekFront: () => ({ command: { isSettled: true } }) },
+        eval: () => {
+          opened = true
+          return 1
+        },
         pipeline: () => {
           opened = true
           throw Error('unexpected pipeline')
@@ -191,6 +200,7 @@ describe('CacheWriter', () => {
     )
     const job = { key: 'cache', entry: entry(), expiresAt: Math.floor(Date.now() / 1000) + 60 }
     expect(await blocked.setMany([job])).toEqual(['failed'])
+    expect(await blocked.deleteIfUnchanged(job.key, job.entry)).toBe(false)
     expect(opened).toBe(false)
   })
 })
