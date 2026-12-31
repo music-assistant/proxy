@@ -81,6 +81,23 @@ describe('RedisCacheService against a real Valkey', (): void => {
     expect(await client.exists(key)).toBe(1)
   })
 
+  it('leaves no hash if Valkey rejects the cold write expiry', async () => {
+    // Inject an EXPIREAT error on the server without changing shared ACLs.
+    const pipeline = client.pipeline()
+    const fault = new RedisCacheService({
+      pipeline: () => ({
+        evalBuffer: (script: string, count: number, ...args: string[]): void => {
+          args[args.length - 1] = 'invalid-expiry'
+          pipeline.eval(script, count, ...args)
+        },
+        exec: (): ReturnType<typeof pipeline.exec> => pipeline.exec(),
+      }),
+    } as unknown as Redis)
+    const expiresAt = Math.floor(Date.now() / 1000) + 60
+    expect(await fault.setMany([{ key, entry, expiresAt }])).toEqual(['failed'])
+    expect(await client.exists(key)).toBe(0)
+  })
+
   it('accepts one concurrent cold writer, keeps binary bytes and uses the absolute expiry', async () => {
     const second = client.duplicate()
     try {

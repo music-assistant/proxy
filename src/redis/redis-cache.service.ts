@@ -51,6 +51,9 @@ const STORE_IF_UNCHANGED =
   `
 if ARGV[4] == 'absent' then
   if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+  -- Lua errors do not roll back HSET. Check expiry permission and arguments
+  -- while this key is absent, when EXPIREAT cannot change any data.
+  redis.call('EXPIREAT', KEYS[1], ARGV[13])
 elseif not matches or redis.call('EXISTS', KEYS[1]) == 0 then
   return 0
 end
@@ -109,6 +112,11 @@ export class RedisCacheService {
     private readonly metrics?: MetricsService,
   ) {}
 
+  // Collections reserve their IDs before queuing, which also bounds waiters.
+  // Keep full HMGET replies in flight separate from the assembly byte budget.
+  private collectionReads = 0
+  private readonly readWaiters: Array<() => void> = []
+
   /**
    * Reads a cached entry by key.
    *
@@ -116,10 +124,21 @@ export class RedisCacheService {
    * refetches from upstream and serves a correct response, where propagating
    * would fail a request the proxy is perfectly able to answer.
    * @param key - Redis hash key for the entry.
+   * @param collectionItem - Share four read slots across collection reads and rechecks.
    * @returns The decoded entry, or null if absent, incomplete or unreadable.
    */
-  async get(key: string): Promise<CachedEntry | null> {
+  async get(key: string, collectionItem = false): Promise<CachedEntry | null> {
+    if (collectionItem) {
+      if (this.collectionReads >= 4)
+        await new Promise<void>((resolve) => this.readWaiters.push(resolve))
+      else this.collectionReads++
+    }
     try {
+      // A timed-out command may still have a large reply queued on the socket.
+      if (collectionItem && this.socketBlocked()) {
+        this.metrics?.storeError('cache', 'read')
+        return null
+      }
       // One command, so the fields describe one write: two reads could pair
       // the body of one write with the headers and freshUntil of another
       // worker's refresh landing in between. Only the body stays binary.
@@ -188,6 +207,12 @@ export class RedisCacheService {
       // pin a 500 on that key until its TTL ran out.
       this.logger.warn(`Cache read failed for ${key}, serving as a miss: ${describe(error)}`)
       return null
+    } finally {
+      if (collectionItem) {
+        const next = this.readWaiters.shift()
+        if (next) next()
+        else this.collectionReads--
+      }
     }
   }
 

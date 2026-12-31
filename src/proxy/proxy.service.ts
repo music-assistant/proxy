@@ -818,7 +818,7 @@ export class ProxyService {
 
     const pending = request.catalog ? this.pending(key) : undefined
     if (pending) return pending
-    const cached = await this.redis.get(key)
+    const cached = await this.redis.get(key, request.catalog?.bulk)
     const published = request.catalog ? this.pending(key) : undefined
     if (published) return published
     if (cached !== null && cached.freshUntil > this.nowSec() && payment.refresh !== true) {
@@ -1965,7 +1965,7 @@ export class ProxyService {
    * @returns The HIT, or undefined when the entry is still missing or stale.
    */
   private async recheckHit(request: GuardedRequest, key: string): Promise<ProxyResult | undefined> {
-    const cached = await this.redis.get(key)
+    const cached = await this.redis.get(key, request.catalog?.bulk)
     if (request.catalog) {
       const pending = this.pending(key)
       if (pending) return pending

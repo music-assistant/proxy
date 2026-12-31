@@ -492,6 +492,32 @@ describe('Spotify multi-get', (): void => {
     expect(answer.headers['retry-after']).toBe('5')
   })
 
+  it('shares four body reads across concurrent collections and their leader rechecks', async () => {
+    const metrics = worker.app.get(MetricsService)
+    const begin = metrics.beginLookup.bind(metrics)
+    let active = 0,
+      peak = 0,
+      calls = 0
+    metrics.beginLookup = (): (() => void) => {
+      calls++
+      peak = Math.max(peak, ++active)
+      const stop = begin()
+      return (): void => {
+        active--
+        stop()
+      }
+    }
+    const paths = [0, 1].map(
+      (group) =>
+        'artists?ids=' + Array.from({ length: 50 }, (_, i) => id(1 + group * 50 + i)).join(','),
+    )
+    const answers = await Promise.all(paths.map((path, i) => lookup(worker, path, 'reads' + i)))
+    expect(answers.map((answer) => answer.status)).toEqual([200, 200])
+    expect(calls).toBe(200)
+    expect(peak).toBe(4)
+    expect(active).toBe(0)
+  })
+
   it('bounds concurrent collection assembly and releases the reservation after completion', async () => {
     const proxy = worker.app.get(ProxyService)
     const scheduler = worker.app.get(SpotifyBatch)
