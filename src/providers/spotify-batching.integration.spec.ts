@@ -617,6 +617,34 @@ describe('Spotify multi-get', (): void => {
     },
   )
 
+  it.each([false, true])(
+    'does not commit when a token expires during admission (direct=%s)',
+    async (direct) => {
+      const batch = worker.app.get(SpotifyBatch)
+      if (direct) expect(batch.reserve(512)).toBe(true)
+      const budget = worker.app.get(BudgetService)
+      const reserve = budget.reserve.bind(budget)
+      let reserved = false
+      budget.reserve = async (...args): ReturnType<typeof reserve> => {
+        const hold = await reserve(...args)
+        reserved = true
+        catalog.clock += 24 * 3600 * 1000
+        return hold
+      }
+      try {
+        const answer = await lookup(worker, 'artists/' + a, 'expired')
+        expect(reserved).toBe(true)
+        expect(answer.status).toBe(502)
+        expect(await spent(worker, 'expired')).toBe(0)
+        expect(catalog.calls).toHaveLength(0)
+        const metrics = await worker.app.get(MetricsService).prometheus()
+        expect(metrics.includes('ma_proxy_spotify_batch_size_count{kind="artists"} 1')).toBe(false)
+      } finally {
+        if (direct) batch.release(512)
+      }
+    },
+  )
+
   it('counts a cool-down starting after admission as a local refusal only', async () => {
     const scheduler = worker.app.get(SpotifyBatch)
     const load = scheduler.load.bind(scheduler)

@@ -1542,9 +1542,10 @@ export class ProxyService {
               safePath: this.safePath(normPath, []),
             }
             if (this.coolingDown('spotify')) throw new SpotifyCoolingDown()
-            commit()
-            this.metrics.spotifyBatch(catalog.kind, ids.length, waitSeconds)
-            const { raw: envelope } = await this.fetchMiss(resolved, batch, holds)
+            const { raw: envelope } = await this.fetchMiss(resolved, batch, holds, () => {
+              commit()
+              this.metrics.spotifyBatch(catalog.kind, ids.length, waitSeconds)
+            })
             if (this.isCredentialStateOracle(resolved, envelope.status))
               this.recordAuthFailure(batch, envelope.status)
             if (envelope.status === 429 || envelope.status >= 500)
@@ -1583,7 +1584,7 @@ export class ProxyService {
         const commit = await request.reserveAtDispatch?.()
         this.spotify.assertActive()
         if (this.coolingDown('spotify')) throw new SpotifyCoolingDown()
-        commit?.()
+        return this.fetchMiss(resolved, request, holds, commit)
       }
     }
     return this.fetchMiss(resolved, request, holds)
@@ -1601,6 +1602,7 @@ export class ProxyService {
     resolved: ResolvedProvider,
     request: GuardedRequest,
     holds: Array<() => void>,
+    onAttempt?: () => void,
   ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
     const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
@@ -1614,7 +1616,7 @@ export class ProxyService {
     if (minter !== undefined && sent !== undefined) {
       holds.push(runtimeSecretValues.hold(sent, minter))
     }
-    let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+    let raw = await this.fetchUpstream(resolved, request, upstreamUrl, onAttempt)
 
     // A 401 on a minted app token may only mean that token went stale before its
     // stated expiry. Retry once, and only with a token this request has not
@@ -1838,6 +1840,7 @@ export class ProxyService {
     resolved: ResolvedProvider,
     request: GuardedRequest,
     precomputedUrl?: UpstreamUrl,
+    onAttempt?: () => void,
   ): Promise<UpstreamResponse> {
     const { url, safeUrl } = precomputedUrl ?? this.buildUpstreamUrl(resolved, request)
 
@@ -1848,6 +1851,9 @@ export class ProxyService {
       injectHeaders,
     })
 
+    // Credentials and headers are now resolved. Only the first attempt
+    // commits provisional points, never the optional token refresh retry.
+    onAttempt?.()
     try {
       return await this.upstream.fetch({
         provider: request.provider,

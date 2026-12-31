@@ -90,6 +90,20 @@ describe('BudgetService', (): void => {
     expect(snapshot().providers.spotify).toBeUndefined()
   })
 
+  it.each(['block', 'set'] as const)(
+    'cannot undo a memory counter replacement by %s',
+    async (action) => {
+      const client = clientAged('replaced', 30 * DAY)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      if (action === 'block') await limiters.sustained.block(client.clientId, 60)
+      else await limiters.sustained.set(client.clientId, 2, 60)
+      await hold.release()
+      expect((await limiters.sustained.get(client.clientId))?.consumedPoints).toBe(
+        action === 'block' ? 61 : 2,
+      )
+    },
+  )
+
   it('keeps a shared reservation once any dispatch commits it', async () => {
     const client = clientAged('shared', 30 * DAY)
     const hold = await budget.reserve(client, 2, 'spotify')
@@ -469,7 +483,7 @@ describe('budget insurance limiters', (): void => {
   beforeEach((): void => {
     redis = new RedisMock({ port: NOT_READY_MOCK_PORT }) as unknown as Redis
     // What ioredis reports while it reconnects; the limiter reads only this.
-    Object.defineProperty(redis, 'status', { value: 'reconnecting' })
+    Object.defineProperty(redis, 'status', { value: 'reconnecting', configurable: true })
   })
 
   afterEach((): void => {
@@ -487,6 +501,18 @@ describe('budget insurance limiters', (): void => {
     await expect(budget.charge(clientAged('client-a', 30 * DAY), 2, 'lrclib')).resolves.toBe(2)
 
     expect(insurance).toBe(1)
+  })
+
+  it('returns a provisional insurance debit to memory even after Redis reconnects', async () => {
+    const limiters = buildRedisBudgetLimiters(redis, SETTINGS)
+    const service = new BudgetService(limiters, new MetricsService(), NO_CONFIG)
+    service.now = (): number => NOW_MS
+    const hold = await service.reserve(clientAged('offline', 30 * DAY), 2, 'spotify')
+    Object.defineProperty(redis, 'status', { value: 'ready' })
+    await hold.release()
+    Object.defineProperty(redis, 'status', { value: 'reconnecting', configurable: true })
+    const remaining = await limiters.sustained.consume('offline', SETTINGS.pointsPerMinute)
+    expect(remaining.consumedPoints).toBe(SETTINGS.pointsPerMinute)
   })
 
   it('counts insurance use in the metrics snapshot when built by the provider', async (): Promise<void> => {

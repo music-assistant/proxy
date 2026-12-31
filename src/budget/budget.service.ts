@@ -4,7 +4,7 @@ import type { ProxyClient } from '../auth/auth.types.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { errorClass, isLimiterRes, isProgrammingError } from '../shared/limiter-errors.js'
 import { BudgetExhaustedException } from './budget-exhausted.exception.js'
-import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
+import { BUDGET_LIMITERS, type BudgetLimiters, type Refund } from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
 
 /** A provisional debit can be committed or returned once, even for shared collections. */
@@ -99,32 +99,39 @@ export class BudgetService {
    * @throws BudgetExhaustedException when the budget cannot cover the miss.
    */
   async charge(client: ProxyClient, cost: number, provider: string): Promise<number> {
-    return (await this.reserve(client, cost, provider)).commit()
+    return (await this.admit(client, cost, provider, false)).commit()
   }
 
   /** Hold points across admission I/O. Record billing only at dispatch. */
   async reserve(client: ProxyClient, cost: number, provider: string): Promise<BudgetReservation> {
+    return this.admit(client, cost, provider, true)
+  }
+
+  private async admit(
+    client: ProxyClient,
+    cost: number,
+    provider: string,
+    refundable: boolean,
+  ): Promise<BudgetReservation> {
     this.assertNotRefused(client, provider)
 
     const now = this.now()
     const points = cost * rampMultiplier(client.createdAt, now, this.rampExemptUntilSec)
     const { sustained, burst } = this.limiters
-    const debits: { limiter: BudgetLimiters['sustained']; until: number }[] = []
+    let refund: Refund | undefined
+    const debit = async (limiter: BudgetLimiters['sustained']): Promise<void> => {
+      if (refundable && limiter.reserveDebit)
+        refund = await limiter.reserveDebit(client.clientId, points)
+      else await limiter.consume(client.clientId, points)
+    }
     try {
-      const result = await sustained.consume(client.clientId, points)
-      debits.push({ limiter: sustained, until: now + result.msBeforeNext })
+      await debit(sustained)
     } catch (sustainedRefusal) {
       if (!isLimiterRes(sustainedRefusal)) {
         return this.unlimited(sustainedRefusal)
       }
       try {
-        const start = this.now()
-        const result = await burst.consume(client.clientId, points)
-        // The sustained consume also increments its window on overrun.
-        debits.push(
-          { limiter: sustained, until: now + sustainedRefusal.msBeforeNext },
-          { limiter: burst, until: start + result.msBeforeNext },
-        )
+        await debit(burst)
       } catch (burstRefusal) {
         if (!isLimiterRes(burstRefusal)) {
           return this.unlimited(burstRefusal)
@@ -149,17 +156,12 @@ export class BudgetService {
       release: async (): Promise<void> => {
         if (settled) return
         settled = true
-        await Promise.all(
-          debits.map(async ({ limiter, until }) => {
-            if (this.now() >= until) return
-            try {
-              await limiter.reward(client.clientId, points)
-            } catch (error) {
-              this.metrics.budgetUnavailable()
-              this.logger.warn('Budget refund unavailable (' + errorClass(error) + ')')
-            }
-          }),
-        )
+        try {
+          await refund?.()
+        } catch (error) {
+          this.metrics.budgetUnavailable()
+          this.logger.warn('Budget refund unavailable (' + errorClass(error) + ')')
+        }
       },
     }
   }

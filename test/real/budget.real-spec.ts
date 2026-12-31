@@ -90,6 +90,54 @@ describe('budget against a real Valkey', (): void => {
     throw new Error('never refused')
   }
 
+  it.each(['sustained', 'burst'] as const)(
+    'protects a replacement %s block, even at the same expiry',
+    async (window) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      if (window === 'burst')
+        await peer.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
+      const limiter = peer[window]
+      const key = limiter.getKey(client.clientId)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      const expiry = await redis.pexpiretime(key)
+      await limiter.block(client.clientId, 600)
+      await redis.pexpireat(key, expiry)
+      await hold.release()
+      expect(Number(await redis.get(key))).toBe(limiter.points + 1)
+      await expect(limiter.consume(client.clientId, 1)).rejects.toBeDefined()
+    },
+  )
+
+  it.each(['sustained', 'burst'] as const)(
+    'never refunds a new %s window after expiry',
+    async (window) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      if (window === 'burst')
+        await peer.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
+      const limiter = peer[window]
+      const key = limiter.getKey(client.clientId)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      await redis.pexpireat(key, 1)
+      await limiter.set(client.clientId, 2, 15)
+      const expiry = await redis.pexpiretime(key)
+      await hold.release()
+      expect(await redis.get(key)).toBe('2')
+      expect(await redis.pexpiretime(key)).toBe(expiry)
+    },
+  )
+
+  it('refunds only the held points alongside other workers in the same window', async () => {
+    const client = establishedClient()
+    const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+    const hold = await budget.reserve(client, 2, 'spotify')
+    expect(insurance).toBe(0)
+    await peer.sustained.consume(client.clientId, 4)
+    await hold.release()
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(4)
+  })
+
   it('spends the sustained window, then the burst window, then blocks', async (): Promise<void> => {
     const client = establishedClient()
 
