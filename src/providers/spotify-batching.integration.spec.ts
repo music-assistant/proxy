@@ -535,6 +535,62 @@ describe('Spotify multi-get', (): void => {
     expect(text).toContain('ma_proxy_spotify_batch_item_failures_total{kind="artists"} 2\n')
   })
 
+  it.each(['cool-down', 'drain'])(
+    'cancels a paid group when %s starts during a sibling admission',
+    async (reason) => {
+      const budget = worker.app.get(BudgetService)
+      const reserve = budget.reserve.bind(budget)
+      let release!: () => void, ready!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const admitted = new Promise<void>((resolve) => {
+        ready = resolve
+      })
+      let count = 0
+      budget.reserve = async (...args): ReturnType<typeof reserve> => {
+        const hold = await reserve(...args)
+        if (++count === 2) {
+          ready()
+          await gate
+        }
+        return hold
+      }
+      const answers = Promise.all([
+        lookup(worker, 'artists?ids=' + [a, b].join(','), 'bulk'),
+        lookup(worker, 'artists/' + c, 'single'),
+      ])
+      await admitted
+      try {
+        expect(await spent(worker, 'bulk')).toBe(2)
+        expect(await spent(worker, 'single')).toBe(2)
+        if (reason === 'drain') await worker.app.get(SpotifyBatch).sealAndDrain()
+        else await worker.app.get(CoolDownService).start('spotify', Date.now(), 5000, 'test')
+      } finally {
+        release()
+      }
+      const expected = reason === 'drain' ? 502 : 429
+      expect((await answers).map((answer) => answer.status)).toEqual([expected, expected])
+      expect(catalog.calls).toHaveLength(0)
+      expect(await spent(worker, 'bulk')).toBe(0)
+      expect(await spent(worker, 'single')).toBe(0)
+      const metrics = await worker.app.get(MetricsService).prometheus()
+      expect(metrics.includes('ma_proxy_spotify_batch_size_count{kind="artists"} 1')).toBe(false)
+    },
+  )
+
+  it.each([true, false])(
+    'preserves provider errors on oversized cache hits (stale=%s)',
+    async (stale) => {
+      await lookup(worker, 'artists/' + a, 'seed')
+      const [key] = await worker.redis.keys('mapx:*')
+      await worker.redis.hset(key, 'body', Buffer.alloc(10 * 1024 * 1024 + 1))
+      if (stale) await worker.redis.hset(key, 'freshUntil', '1')
+      catalog.respond = (): Response => new Response('busy', { status: 503 })
+      expect((await lookup(worker, 'artists?ids=' + [a, b].join(','), 'bulk')).status).toBe(503)
+    },
+  )
+
   it('counts a cool-down starting after admission as a local refusal only', async () => {
     const scheduler = worker.app.get(SpotifyBatch)
     const load = scheduler.load.bind(scheduler)

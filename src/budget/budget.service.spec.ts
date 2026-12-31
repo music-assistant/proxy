@@ -77,6 +77,29 @@ describe('BudgetService', (): void => {
     throw new Error('never refused')
   }
 
+  it('returns provisional burst and sustained debits once without recording a charge', async () => {
+    const client = clientAged('held', 30 * DAY)
+    await limiters.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
+    const hold = await budget.reserve(client, 2, 'spotify')
+    expect((await limiters.burst.get(client.clientId))?.consumedPoints).toBe(2)
+    await Promise.all([hold.release(), hold.release()])
+    expect((await limiters.burst.get(client.clientId))?.consumedPoints).toBe(0)
+    expect((await limiters.sustained.get(client.clientId))?.consumedPoints).toBe(
+      SETTINGS.pointsPerMinute,
+    )
+    expect(snapshot().providers.spotify).toBeUndefined()
+  })
+
+  it('keeps a shared reservation once any dispatch commits it', async () => {
+    const client = clientAged('shared', 30 * DAY)
+    const hold = await budget.reserve(client, 2, 'spotify')
+    hold.commit()
+    hold.commit()
+    await hold.release()
+    expect((await limiters.sustained.get(client.clientId))?.consumedPoints).toBe(2)
+    expect(snapshot().providers.spotify.budgetPointsCharged).toBe(2)
+  })
+
   it.each([
     ['a key registered this hour', 3600, 8],
     ['a two-day-old key', 2 * DAY, 4],

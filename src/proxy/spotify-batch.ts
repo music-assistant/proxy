@@ -8,9 +8,13 @@ export const SPOTIFY_BATCH_LIMITS = { artists: 50, albums: 20, tracks: 50 } as c
 export type SpotifyKind = keyof typeof SPOTIFY_BATCH_LIMITS
 interface BatchItem {
   id: string
-  admit?: () => Promise<void>
+  admit?: () => Promise<void | (() => void)>
 }
-type Dispatch = (ids: readonly string[], waitSeconds: number) => Promise<UpstreamResponse>
+type Dispatch = (
+  ids: readonly string[],
+  waitSeconds: number,
+  commit: () => void,
+) => Promise<UpstreamResponse>
 
 /** Only a refusal before dispatch can fall back to an ordinary single fetch. */
 export class SpotifyBatchFull extends Error {}
@@ -126,6 +130,10 @@ export class SpotifyBatch {
 
   private admitted = 0
 
+  assertActive(): void {
+    if (this.expired) throw new BadGatewayException()
+  }
+
   /** Reserve a whole collection before starting any item or billing its caller. */
   reserve(count: number): boolean {
     if (this.sealed || this.admitted + count > this.maxIds) return false
@@ -233,7 +241,11 @@ export class SpotifyBatch {
       if (!ids.length) return positions as Error[]
       let items: UpstreamResponse[]
       try {
-        const raw = await dispatch(ids, (performance.now() - opened) / 1000)
+        this.assertActive()
+        const raw = await dispatch(ids, (performance.now() - opened) / 1000, () => {
+          for (const admission of admissions)
+            if (admission.status === 'fulfilled') admission.value?.()
+        })
         try {
           items = splitItems(kind, ids, raw, this.maxCacheBytes)
         } catch {
@@ -244,7 +256,8 @@ export class SpotifyBatch {
         if (failures) this.metrics.spotifyBatchFailures(kind, failures)
         return positions.map((pos) => (typeof pos === 'number' ? items[pos] : pos))
       } catch (error) {
-        this.metrics.spotifyBatchFailures(kind, ids.length)
+        if (!(error instanceof SpotifyCoolingDown))
+          this.metrics.spotifyBatchFailures(kind, ids.length)
         const failure = error instanceof Error ? error : new BadGatewayException()
         return positions.map((pos) => (typeof pos === 'number' ? failure : pos))
       }

@@ -7,6 +7,14 @@ import { BudgetExhaustedException } from './budget-exhausted.exception.js'
 import { BUDGET_LIMITERS, type BudgetLimiters } from './budget-limiters.js'
 import { rampMultiplier } from './reputation-ramp.js'
 
+/** A provisional debit can be committed or returned once, even for shared collections. */
+export interface BudgetReservation {
+  commit(): number
+  release(): Promise<void>
+}
+
+const UNCHARGED: BudgetReservation = { commit: () => 0, release: async () => {} }
+
 /**
  * A typical miss cost. The proxy charges the policy row's `missCost`; this is
  * kept as the reference value for the budget specs.
@@ -91,19 +99,32 @@ export class BudgetService {
    * @throws BudgetExhaustedException when the budget cannot cover the miss.
    */
   async charge(client: ProxyClient, cost: number, provider: string): Promise<number> {
+    return (await this.reserve(client, cost, provider)).commit()
+  }
+
+  /** Hold points across admission I/O. Record billing only at dispatch. */
+  async reserve(client: ProxyClient, cost: number, provider: string): Promise<BudgetReservation> {
     this.assertNotRefused(client, provider)
 
     const now = this.now()
     const points = cost * rampMultiplier(client.createdAt, now, this.rampExemptUntilSec)
     const { sustained, burst } = this.limiters
+    const debits: { limiter: BudgetLimiters['sustained']; until: number }[] = []
     try {
-      await sustained.consume(client.clientId, points)
+      const result = await sustained.consume(client.clientId, points)
+      debits.push({ limiter: sustained, until: now + result.msBeforeNext })
     } catch (sustainedRefusal) {
       if (!isLimiterRes(sustainedRefusal)) {
         return this.unlimited(sustainedRefusal)
       }
       try {
-        await burst.consume(client.clientId, points)
+        const start = this.now()
+        const result = await burst.consume(client.clientId, points)
+        // The sustained consume also increments its window on overrun.
+        debits.push(
+          { limiter: sustained, until: now + sustainedRefusal.msBeforeNext },
+          { limiter: burst, until: start + result.msBeforeNext },
+        )
       } catch (burstRefusal) {
         if (!isLimiterRes(burstRefusal)) {
           return this.unlimited(burstRefusal)
@@ -118,8 +139,29 @@ export class BudgetService {
         throw new BudgetExhaustedException(toRetryAfterSec(waitMs))
       }
     }
-    this.metrics.budgetCharged(provider, points)
-    return points
+    let settled = false
+    return {
+      commit: (): number => {
+        if (!settled) this.metrics.budgetCharged(provider, points)
+        settled = true
+        return points
+      },
+      release: async (): Promise<void> => {
+        if (settled) return
+        settled = true
+        await Promise.all(
+          debits.map(async ({ limiter, until }) => {
+            if (this.now() >= until) return
+            try {
+              await limiter.reward(client.clientId, points)
+            } catch (error) {
+              this.metrics.budgetUnavailable()
+              this.logger.warn('Budget refund unavailable (' + errorClass(error) + ')')
+            }
+          }),
+        )
+      },
+    }
   }
 
   /**
@@ -161,16 +203,16 @@ export class BudgetService {
    * not let through this way: it is rethrown, so it fails loudly instead of
    * quietly turning the budget off.
    * @param error - What the limiter rejected with.
-   * @returns 0, the points charged.
+   * @returns An uncharged reservation.
    * @throws The error itself when it is a programming error.
    */
-  private unlimited(error: unknown): number {
+  private unlimited(error: unknown): BudgetReservation {
     if (isProgrammingError(error)) {
       throw error
     }
     this.metrics.budgetUnavailable()
     this.logger.warn(`Budget limiter unavailable (${errorClass(error)}); miss not charged`)
-    return 0
+    return UNCHARGED
   }
 
   /**
