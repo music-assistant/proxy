@@ -90,28 +90,38 @@ describe('budget against a real Valkey', (): void => {
     throw new Error('never refused')
   }
 
-  it('closes spare sustained capacity across workers for a shorter burst block', async () => {
-    const settings = { ...SETTINGS, blockSeconds: 10 }
+  it.each([
+    [10, 57, 2, 4],
+    [30, 59, 0, 2],
+  ])(
+    'closes spare sustained capacity across workers for a %is burst block',
+    async (blockSeconds, used, pending, cost) => {
+      const settings = { ...SETTINGS, blockSeconds }
 
-    const client = establishedClient()
-    const first = buildRedisBudgetLimiters(redis, settings)
-    const worker = new BudgetService(first, new MetricsService(), new ConfigService())
-    const peer = new BudgetService(
-      buildRedisBudgetLimiters(redis, settings),
-      new MetricsService(),
-      new ConfigService(),
-    )
-    await first.sustained.consume(client.clientId, 57)
-    await first.burst.consume(client.clientId, 300)
-    const hold = await worker.reserve(client, 2, 'spotify')
-    await expect(worker.reserve(client, 4, 'spotify')).rejects.toMatchObject({ retryAfterSec: 10 })
-    await hold.release()
-    const blocked = await first.sustained.get(client.clientId)
-    expect(blocked?.consumedPoints).toBe(61)
-    expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
-    expect(await redis.exists('bud:holds:' + first.sustained.getKey(client.clientId))).toBe(0)
-    await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(BudgetExhaustedException)
-  })
+      const client = establishedClient()
+      const first = buildRedisBudgetLimiters(redis, settings)
+      const worker = new BudgetService(first, new MetricsService(), new ConfigService())
+      const peer = new BudgetService(
+        buildRedisBudgetLimiters(redis, settings),
+        new MetricsService(),
+        new ConfigService(),
+      )
+      await first.sustained.consume(client.clientId, used)
+      await first.burst.consume(client.clientId, 300)
+      const hold = pending ? await worker.reserve(client, pending, 'spotify') : undefined
+      await expect(worker.reserve(client, cost, 'spotify')).rejects.toMatchObject({
+        retryAfterSec: blockSeconds,
+      })
+      await hold?.release()
+      const blocked = await first.sustained.get(client.clientId)
+      expect(blocked?.consumedPoints).toBe(61)
+      expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
+      expect(await redis.exists('bud:holds:' + first.sustained.getKey(client.clientId))).toBe(0)
+      await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(
+        BudgetExhaustedException,
+      )
+    },
+  )
 
   it.each(['burst', 'sustained'] as const)(
     'only temporarily refuses misses when a %s hold could fund them',
@@ -173,6 +183,31 @@ describe('budget against a real Valkey', (): void => {
       await another.release()
       expect(await redis.get(key)).toBe('2')
       expect(await redis.pexpiretime(key)).toBe(expiry)
+    },
+  )
+
+  it.each([false, true])(
+    'reconciles failed commit removal (already executed=%s)',
+    async (executed) => {
+      const client = establishedClient()
+      const limits = buildRedisBudgetLimiters(redis, SETTINGS)
+      await limits.sustained.consume(client.clientId, 60)
+      await limits.burst.consume(client.clientId, 298)
+      const original = redis.hdel.bind(redis)
+      let attempts = 0
+      redis.hdel = (async (key: string, field: string) => {
+        attempts++
+        if (executed) await original(key, field)
+        throw new Error('lost reply')
+      }) as unknown as Redis['hdel']
+      const hold = await budget.reserve(client, 2, 'spotify')
+      hold.commit()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(attempts).toBe(1)
+      await expect(budget.charge(client, 2, 'spotify')).rejects.toMatchObject({
+        retryAfterSec: 600,
+      })
+      expect(budget.refuses(client)).toBe(true)
     },
   )
 

@@ -77,24 +77,34 @@ describe('BudgetService', (): void => {
     throw new Error('never refused')
   }
 
-  it('closes spare sustained capacity across workers for a shorter burst block', async () => {
-    const settings = { ...SETTINGS, blockSeconds: 10 }
-    const shared = buildMemoryBudgetLimiters(settings)
-    const client = clientAged('short', 30 * DAY)
-    const first = shared
-    const worker = new BudgetService(first, new MetricsService(), new ConfigService())
-    const peer = new BudgetService(shared, new MetricsService(), new ConfigService())
-    await first.sustained.consume(client.clientId, 57)
-    await first.burst.consume(client.clientId, 300)
-    const hold = await worker.reserve(client, 2, 'spotify')
-    await expect(worker.reserve(client, 4, 'spotify')).rejects.toMatchObject({ retryAfterSec: 10 })
-    await hold.release()
-    const blocked = await first.sustained.get(client.clientId)
-    expect(blocked?.consumedPoints).toBe(61)
-    expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
+  it.each([
+    [10, 57, 2, 4],
+    [30, 59, 0, 2],
+  ])(
+    'closes spare sustained capacity across workers for a %is burst block',
+    async (blockSeconds, used, pending, cost) => {
+      const settings = { ...SETTINGS, blockSeconds }
+      const shared = buildMemoryBudgetLimiters(settings)
+      const client = clientAged('short', 30 * DAY)
+      const first = shared
+      const worker = new BudgetService(first, new MetricsService(), new ConfigService())
+      const peer = new BudgetService(shared, new MetricsService(), new ConfigService())
+      await first.sustained.consume(client.clientId, used)
+      await first.burst.consume(client.clientId, 300)
+      const hold = pending ? await worker.reserve(client, pending, 'spotify') : undefined
+      await expect(worker.reserve(client, cost, 'spotify')).rejects.toMatchObject({
+        retryAfterSec: blockSeconds,
+      })
+      await hold?.release()
+      const blocked = await first.sustained.get(client.clientId)
+      expect(blocked?.consumedPoints).toBe(61)
+      expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
 
-    await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(BudgetExhaustedException)
-  })
+      await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(
+        BudgetExhaustedException,
+      )
+    },
+  )
 
   it.each(['burst', 'sustained'] as const)(
     'only temporarily refuses misses when a %s hold could fund them',
@@ -570,6 +580,27 @@ describe('budget insurance limiters', (): void => {
     await expect(service.reserve(clientAged('broken', 30 * DAY), 2, 'spotify')).rejects.toBe(bug)
     expect(calls).toBe(attempt)
     expect(insurance).toBe(0)
+  })
+
+  it('counts each insurance debit even when both windows reject pending holds', async () => {
+    let calls = 0
+    const limiters = buildRedisBudgetLimiters(
+      redis,
+      { ...SETTINGS, pointsPerMinute: 2, burstPoints: 2 },
+      () => {
+        calls++
+      },
+    )
+    const service = new BudgetService(limiters, new MetricsService(), NO_CONFIG)
+    service.now = (): number => NOW_MS
+    const client = clientAged('pending', 30 * DAY)
+    const first = await service.reserve(client, 2, 'spotify')
+    expect(calls).toBe(1)
+    const second = await service.reserve(client, 2, 'spotify')
+    expect(calls).toBe(3)
+    await expect(service.charge(client, 2, 'spotify')).rejects.toMatchObject({ retryAfterSec: 1 })
+    expect(calls).toBe(5)
+    await Promise.all([first.release(), second.release()])
   })
 
   it('answers from the insurance limiter, and reports it, while the store is not ready', async (): Promise<void> => {

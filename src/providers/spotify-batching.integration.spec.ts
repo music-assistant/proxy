@@ -640,6 +640,29 @@ describe('Spotify multi-get', (): void => {
   )
 
   it.each([false, true])(
+    'charges a leader whose token recovers in the queue (direct=%s)',
+    async (direct) => {
+      const scheduler = worker.app.get(SpotifyBatch)
+      if (direct) expect(scheduler.reserve(512)).toBe(true)
+      const load = scheduler.load.bind(scheduler)
+      const now = catalog.clock
+      catalog.clock += 24 * 3600 * 1000
+      expect(worker.app.get(MinterRegistry).current('spotify')).toBeUndefined()
+      scheduler.load = async (...args): ReturnType<typeof load> => {
+        catalog.clock = now
+        return load(...args)
+      }
+      try {
+        expect((await lookup(worker, 'artists/' + a, 'recovered')).status).toBe(200)
+        expect(catalog.calls).toHaveLength(1)
+        expect(await spent(worker, 'recovered')).toBe(2)
+      } finally {
+        if (direct) scheduler.release(512)
+      }
+    },
+  )
+
+  it.each([false, true])(
     'does not commit when a token expires during admission (direct=%s)',
     async (direct) => {
       const batch = worker.app.get(SpotifyBatch)

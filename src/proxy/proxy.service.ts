@@ -976,7 +976,10 @@ export class ProxyService {
           let hold: BudgetReservation | undefined
           if (deferred)
             request.reserveAtDispatch = async (): Promise<() => void> => {
-              if (chargeable)
+              // A token can appear or expire while this leader waits for a slot.
+              // Never admit an unfunded ID on the strength of the earlier snapshot.
+              if (payment.unreachable?.()) throw new NoUpstreamTokenError('spotify')
+              if (!payment.prepaid)
                 hold = await (payment.reserveOnce?.() ??
                   this.budget.reserve(request.client, request.policy.missCost, request.provider))
               return (): void => {

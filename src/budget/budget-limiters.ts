@@ -159,6 +159,15 @@ end
 return redis.call('PTTL', KEYS[1])
 `
 
+const RECONCILE_COMMIT = `
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
+local removed = redis.pcall('HDEL', KEYS[1], ARGV[1])
+if type(removed) == 'table' and removed.err then
+  redis.call('HSET', KEYS[1], ARGV[1], 0)
+end
+return 1
+`
+
 const REFUND = `
 local cost = tonumber(redis.call('HGET', KEYS[2], ARGV[1]))
 if not cost then return 0 end
@@ -247,11 +256,9 @@ class ReportingMemoryLimiter extends WindowLimiter {
   }
 
   /** @inheritdoc */
-  override consume(
-    ...args: Parameters<RateLimiterMemory['consume']>
-  ): ReturnType<RateLimiterMemory['consume']> {
+  override debit(...args: Parameters<WindowLimiter['debit']>): ReturnType<WindowLimiter['debit']> {
     this.onUse()
-    return super.consume(...args)
+    return super.debit(...args)
   }
 }
 
@@ -304,7 +311,14 @@ export function buildRedisBudgetLimiters(
       const ledger = receipts(id)
       const settle: Settlement = async (commit): Promise<void> => {
         if (commit) {
-          await redis.hdel(ledger, token)
+          // A lost reply is safe to replay. If HDEL itself is unavailable,
+          // retire the hold in place without recreating a rolled-over ledger.
+          try {
+            await redis.hdel(ledger, token)
+          } catch (error) {
+            if (isProgrammingError(error)) throw error
+            await redis.eval(RECONCILE_COMMIT, 1, ledger, token)
+          }
           return
         }
         await redis.eval(REFUND, 2, id, ledger, token, shape.blockDuration ?? 0, shape.points)
