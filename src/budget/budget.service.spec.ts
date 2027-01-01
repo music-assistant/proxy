@@ -77,6 +77,25 @@ describe('BudgetService', (): void => {
     throw new Error('never refused')
   }
 
+  it('closes spare sustained capacity across workers for a shorter burst block', async () => {
+    const settings = { ...SETTINGS, blockSeconds: 10 }
+    const shared = buildMemoryBudgetLimiters(settings)
+    const client = clientAged('short', 30 * DAY)
+    const first = shared
+    const worker = new BudgetService(first, new MetricsService(), new ConfigService())
+    const peer = new BudgetService(shared, new MetricsService(), new ConfigService())
+    await first.sustained.consume(client.clientId, 57)
+    await first.burst.consume(client.clientId, 300)
+    const hold = await worker.reserve(client, 2, 'spotify')
+    await expect(worker.reserve(client, 4, 'spotify')).rejects.toMatchObject({ retryAfterSec: 10 })
+    await hold.release()
+    const blocked = await first.sustained.get(client.clientId)
+    expect(blocked?.consumedPoints).toBe(61)
+    expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
+
+    await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(BudgetExhaustedException)
+  })
+
   it.each(['burst', 'sustained'] as const)(
     'only temporarily refuses misses when a %s hold could fund them',
     async (window) => {
@@ -529,6 +548,28 @@ describe('budget insurance limiters', (): void => {
 
   afterEach((): void => {
     redis.disconnect()
+  })
+
+  it.each([1, 2])('propagates programming errors on Valkey debit attempt %i', async (attempt) => {
+    Object.defineProperty(redis, 'status', { value: 'ready' })
+    let calls = 0
+    let insurance = 0
+    const bug =
+      attempt === 1 ? new TypeError('invalid command') : new RangeError('invalid argument')
+    redis.eval = (async () => {
+      if (++calls === attempt) throw bug
+      throw new Error('store timeout')
+    }) as Redis['eval']
+    const service = new BudgetService(
+      buildRedisBudgetLimiters(redis, SETTINGS, () => {
+        insurance++
+      }),
+      new MetricsService(),
+      NO_CONFIG,
+    )
+    await expect(service.reserve(clientAged('broken', 30 * DAY), 2, 'spotify')).rejects.toBe(bug)
+    expect(calls).toBe(attempt)
+    expect(insurance).toBe(0)
   })
 
   it('answers from the insurance limiter, and reports it, while the store is not ready', async (): Promise<void> => {

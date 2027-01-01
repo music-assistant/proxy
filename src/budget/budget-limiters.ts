@@ -8,6 +8,7 @@ import {
   RateLimiterRes,
   RateLimiterRedis,
 } from 'rate-limiter-flexible'
+import { isProgrammingError } from '../shared/limiter-errors.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
 
@@ -146,13 +147,16 @@ return {1, expiry}
 
 // Explicit blocks retire every receipt, even if the deadline is unchanged.
 const BLOCK = `
+local ttl = redis.call('PTTL', KEYS[1])
 redis.call('DEL', KEYS[2])
-if tonumber(ARGV[2]) > 0 then
+if tonumber(ARGV[2]) > 0 and (ttl == -1 or ttl >= tonumber(ARGV[2]) * 1000) then
+  redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+elseif tonumber(ARGV[2]) > 0 then
   redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 else
   redis.call('SET', KEYS[1], ARGV[1])
 end
-return 1
+return redis.call('PTTL', KEYS[1])
 `
 
 const REFUND = `
@@ -172,19 +176,31 @@ return redis.call('INCRBY', KEYS[1], -cost)
  * the exact record synchronously with consume, before any other caller runs. */
 class WindowLimiter extends RateLimiterMemory {
   private readonly held = new WeakMap<object, number>()
+  private get records(): Map<string, { value: number; expiresAt: number }> | undefined {
+    // rate-limiter-flexible 11.7.1 does not expose record identity publicly.
+    // Keep this adapter isolated and fail closed on refund if the shape changes.
+    return (
+      this as unknown as {
+        _memoryStorage?: { _storage?: Map<string, { value: number; expiresAt: number }> }
+      }
+    )._memoryStorage?._storage
+  }
+
+  override block(key: string | number, seconds: number): Promise<RateLimiterRes> {
+    const current = this.records?.get(this.getKey(key))
+    if (current && seconds > 0) {
+      seconds = current.expiresAt ? Math.max(seconds, (current.expiresAt - Date.now()) / 1000) : 0
+    }
+    return super.block(key, seconds)
+  }
+
   async debit(
     key: string,
     points: number,
     provisional: boolean,
     allowBlock: boolean,
   ): Promise<Settlement | undefined> {
-    // rate-limiter-flexible 11.7.1 does not expose record identity publicly.
-    // Keep this adapter isolated and fail closed on refund if the shape changes.
-    const records = (
-      this as unknown as {
-        _memoryStorage?: { _storage?: Map<string, { value: number; expiresAt: number }> }
-      }
-    )._memoryStorage?._storage
+    const records = this.records
     const id = this.getKey(key)
     const current = records?.get(id)
     const now = Date.now()
@@ -269,9 +285,10 @@ export function buildRedisBudgetLimiters(
       const id = limiter.getKey(key)
       if (redis.status !== 'ready') return insurance.block(key, seconds)
       try {
-        await redis.eval(BLOCK, 2, id, receipts(id), shape.points + 1, seconds)
-        return new RateLimiterRes(0, seconds > 0 ? seconds * 1000 : -1, shape.points + 1)
-      } catch {
+        const ttl = await redis.eval(BLOCK, 2, id, receipts(id), shape.points + 1, seconds)
+        return new RateLimiterRes(0, Number(ttl), shape.points + 1)
+      } catch (error) {
+        if (isProgrammingError(error)) throw error
         return insurance.block(key, seconds)
       }
     }
@@ -307,9 +324,16 @@ export function buildRedisBudgetLimiters(
         )) as [number, number]
       // Replay with the same token once. A successful first attempt returns
       // its existing receipt, while an active block still refuses admission.
-      const receipt = await reserve().catch(() =>
-        provisional && redis.status === 'ready' ? reserve().catch(() => undefined) : undefined,
-      )
+      let receipt: [number, number] | undefined
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          receipt = await reserve()
+          break
+        } catch (error) {
+          if (isProgrammingError(error)) throw error
+          if (!provisional || redis.status !== 'ready') break
+        }
+      }
       if (!receipt) {
         // Even if both replies were lost, cancellation can still identify
         // the original shared debit alongside the insurance reservation.

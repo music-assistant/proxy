@@ -26,13 +26,6 @@ const UNCHARGED: BudgetReservation = { commit: () => 0, release: async () => {} 
  */
 export const DEFAULT_MISS_COST = 2
 
-/**
- * How far the sustained window may end before the burst block without being
- * blocked again. A block is set in whole seconds, so it can end up to a second
- * past the burst block; it is never more than that short of it once set.
- */
-const BLOCK_TOLERANCE_MS = 1000
-
 /** How many refused clients one worker remembers (BudgetService.rememberRefusal). */
 export const MAX_REMEMBERED_REFUSALS = 10_000
 
@@ -148,7 +141,7 @@ export class BudgetService {
         if (burstRefusal instanceof PendingLimit) throw new BudgetExhaustedException(1)
         // Over its points, the burst limiter reports the rest of its block.
         const waitMs = burstRefusal.msBeforeNext
-        await this.blockSustained(client.clientId, sustainedRefusal.msBeforeNext, waitMs)
+        await this.blockSustained(client.clientId, waitMs)
         // From the time the wait was measured, not from before the round trips:
         // the remembered refusal must not end before the Retry-After it sent.
         this.rememberRefusal(client.clientId, this.now() + waitMs)
@@ -233,22 +226,14 @@ export class BudgetService {
   }
 
   /**
-   * Blocks the sustained window until the burst block ends, unless it already
-   * ends then. Once blocked, the sustained window ends with the burst block (to
-   * the second it was rounded up to), so later refusals during the block skip
-   * the write; the tolerance absorbs that rounding.
-   * @param key - The client id.
-   * @param sustainedMs - When the sustained window ends, as its refusal reported.
-   * @param blockMs - When the burst block ends.
-   * @returns Nothing; a failed block only costs the truthfulness of later waits.
+   * Replace even a longer-lived counter to retire holds and close spare capacity.
+   * Each store preserves the later deadline when installing the block.
    */
-  private async blockSustained(key: string, sustainedMs: number, blockMs: number): Promise<void> {
-    if (sustainedMs >= blockMs - BLOCK_TOLERANCE_MS) {
-      return
-    }
+  private async blockSustained(key: string, blockMs: number): Promise<void> {
     try {
       await this.limiters.sustained.block(key, toRetryAfterSec(blockMs))
-    } catch {
+    } catch (error) {
+      if (isProgrammingError(error)) throw error
       this.logger.warn('Could not block the sustained budget window')
     }
   }

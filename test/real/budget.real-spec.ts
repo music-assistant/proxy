@@ -90,6 +90,29 @@ describe('budget against a real Valkey', (): void => {
     throw new Error('never refused')
   }
 
+  it('closes spare sustained capacity across workers for a shorter burst block', async () => {
+    const settings = { ...SETTINGS, blockSeconds: 10 }
+
+    const client = establishedClient()
+    const first = buildRedisBudgetLimiters(redis, settings)
+    const worker = new BudgetService(first, new MetricsService(), new ConfigService())
+    const peer = new BudgetService(
+      buildRedisBudgetLimiters(redis, settings),
+      new MetricsService(),
+      new ConfigService(),
+    )
+    await first.sustained.consume(client.clientId, 57)
+    await first.burst.consume(client.clientId, 300)
+    const hold = await worker.reserve(client, 2, 'spotify')
+    await expect(worker.reserve(client, 4, 'spotify')).rejects.toMatchObject({ retryAfterSec: 10 })
+    await hold.release()
+    const blocked = await first.sustained.get(client.clientId)
+    expect(blocked?.consumedPoints).toBe(61)
+    expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
+    expect(await redis.exists('bud:holds:' + first.sustained.getKey(client.clientId))).toBe(0)
+    await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(BudgetExhaustedException)
+  })
+
   it.each(['burst', 'sustained'] as const)(
     'only temporarily refuses misses when a %s hold could fund them',
     async (window) => {
