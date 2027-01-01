@@ -90,6 +90,191 @@ describe('budget against a real Valkey', (): void => {
     throw new Error('never refused')
   }
 
+  it.each([
+    [10, 57, 2, 4],
+    [30, 59, 0, 2],
+  ])(
+    'closes spare sustained capacity across workers for a %is burst block',
+    async (blockSeconds, used, pending, cost) => {
+      const settings = { ...SETTINGS, blockSeconds }
+
+      const client = establishedClient()
+      const first = buildRedisBudgetLimiters(redis, settings)
+      const worker = new BudgetService(first, new MetricsService(), new ConfigService())
+      const peer = new BudgetService(
+        buildRedisBudgetLimiters(redis, settings),
+        new MetricsService(),
+        new ConfigService(),
+      )
+      await first.sustained.consume(client.clientId, used)
+      await first.burst.consume(client.clientId, 300)
+      const hold = pending ? await worker.reserve(client, pending, 'spotify') : undefined
+      await expect(worker.reserve(client, cost, 'spotify')).rejects.toMatchObject({
+        retryAfterSec: blockSeconds,
+      })
+      await hold?.release()
+      const blocked = await first.sustained.get(client.clientId)
+      expect(blocked?.consumedPoints).toBe(61)
+      expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
+      expect(await redis.exists('bud:holds:' + first.sustained.getKey(client.clientId))).toBe(0)
+      await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(
+        BudgetExhaustedException,
+      )
+    },
+  )
+
+  it.each(['burst', 'sustained'] as const)(
+    'only temporarily refuses misses when a %s hold could fund them',
+    async (window) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      const other = new BudgetService(peer, new MetricsService(), new ConfigService())
+      await peer.sustained.consume(client.clientId, window === 'burst' ? 60 : 58)
+      await peer.burst.consume(client.clientId, window === 'burst' ? 298 : 300)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      await expect(other.reserve(client, 2, 'spotify')).rejects.toMatchObject({ retryAfterSec: 1 })
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({ retryAfterSec: 1 })
+      expect(other.refuses(client)).toBe(false)
+      await hold.release()
+      const next = await other.reserve(client, 2, 'spotify')
+      next.commit()
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({
+        retryAfterSec: expect.any(Number),
+      })
+      expect(other.refuses(client)).toBe(true)
+    },
+  )
+
+  it.each(['sustained', 'burst'] as const)(
+    'protects a replacement %s block, even at the same expiry',
+    async (window) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      if (window === 'burst')
+        await peer.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
+      const limiter = peer[window]
+      const key = limiter.getKey(client.clientId)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      const expiry = await redis.pexpiretime(key)
+      await limiter.block(client.clientId, 600)
+      await redis.pexpireat(key, expiry)
+      await hold.release()
+      expect(Number(await redis.get(key))).toBe(limiter.points + 1)
+      await expect(limiter.consume(client.clientId, 1)).rejects.toBeDefined()
+    },
+  )
+
+  it.each(['sustained', 'burst'] as const)(
+    'never refunds a new %s window after expiry',
+    async (window) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      if (window === 'burst')
+        await peer.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
+      const limiter = peer[window]
+      const key = limiter.getKey(client.clientId)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      await redis.pexpireat(key, 1)
+      await limiter.set(client.clientId, 2, 15)
+      const expiry = await redis.pexpiretime(key)
+      const another = await budget.reserve(client, 2, 'spotify')
+      await hold.release()
+      expect(await redis.get(key)).toBe('4')
+      await another.release()
+      expect(await redis.get(key)).toBe('2')
+      expect(await redis.pexpiretime(key)).toBe(expiry)
+    },
+  )
+
+  it.each([false, true])(
+    'reconciles failed commit removal (already executed=%s)',
+    async (executed) => {
+      const client = establishedClient()
+      const limits = buildRedisBudgetLimiters(redis, SETTINGS)
+      await limits.sustained.consume(client.clientId, 60)
+      await limits.burst.consume(client.clientId, 298)
+      const original = redis.hdel.bind(redis)
+      let attempts = 0
+      redis.hdel = (async (key: string, field: string) => {
+        attempts++
+        if (executed) await original(key, field)
+        throw new Error('lost reply')
+      }) as unknown as Redis['hdel']
+      const hold = await budget.reserve(client, 2, 'spotify')
+      hold.commit()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(attempts).toBe(1)
+      await expect(budget.charge(client, 2, 'spotify')).rejects.toMatchObject({
+        retryAfterSec: 600,
+      })
+      expect(budget.refuses(client)).toBe(true)
+    },
+  )
+
+  it('refunds sustained holds after an ordinary charge spills into burst', async () => {
+    const client = establishedClient()
+    const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+    const other = new BudgetService(peer, new MetricsService(), new ConfigService())
+    await peer.sustained.consume(client.clientId, 56)
+    const one = await budget.reserve(client, 2, 'spotify')
+    const two = await budget.reserve(client, 2, 'spotify')
+    await other.charge(client, 2, 'spotify')
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(60)
+    await Promise.all([one.release(), two.release()])
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(56)
+    expect((await peer.burst.get(client.clientId))?.consumedPoints).toBe(2)
+  })
+
+  it.each([
+    ['sustained', false],
+    ['burst', false],
+    ['sustained', true],
+    ['burst', true],
+  ] as const)(
+    'reconciles a lost %s receipt after Valkey executed the debit (second reply also lost=%s)',
+    async (window, loseRetry) => {
+      const client = establishedClient()
+      const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+      if (window === 'burst') await peer.sustained.consume(client.clientId, 60)
+      const counter = peer[window].getKey(client.clientId)
+      let lost = false
+      const original = redis.eval.bind(redis)
+      const wrapped = new Proxy(redis, {
+        get(target, prop): unknown {
+          if (prop !== 'eval') return Reflect.get(target, prop, target)
+          return async (script: string, count: number, ...args: string[]): Promise<unknown> => {
+            const result = await original(script, count, ...args)
+            if ((!lost || loseRetry) && args[0] === counter && args.length === 8) {
+              lost = true
+              throw new Error('Command timed out')
+            }
+            return result
+          }
+        },
+      })
+      const service = new BudgetService(
+        buildRedisBudgetLimiters(wrapped, SETTINGS),
+        new MetricsService(),
+        new ConfigService(),
+      )
+      const hold = await service.reserve(client, 2, 'spotify')
+      expect(lost).toBe(true)
+      await peer[window].consume(client.clientId, 4)
+      await hold.release()
+      expect(await redis.get(counter)).toBe('4')
+    },
+  )
+
+  it('refunds only the held points alongside other workers in the same window', async () => {
+    const client = establishedClient()
+    const peer = buildRedisBudgetLimiters(redis, SETTINGS)
+    const hold = await budget.reserve(client, 2, 'spotify')
+    expect(insurance).toBe(0)
+    await peer.sustained.consume(client.clientId, 4)
+    await hold.release()
+    expect((await peer.sustained.get(client.clientId))?.consumedPoints).toBe(4)
+  })
+
   it('spends the sustained window, then the burst window, then blocks', async (): Promise<void> => {
     const client = establishedClient()
 

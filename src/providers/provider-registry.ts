@@ -719,8 +719,8 @@ export const PROVIDERS: Record<ProviderKey, RegisteredProvider> = {
     credentials: [{ kind: 'minted-bearer', minter: 'spotify' }],
     // Catalog, search and public playlists. Everything under /v1/me, /v1/users,
     // /v1/browse, the player and the library is per-user, and the proxy's app
-    // token must never be aimed at it. A multi-get (`?ids=`) is passed through
-    // and cached whole.
+    // token must never be aimed at it. Multi-get is cached whole unless
+    // decomposition is explicitly enabled for a compatible catalog request.
     allowedPathPrefixes: ['/v1/albums', '/v1/artists', '/v1/tracks', '/v1/search'],
     allowedPathPatterns: [SPOTIFY_PLAYLIST_PATH],
   },

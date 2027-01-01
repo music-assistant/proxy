@@ -84,7 +84,7 @@ All application names below begin with `ma_proxy_`. The five route groups are `r
 | registrations_total | outcome | Counter per service decision. new means inserted, queued means newly enqueued, existing includes replays in either store, failed includes service validation. A queued key may already exist in Postgres. Drain never counts again. |
 | tokens_issued_total | mode | Counter at successful return. normal includes confirmed queued keys. fail_open denotes unconfirmed registration. |
 
-Durations use monotonic seconds. Classic buckets are 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 5, 6, 10 and 30. Each histogram adds +Inf, sum and count. The fully populated test yields **1,428 application samples per worker**. The original 368 include both unknown refusals. HTTP adds 120, provider telemetry 792, aggregates 114, cache timing 17, store errors 8, queues 2, auth 6 and active flights 1. Each provider starts with zero 429s. All eight store and operation pairs start at zero. Unobserved labelled histograms, other attempt outcomes and deferrals can be absent. Do not interpret missing targets as zero. The contractual days gauge triggers a promtool base-unit lint warning. The Node client also generates five naming warnings for its three active-count gauges and two event-loop utilization families. Prometheus accepts these samples.
+Durations use monotonic seconds. Classic buckets are 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 5, 6, 10 and 30. Each histogram adds +Inf, sum and count. The fully populated test yields **1,548 application samples per worker**. The original 368 include both unknown refusals. HTTP adds 120, provider telemetry 792, aggregates 114, cache timing 17, store errors 8, queues 2, auth 6 and active flights 1. Batching and background writes add 120. Each provider starts with zero 429s. All eight store and operation pairs start at zero. Unobserved labelled histograms, other attempt outcomes and deferrals can be absent. Do not interpret missing targets as zero. The contractual days gauge triggers a promtool base-unit lint warning. The Node client also generates five naming warnings for its three active-count gauges and two event-loop utilization families. Prometheus accepts these samples.
 
 The Node client adds platform-dependent process series outside that bound. Linux exposes `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds`, `nodejs_heap_size_used_bytes`, `nodejs_heap_size_total_bytes`, `nodejs_eventloop_lag_seconds` and `nodejs_gc_duration_seconds` (histogram by kind after GC). File descriptors and some memory readings require Linux procfs. Active resource types and heap spaces depend on runtime activity. Uptime is `time() - process_start_time_seconds`.
 
@@ -95,3 +95,20 @@ max by (queue) (ma_proxy_registration_queue_depth{job="ma-proxy"})
 ```
 
 See [monitoring setup and alert runbooks](../observability/README.md) for dashboard queries, smoke tests and rollback.
+
+## Batching
+
+All names below include the `ma_proxy_` prefix in the scrape. The provider loader groups distinct leaders. A pending cache read happens after a flight and is counted separately from a single-flight join.
+
+| Family | Labels | Meaning |
+| --- | --- | --- |
+| `spotify_batch_size` | kind | Histogram of dispatched IDs. Use _count for batches and _sum for items. |
+| `spotify_batch_wait_seconds` | kind | Histogram from opening a group until dispatch, including slot waits |
+| `spotify_batch_item_failures_total` | kind | Failed or missing slots, including nulls, transport slot timeouts and queued items dropped at shutdown |
+| `cache_pending_writes` | none | Scheduled, waiting and active jobs on this worker |
+| `cache_pending_bytes` | none | Reserved job payload and framing bytes |
+| `cache_pipeline_size` | none | Histogram of writes submitted per pipeline |
+| `cache_pipeline_duration_seconds` | none | Histogram of elapsed pipeline time |
+| `cache_writer_events_total` | event | reuse, skipped, saturated, conflict or drain_timeout |
+
+Kinds are artists, albums and tracks. Compare batch counts with upstream attempts, which include retries. A local cool-down refusal before dispatch increments the refusal counter without recording a batch or provider failure. A failed provider response counts once for the batch in upstream error or authentication metrics. Item failures count affected slots individually. A conflict means another writer changed the observed entry. Check `store_errors_total{store="cache",operation="write"}` for storage failures. A successful early response alone does not establish that a write was acknowledged.

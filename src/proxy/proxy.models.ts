@@ -1,4 +1,6 @@
 export interface CachedEntry {
+  /** Unique per write. Absent on pre-generation entries. */
+  generation?: string
   status: number
   headers: Record<string, string>
   body: Buffer

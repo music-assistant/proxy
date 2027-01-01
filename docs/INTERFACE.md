@@ -369,6 +369,16 @@ A request served from the cache never fails because the provider is down: see `S
 
 ## Cache headers
 
+### Optional Spotify catalog behavior
+
+For Spotify artist, album and track GETs, a worker may combine compatible requests to the provider. An enabled collection request with a single `ids` parameter uses the same item entries as individual requests. If the worker lacks capacity for all distinct IDs, it uses the whole collection cache instead. Batchable IDs are 22 base-62 characters that decode to an unsigned 128-bit value. The limits are 50 artists, 20 albums or 50 tracks. Albums and tracks accept one optional two-letter market. Other shapes retain ordinary proxy behavior. The array preserves order, duplicates and nulls. A missing bulk slot yields a generic 404 for a single caller and is never negative-cached. A failed batch does not turn into missing items.
+
+One incoming collection pays at most one ordinary catalog charge (two base points before the ramp) even when several of its IDs miss. Hits, pending reads and joins are free. Independent single requests pay separately when they lead distinct misses.
+
+A response delivered before the cache write is confirmed, including one reused from a worker's pending writes, carries `X-Cache: MISS` and `Cache-Control: no-store`. A subsequent confirmed hit has the usual freshness headers. For composed results STALE takes precedence over MISS, then HIT. Any stale or unconfirmed component makes the response no-store. Otherwise the shortest remaining item lifetime bounds reuse. A provider 429 takes precedence over other item errors, followed by the first failed item in request order. The proxy never substitutes partial success for a failed lookup.
+
+### Response headers
+
 | Header | Value |
 | --- | --- |
 | `X-Cache` | `HIT`: from the cache. `MISS`: fetched now, or a `429` answered without a fetch while the provider cools down (also for a `Range` request). `STALE`: past its freshness, served because the provider failed, rate-limited, or this client's budget is exhausted; served at most the row's stale window past the end of its freshness (7 days by default, 1 hour for search and playlist rows), so its `Age` can reach the TTL plus that window. `BYPASS`: a `Range` request, never cached. |

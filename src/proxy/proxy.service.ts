@@ -1,7 +1,10 @@
+import { CacheWriter } from '../redis/cache-writer.js'
+import { SpotifyBatch, SpotifyBatchFull, SpotifyCoolingDown } from './spotify-batch.js'
+import { catalogQuery, assembleCatalog, type CatalogQuery } from './spotify-catalog.js'
 import { BadGatewayException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import type { ProxyClient } from '../auth/auth.types.js'
 import { BudgetExhaustedException } from '../budget/budget-exhausted.exception.js'
-import { BudgetService } from '../budget/budget.service.js'
+import { BudgetService, type BudgetReservation } from '../budget/budget.service.js'
 import { FleetCapService, type FleetTicket, UNCAPPED_TICKET } from '../budget/fleet-cap.js'
 import type { MinterKey } from '../credentials/credential.types.js'
 import { MinterRegistry } from '../minting/minter.registry.js'
@@ -227,6 +230,10 @@ export interface InternalRequest {
 
 /** How a miss this request leads is paid for. */
 interface Payment {
+  /** Shared only among the leaders of one incoming Spotify multi-get. */
+  reserveOnce?: () => Promise<BudgetReservation>
+  /** Account for a fallback before holding it across an upstream wait. */
+  retainStale?: (bytes: number) => boolean
   /** Already paid for by an upstream call made on this request's behalf. */
   prepaid?: boolean
   /** Told once this request's charge has gone through, with the points charged. */
@@ -268,6 +275,9 @@ interface PacedMiss extends PaceOutcome {
  * un-redacted path can reach the cache key, an upstream URL or a log line.
  */
 interface GuardedRequest {
+  batchTransport?: boolean
+  catalog?: CatalogQuery
+  reserveAtDispatch?: () => Promise<() => void>
   provider: string
   client: ProxyClient
   method: 'GET' | 'HEAD'
@@ -317,6 +327,8 @@ export class ProxyService {
     private readonly fleetCap: FleetCapService,
     private readonly pacer: UpstreamPacer,
     private readonly coolDown: CoolDownService,
+    private readonly writer: CacheWriter,
+    private readonly spotify: SpotifyBatch,
   ) {
     this.metrics.registerProxyGauges(
       () => this.singleFlight.inFlightCount(),
@@ -466,7 +478,137 @@ export class ProxyService {
     if (keyedTtlSec !== undefined && snapshots !== undefined) {
       return this.servePlaylistPage(resolved, request, negotiation, snapshots, keyedTtlSec)
     }
+    if (request.provider === 'spotify' && request.method === 'GET') {
+      const catalog = catalogQuery(normPath, query)
+      if (
+        catalog?.bulk &&
+        this.config.get('SPOTIFY_MULTI_GET') === 'true' &&
+        this.enabled('SPOTIFY_BATCH_KINDS', catalog)
+      ) {
+        return this.serveCatalog(resolved, request, negotiation, catalog)
+      }
+      if (catalog && !catalog.bulk) request.catalog = catalog
+    }
     return this.serveCached(resolved, request, negotiation)
+  }
+
+  private enabled(setting: string, catalog: CatalogQuery): boolean {
+    return (this.config.get<string>(setting) ?? '').split(',').includes(catalog.kind)
+  }
+
+  // Reserve both retained singles and the contiguous assembled response.
+  private catalogBytes = 0
+
+  private async serveCatalog(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+    negotiation: Negotiation,
+    catalog: CatalogQuery,
+  ): Promise<ProxyResult> {
+    let charge: Promise<BudgetReservation> | undefined
+    const reserveOnce = (): Promise<BudgetReservation> =>
+      (charge ??= this.budget.reserve(request.client, request.policy.missCost, request.provider))
+    const ids = [...new Set(catalog.ids)]
+    // Fall back as one request, before any per-item work, even under contention.
+    const limit = Math.min(this.maxFetchBytes(), 10 * 1024 * 1024)
+    const reservation = 2 * limit
+    if (this.catalogBytes + reservation > 128 * 1024 * 1024 || !this.spotify.reserve(ids.length))
+      return this.serveCached(resolved, request, negotiation)
+    this.catalogBytes += reservation
+    try {
+      let retained = 0
+      let oversized = false
+      // One error replaces assembly. Keep only the highest priority response,
+      // breaking ties by request order, within the output reservation.
+      let failure: { index: number; result: ProxyResult } | undefined
+      const settled = await Promise.allSettled(
+        ids.map(async (id, index) => {
+          const normPath = 'v1/' + catalog.kind + '/' + id
+          const item: GuardedRequest = {
+            ...request,
+            normPath,
+            safePath: this.safePath(normPath, []),
+            query: catalog.query,
+            catalog: { ...catalog, ids: [id] },
+            policy: resolvePolicy(resolved.policies, normPath, catalog.query),
+          }
+          let held = 0
+          let staleOverflow = false
+          // Replace a stale reservation with the final body in one step.
+          const retain = (bytes: number): boolean => {
+            retained -= held
+            held = 0
+            if (retained + bytes > limit) return false
+            retained += bytes
+            held = bytes
+            return true
+          }
+          let result: ProxyResult
+          try {
+            result = await this.serveCached(resolved, item, negotiation, {
+              reserveOnce,
+              retainStale: (bytes): boolean => {
+                staleOverflow = !retain(bytes)
+                return !staleOverflow
+              },
+            })
+          } finally {
+            retain(0)
+          }
+          if (staleOverflow || (result.status === 200 && !retain(result.body.length))) {
+            oversized = true
+            return { result: this.proxyOwnedFailure(), at: this.nowSec() }
+          }
+          if (result.status === 404 || result.status === 410) {
+            result = { ...result, body: Buffer.alloc(0) }
+          } else if (result.status !== 200) {
+            const priority = result.status === 429
+            if (
+              !failure ||
+              (priority && failure.result.status !== 429) ||
+              (priority === (failure.result.status === 429) && index < failure.index)
+            )
+              failure = { index, result }
+            result = this.proxyOwnedFailure()
+          }
+          return { result, at: this.nowSec() }
+        }),
+      )
+      const answers = settled.map((answer) => {
+        if (answer.status === 'rejected') throw answer.reason
+        return answer.value
+      })
+      if (failure) return failure.result.status >= 400 ? failure.result : this.proxyOwnedFailure()
+      if (oversized) return this.proxyOwnedFailure()
+      const now = this.nowSec()
+      const byId = new Map(
+        ids.map((id, i) => {
+          const { result, at } = answers[i]
+          return [id, { ...result, ageSec: result.ageSec + Math.max(0, now - at) }]
+        }),
+      )
+      return assembleCatalog(catalog, byId, limit) ?? this.proxyOwnedFailure()
+    } finally {
+      this.spotify.release(ids.length)
+      this.catalogBytes -= reservation
+      await charge?.then(
+        (hold) => hold.release(),
+        () => undefined,
+      )
+    }
+  }
+
+  private pending(key: string): ProxyResult | undefined {
+    const entry = this.writer.peekFresh(key)
+    if (!entry) return
+    this.metrics.writerEvent('reuse')
+    return {
+      status: entry.status,
+      headers: { ...entry.headers },
+      body: entry.body,
+      cache: 'MISS',
+      ageSec: 0,
+    }
   }
 
   /**
@@ -674,7 +816,11 @@ export class ProxyService {
       variant: negotiation.variant,
     })
 
-    const cached = await this.redis.get(key)
+    const pending = request.catalog ? this.pending(key) : undefined
+    if (pending) return pending
+    const cached = await this.redis.get(key, request.catalog?.bulk)
+    const published = request.catalog ? this.pending(key) : undefined
+    if (published) return published
     if (cached !== null && cached.freshUntil > this.nowSec() && payment.refresh !== true) {
       this.metrics.cacheHit(request.provider)
       this.logger.debug(
@@ -686,6 +832,8 @@ export class ProxyService {
     // row's stale window, so whatever is still here is a stale fallback. The
     // request goes on as a miss and keeps it, to answer with if the upstream
     // fails or the caller cannot pay. A refresh keeps a fresh entry the same way.
+    if (cached && payment.retainStale && !payment.retainStale(cached.body.length))
+      return this.proxyOwnedFailure()
     const stale = cached ?? undefined
     if (payment.cacheOnly === true) {
       return stale !== undefined
@@ -788,7 +936,7 @@ export class ProxyService {
           const chargeable = payment.prepaid !== true && payment.unreachable?.() !== true
           // A client known to be over its budget takes no fleet point and no
           // upstream slot.
-          if (chargeable) {
+          if (chargeable && !payment.reserveOnce) {
             this.budget.assertNotRefused(request.client, request.provider)
           }
           // The fleet point and the upstream slot are taken before the charge,
@@ -823,27 +971,43 @@ export class ProxyService {
               ? this.serveStale(stale, request, 'cool-down')
               : this.coolDownRefusal(request)
           }
-          if (chargeable) {
-            let points: number
-            try {
-              points = await this.budget.charge(
+          const deferred = request.catalog && this.enabled('SPOTIFY_BATCH_KINDS', request.catalog)
+          let paid = false
+          let hold: BudgetReservation | undefined
+          if (deferred)
+            request.reserveAtDispatch = async (): Promise<() => void> => {
+              // A token can appear or expire while this leader waits for a slot.
+              // Never admit an unfunded ID on the strength of the earlier snapshot.
+              if (payment.unreachable?.()) throw new NoUpstreamTokenError('spotify')
+              if (!payment.prepaid)
+                hold = await (payment.reserveOnce?.() ??
+                  this.budget.reserve(request.client, request.policy.missCost, request.provider))
+              return (): void => {
+                if (!hold) return
+                paid = true
+                const points = hold.commit()
+                payment.onPaid?.(points)
+              }
+            }
+          let hit = false
+          try {
+            if (!deferred && chargeable) {
+              const points = await this.budget.charge(
                 request.client,
                 request.policy.missCost,
                 request.provider,
               )
-            } catch (error) {
-              await Promise.all([paced?.release(), ticket.release()])
-              throw error
+              paid = true
+              payment.onPaid?.(points)
             }
-            payment.onPaid?.(points)
+            const result = await load()
+            hit = result.cache === 'HIT'
+            return result
+          } finally {
+            if (!payment.reserveOnce && !paid) await hold?.release()
+            if (hit || (chargeable && !paid))
+              await Promise.all([paced?.release(), ticket.release()])
           }
-          const result = await load()
-          if (result.cache === 'HIT') {
-            // Another worker stored the entry during the charge: nothing was
-            // fetched, so the slot and the fleet point go back.
-            await Promise.all([paced?.release(), ticket.release()])
-          }
-          return result
         },
         (): void => {
           endWait = this.metrics.beginWait(request.provider)
@@ -1101,10 +1265,12 @@ export class ProxyService {
       return recheckHit
     }
 
-    let fetched: { raw: UpstreamResponse; upstreamUrl: UpstreamUrl }
+    let fetched: { raw: UpstreamResponse; upstreamUrl: UpstreamUrl; batched?: boolean }
     try {
-      fetched = await this.fetchMiss(resolved, request, holds)
+      fetched = await this.fetchCatalogOrMiss(resolved, request, holds)
     } catch (error) {
+      if (error instanceof SpotifyCoolingDown)
+        return stale ? this.serveStale(stale, request, 'cool-down') : this.coolDownRefusal(request)
       if (error instanceof NoUpstreamTokenError) {
         // No valid minted token: answered exactly like a refused token below,
         // same status, body and headers, so a client cannot tell a worker
@@ -1156,11 +1322,7 @@ export class ProxyService {
       // client whether our key is missing, valid, revoked or throttled. Answer
       // with a proxy-owned failure instead, and never cache it: the credential
       // state can change at any time.
-      this.metrics.upstreamAuthFailure(request.provider)
-      this.logger.error(
-        `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${raw.status}; ` +
-          'check the configured credential',
-      )
+      if (!fetched.batched) this.recordAuthFailure(request, raw.status)
       // The stale entry was fetched with a working key and says nothing about
       // the key's state now, so it is as safe to serve as the 502.
       return stale !== undefined
@@ -1197,6 +1359,13 @@ export class ProxyService {
     // entries, they just share an identical redacted `canon` in Redis.
     const safeCanon = this.secrets.redact(canon)
     let storedTtl = 0
+    let pendingWrite = false
+    const enqueue =
+      request.catalog && this.enabled('ASYNC_CACHE_KINDS', request.catalog)
+        ? (entry: CachedEntry, window: number): void => {
+            pendingWrite = this.writer.tryAdmit(key, entry, window, stale)
+          }
+        : undefined
 
     // 2xx only. Redirects are followed, so a 3xx that reaches this point is one
     // fetch could not follow (no Location, a 300, a 304), and it would be replayed
@@ -1231,6 +1400,7 @@ export class ProxyService {
           upstreamUrl.safeUrl,
           ttl,
           noData ? 0 : staleWindowOf(policy),
+          enqueue,
         )
         // Only an entry that was written advertises a max-age; a failed write
         // answers no-store and, below, drops the fallback it superseded.
@@ -1245,7 +1415,8 @@ export class ProxyService {
       // directive decides only whether this is stored - it is dropped from what
       // is returned and from what is stored either way - so reading it here
       // gives back nothing about the credential.
-      const ttl = this.errorTtl(resolved, policy, raw.headers, nowSec)
+      // A null bulk slot is never evidence for the negative cache.
+      const ttl = fetched.batched ? 0 : this.errorTtl(resolved, policy, raw.headers, nowSec)
       // `tooLarge` guards this branch for the same reason it guards the one
       // above, and it was missing here: an upstream 404 with a 40 MB body (an
       // archive.org error page, an Apple HTML 404) was written to Redis in
@@ -1262,6 +1433,8 @@ export class ProxyService {
           nowSec,
           upstreamUrl.safeUrl,
           ttl,
+          0,
+          enqueue,
         )
         if (stored) {
           storedTtl = ttl
@@ -1272,7 +1445,7 @@ export class ProxyService {
       status >= 500 ||
       ((status === 401 || status === 403) && resolved.coolDownOnFailure === true)
     ) {
-      this.metrics.upstreamError(request.provider)
+      if (!fetched.batched) this.metrics.upstreamError(request.provider)
       let resting: Promise<void> | undefined
       if (status === 429 || this.restsOnFailure(resolved, request)) {
         // From the raw response: the sanitizer may already have dropped it.
@@ -1280,7 +1453,7 @@ export class ProxyService {
         // redirect target (any host the upstream pointed us at) says nothing
         // about the provider, and would otherwise let that host pin the
         // provider's expired entries to STALE.
-        if (raw.crossOrigin !== true) {
+        if (!fetched.batched && raw.crossOrigin !== true) {
           resting = this.noteRetryAfter(resolved, raw.headers['retry-after'], status)
         }
       }
@@ -1310,7 +1483,7 @@ export class ProxyService {
     // on the next upstream failure, reviving an answer the upstream has since
     // replaced. A HEAD says nothing about the body, so it leaves the entry.
     const superseding = (status >= 200 && status <= 299) || status === 404 || status === 410
-    if (stale !== undefined && storable && superseding && storedTtl === 0) {
+    if (stale !== undefined && storable && superseding && storedTtl === 0 && !pendingWrite) {
       // Only the entry this request read: another worker may have stored a
       // fresh answer since.
       await this.redis.deleteIfUnchanged(key, stale)
@@ -1320,7 +1493,7 @@ export class ProxyService {
     this.logger.debug(
       `MISS   ${request.provider} ${request.method} ${request.safePath} <- ${status} ` +
         `${upstreamResponse.body.length}b ` +
-        `${this.storeOutcome(storedTtl, storable, upstreamResponse.tooLarge)}`,
+        `${pendingWrite ? 'pending' : this.storeOutcome(storedTtl, storable, upstreamResponse.tooLarge)}`,
     )
 
     return {
@@ -1331,6 +1504,93 @@ export class ProxyService {
       ageSec: 0,
       ...(storedTtl > 0 ? { maxAgeSec: storedTtl } : {}),
     }
+  }
+
+  private recordAuthFailure(request: GuardedRequest, status: number): void {
+    this.metrics.upstreamAuthFailure(request.provider)
+    this.logger.error(
+      `AUTH   ${request.provider} ${request.method} ${request.safePath} <- upstream ${status}; ` +
+        'check the configured credential',
+    )
+  }
+
+  /** Only leaders enter this path, after the second cache read. */
+  private async fetchCatalogOrMiss(
+    resolved: ResolvedProvider,
+    request: GuardedRequest,
+    holds: Array<() => void>,
+  ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl; batched?: boolean }> {
+    const catalog = request.catalog
+    if (catalog && this.enabled('SPOTIFY_BATCH_KINDS', catalog)) {
+      const group = JSON.stringify([
+        catalog.kind,
+        catalog.query,
+        request.headers.accept,
+        request.headers['accept-language'],
+      ])
+      try {
+        const raw = await this.spotify.load(
+          group,
+          catalog.kind,
+          catalog.ids[0],
+          async (ids, waitSeconds, commit): Promise<UpstreamResponse> => {
+            const params = new URLSearchParams(catalog.query)
+            params.set('ids', ids.join(','))
+            const normPath = 'v1/' + catalog.kind
+            const batch = {
+              ...request,
+              batchTransport: true,
+              normPath,
+              query: params.toString(),
+              safePath: this.safePath(normPath, []),
+            }
+            if (this.coolingDown('spotify')) throw new SpotifyCoolingDown()
+            const { raw: envelope } = await this.fetchMiss(resolved, batch, holds, () => {
+              commit()
+              this.metrics.spotifyBatch(catalog.kind, ids.length, waitSeconds)
+            })
+            if (this.isCredentialStateOracle(resolved, envelope.status))
+              this.recordAuthFailure(batch, envelope.status)
+            if (envelope.status === 429 || envelope.status >= 500)
+              this.metrics.upstreamError(request.provider)
+            if (envelope.status === 429 && !envelope.crossOrigin)
+              await this.noteRetryAfter(resolved, envelope.headers['retry-after'], 429)
+            const safe = this.sanitizeUpstreamResponse(resolved, 'spotify', envelope)
+            return {
+              ...safe,
+              headers: this.redactHeaderValues(resolved, filterStoredResponseHeaders(safe.headers)),
+            }
+          },
+          catalog.bulk,
+          async (): Promise<void | (() => void)> => {
+            if (this.coolingDown('spotify')) throw new SpotifyCoolingDown()
+            return request.reserveAtDispatch?.()
+          },
+        )
+        // A missing slot is a null in a collection and a generic 404 for a
+        // single. Never persist it or amplify the batch into N confirmations.
+        const response =
+          raw.status === 204
+            ? { ...raw, status: 404, headers: { 'cache-control': 'no-store' } }
+            : raw
+        return {
+          raw: response,
+          upstreamUrl: this.buildUpstreamUrl(resolved, request),
+          batched: true,
+        }
+      } catch (error) {
+        if (!(error instanceof SpotifyBatchFull)) throw error
+        // An incoming bulk request paid once. Never turn saturation into
+        // dozens of individually unbudgeted HTTP requests.
+        if (catalog.bulk) throw new BadGatewayException()
+        if (this.coolingDown('spotify')) throw new SpotifyCoolingDown()
+        const commit = await request.reserveAtDispatch?.()
+        this.spotify.assertActive()
+        if (this.coolingDown('spotify')) throw new SpotifyCoolingDown()
+        return this.fetchMiss(resolved, request, holds, commit)
+      }
+    }
+    return this.fetchMiss(resolved, request, holds)
   }
 
   /**
@@ -1345,6 +1605,7 @@ export class ProxyService {
     resolved: ResolvedProvider,
     request: GuardedRequest,
     holds: Array<() => void>,
+    onAttempt?: () => void,
   ): Promise<{ raw: UpstreamResponse; upstreamUrl: UpstreamUrl }> {
     const upstreamUrl = this.buildUpstreamUrl(resolved, request)
     this.logger.debug(
@@ -1358,7 +1619,7 @@ export class ProxyService {
     if (minter !== undefined && sent !== undefined) {
       holds.push(runtimeSecretValues.hold(sent, minter))
     }
-    let raw = await this.fetchUpstream(resolved, request, upstreamUrl)
+    let raw = await this.fetchUpstream(resolved, request, upstreamUrl, onAttempt)
 
     // A 401 on a minted app token may only mean that token went stale before its
     // stated expiry. Retry once, and only with a token this request has not
@@ -1541,6 +1802,7 @@ export class ProxyService {
     upstreamUrl: string,
     ttl: number,
     staleWindowSec = 0,
+    enqueue?: (entry: CachedEntry, window: number) => void,
   ): Promise<boolean> {
     // Last line of defence before anything is persisted. Both audit fields have
     // already been redacted; if a configured secret survived that, skip the
@@ -1562,6 +1824,10 @@ export class ProxyService {
       upstreamUrl,
       canon,
     }
+    if (enqueue) {
+      enqueue(entry, staleWindowSec)
+      return false
+    }
     return this.redis.set(key, entry, ttl, staleWindowSec)
   }
 
@@ -1577,6 +1843,7 @@ export class ProxyService {
     resolved: ResolvedProvider,
     request: GuardedRequest,
     precomputedUrl?: UpstreamUrl,
+    onAttempt?: () => void,
   ): Promise<UpstreamResponse> {
     const { url, safeUrl } = precomputedUrl ?? this.buildUpstreamUrl(resolved, request)
 
@@ -1587,6 +1854,9 @@ export class ProxyService {
       injectHeaders,
     })
 
+    // Credentials and headers are now resolved. Only the first attempt
+    // commits provisional points, never the optional token refresh retry.
+    onAttempt?.()
     try {
       return await this.upstream.fetch({
         provider: request.provider,
@@ -1597,7 +1867,9 @@ export class ProxyService {
         credentialHeaders: injectHeaders.map((injected) => injected.name),
         timeoutMs: this.timeoutMs(),
         maxBytes: this.maxBytes(),
-        maxFetchBytes: this.maxFetchBytes(),
+        maxFetchBytes: request.batchTransport
+          ? Math.min(this.maxFetchBytes(), 10 * 1024 * 1024)
+          : this.maxFetchBytes(),
         maxDownloadingBytes: this.maxDownloadingBytes(),
         // Each redirect is another upstream request, which the one slot a paced
         // provider's miss holds, or its one fleet point, does not cover.
@@ -1702,7 +1974,11 @@ export class ProxyService {
    * @returns The HIT, or undefined when the entry is still missing or stale.
    */
   private async recheckHit(request: GuardedRequest, key: string): Promise<ProxyResult | undefined> {
-    const cached = await this.redis.get(key)
+    const cached = await this.redis.get(key, request.catalog?.bulk)
+    if (request.catalog) {
+      const pending = this.pending(key)
+      if (pending) return pending
+    }
     if (cached === null || cached.freshUntil <= this.nowSec()) {
       return undefined
     }

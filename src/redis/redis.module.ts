@@ -1,3 +1,4 @@
+import { CacheWriter } from './cache-writer.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { Global, Inject, Logger, Module, OnApplicationShutdown } from '@nestjs/common'
 import { ConfigModule, ConfigService } from '@nestjs/config'
@@ -144,15 +145,17 @@ export function observeStateCommands(client: Redis, metrics: MetricsService): vo
       },
     },
     RedisCacheService,
+    CacheWriter,
     StateRedisService,
   ],
-  exports: [REDIS_CLIENT, STATE_REDIS_CLIENT, RedisCacheService, StateRedisService],
+  exports: [CacheWriter, REDIS_CLIENT, STATE_REDIS_CLIENT, RedisCacheService, StateRedisService],
 })
 /** Global module providing the cache and state ioredis clients. */
 export class RedisModule implements OnApplicationShutdown {
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(STATE_REDIS_CLIENT) private readonly stateRedis: Redis,
+    private readonly writer: CacheWriter,
   ) {}
 
   /**
@@ -161,6 +164,7 @@ export class RedisModule implements OnApplicationShutdown {
    * server has drained (HttpDrainService), so no request finds them closed.
    */
   async onApplicationShutdown(): Promise<void> {
+    await this.writer.sealAndDrain()
     await Promise.all([closeClient(this.redis), closeClient(this.stateRedis)])
   }
 }

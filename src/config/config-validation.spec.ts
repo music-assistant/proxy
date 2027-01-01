@@ -289,3 +289,14 @@ describe('validate', (): void => {
     expect(message).not.toContain('not-a-redis-url')
   })
 })
+
+it.each([
+  { SPOTIFY_BATCH_WINDOW_MS: '51' },
+  { ASYNC_CACHE_MAX_BYTES: '0' },
+  { ASYNC_CACHE_PIPELINES: '17' },
+  { SPOTIFY_MULTI_GET: 'true' },
+  { SPOTIFY_BATCH_KINDS: 'artists,search' },
+  { ASYNC_CACHE_KINDS: 'all' },
+])('rejects invalid batching controls %j', (settings) => {
+  expect(() => validate({ ...VALID_CONFIG, ...settings })).toThrow()
+})

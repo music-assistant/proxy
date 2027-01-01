@@ -52,6 +52,67 @@ export type AggregatePieceResult = 'hit' | 'miss' | 'stale' | 'deferred'
 @Injectable()
 export class MetricsService {
   private readonly registry = new Registry()
+  private readonly pendingJobs = new Gauge({
+    name: 'ma_proxy_cache_pending_writes',
+    help: 'Admitted writes including active pipelines',
+    registers: [this.registry],
+  })
+  private readonly pendingBytes = new Gauge({
+    name: 'ma_proxy_cache_pending_bytes',
+    help: 'Reserved bytes for pending writes',
+    registers: [this.registry],
+  })
+  private readonly pipelineSize = new Histogram({
+    name: 'ma_proxy_cache_pipeline_size',
+    help: 'Writes per Valkey pipeline',
+    buckets: [1, 2, 4, 8, 16, 32],
+    registers: [this.registry],
+  })
+  private readonly pipelineDuration = this.duration(
+    'cache_pipeline_duration',
+    'Valkey pipeline duration in seconds',
+  )
+  private readonly writerEvents = this.counter(
+    'cache_writer_events',
+    'Async population outcomes and pending reads',
+    'event',
+  )
+  private readonly batchSize = new Histogram({
+    name: 'ma_proxy_spotify_batch_size',
+    help: 'Resources per dispatched Spotify batch',
+    labelNames: ['kind'] as const,
+    buckets: [1, 2, 4, 8, 16, 20, 32, 50],
+    registers: [this.registry],
+  })
+  private readonly batchWait = this.duration(
+    'spotify_batch_wait',
+    'Queue time to dispatch in seconds',
+    'kind',
+  )
+  private readonly failedItems = this.counter(
+    'spotify_batch_item_failures',
+    'Failed or missing items in Spotify batches',
+    'kind',
+  )
+
+  writerPending(jobs: number, bytes: number): void {
+    this.pendingJobs.set(jobs)
+    this.pendingBytes.set(bytes)
+  }
+  writerPipeline(size: number, seconds: number): void {
+    this.pipelineSize.observe(size)
+    this.pipelineDuration.observe(seconds)
+  }
+  writerEvent(event: 'saturated' | 'skipped' | 'conflict' | 'drain_timeout' | 'reuse'): void {
+    this.writerEvents.inc({ event })
+  }
+  spotifyBatch(kind: string, size: number, waitSeconds: number): void {
+    this.batchSize.observe({ kind }, size)
+    this.batchWait.observe({ kind }, waitSeconds)
+  }
+  spotifyBatchFailures(kind: string, count: number): void {
+    this.failedItems.inc({ kind }, count)
+  }
   private duration<L extends string>(name: string, help: string, ...labelNames: L[]): Histogram<L> {
     return new Histogram<L>({
       name: 'ma_proxy_' + name + '_seconds',

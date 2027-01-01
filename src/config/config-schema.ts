@@ -337,6 +337,35 @@ export class EnvironmentVariables {
   @IsNumberString()
   MAX_CACHEABLE_BYTES?: string
 
+  @WhenSet('SPOTIFY_BATCH_KINDS')
+  @Matches(/^(artists|albums|tracks)(,(artists|albums|tracks)){0,2}$/)
+  SPOTIFY_BATCH_KINDS?: string
+
+  @WhenSet('ASYNC_CACHE_KINDS')
+  @Matches(/^(artists|albums|tracks)(,(artists|albums|tracks)){0,2}$/)
+  ASYNC_CACHE_KINDS?: string
+
+  @IsIn(['true', 'false'])
+  SPOTIFY_MULTI_GET = 'false'
+
+  @Matches(POSITIVE_INTEGER)
+  SPOTIFY_BATCH_WINDOW_MS = '5'
+
+  @Matches(POSITIVE_INTEGER)
+  SPOTIFY_BATCH_MAX_IDS = '512'
+
+  @Matches(POSITIVE_INTEGER)
+  SPOTIFY_BATCH_CONCURRENCY = '4'
+
+  @Matches(POSITIVE_INTEGER)
+  ASYNC_CACHE_MAX_JOBS = '256'
+
+  @Matches(POSITIVE_INTEGER)
+  ASYNC_CACHE_MAX_BYTES = '16777216'
+
+  @Matches(POSITIVE_INTEGER)
+  ASYNC_CACHE_PIPELINES = '2'
+
   // Hard cap on bytes downloaded per upstream response (fetch aborts beyond it)
   @IsOptional()
   @IsNumberString()

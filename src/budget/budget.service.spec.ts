@@ -78,6 +78,113 @@ describe('BudgetService', (): void => {
   }
 
   it.each([
+    [10, 57, 2, 4],
+    [30, 59, 0, 2],
+  ])(
+    'closes spare sustained capacity across workers for a %is burst block',
+    async (blockSeconds, used, pending, cost) => {
+      const settings = { ...SETTINGS, blockSeconds }
+      const shared = buildMemoryBudgetLimiters(settings)
+      const client = clientAged('short', 30 * DAY)
+      const first = shared
+      const worker = new BudgetService(first, new MetricsService(), new ConfigService())
+      const peer = new BudgetService(shared, new MetricsService(), new ConfigService())
+      await first.sustained.consume(client.clientId, used)
+      await first.burst.consume(client.clientId, 300)
+      const hold = pending ? await worker.reserve(client, pending, 'spotify') : undefined
+      await expect(worker.reserve(client, cost, 'spotify')).rejects.toMatchObject({
+        retryAfterSec: blockSeconds,
+      })
+      await hold?.release()
+      const blocked = await first.sustained.get(client.clientId)
+      expect(blocked?.consumedPoints).toBe(61)
+      expect(blocked?.msBeforeNext).toBeGreaterThan(55000)
+
+      await expect(peer.charge(client, 1, 'lrclib')).rejects.toBeInstanceOf(
+        BudgetExhaustedException,
+      )
+    },
+  )
+
+  it.each(['burst', 'sustained'] as const)(
+    'only temporarily refuses misses when a %s hold could fund them',
+    async (window) => {
+      const client = clientAged('pending', 30 * DAY)
+      const peer = limiters
+      const other = budget
+      await peer.sustained.consume(client.clientId, window === 'burst' ? 60 : 58)
+      await peer.burst.consume(client.clientId, window === 'burst' ? 298 : 300)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      await expect(other.reserve(client, 2, 'spotify')).rejects.toMatchObject({ retryAfterSec: 1 })
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({ retryAfterSec: 1 })
+      expect(other.refuses(client)).toBe(false)
+      await hold.release()
+      const next = await other.reserve(client, 2, 'spotify')
+      next.commit()
+      await expect(other.charge(client, 2, 'lrclib')).rejects.toMatchObject({
+        retryAfterSec: expect.any(Number),
+      })
+      expect(other.refuses(client)).toBe(true)
+    },
+  )
+
+  it.each([false, true])(
+    'skips an unaffordable sustained debit in an empty memory window (expired=%s)',
+    async (expired) => {
+      const small = buildMemoryBudgetLimiters({ ...SETTINGS, pointsPerMinute: 1 })
+      const service = new BudgetService(small, metrics, NO_CONFIG)
+      service.now = (): number => NOW_MS
+      const client = clientAged('small', 30 * DAY)
+      if (expired) {
+        await small.sustained.set(client.clientId, 1, 0.001)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      const hold = await service.reserve(client, 2, 'spotify')
+      expect((await small.burst.get(client.clientId))?.consumedPoints).toBe(2)
+      await hold.release()
+      expect((await small.burst.get(client.clientId))?.consumedPoints).toBe(0)
+      expect(await small.sustained.get(client.clientId)).toBeNull()
+    },
+  )
+
+  it('returns provisional burst and sustained debits once without recording a charge', async () => {
+    const client = clientAged('held', 30 * DAY)
+    await limiters.sustained.consume(client.clientId, SETTINGS.pointsPerMinute)
+    const hold = await budget.reserve(client, 2, 'spotify')
+    expect((await limiters.burst.get(client.clientId))?.consumedPoints).toBe(2)
+    await Promise.all([hold.release(), hold.release()])
+    expect((await limiters.burst.get(client.clientId))?.consumedPoints).toBe(0)
+    expect((await limiters.sustained.get(client.clientId))?.consumedPoints).toBe(
+      SETTINGS.pointsPerMinute,
+    )
+    expect(snapshot().providers.spotify).toBeUndefined()
+  })
+
+  it.each(['block', 'set'] as const)(
+    'cannot undo a memory counter replacement by %s',
+    async (action) => {
+      const client = clientAged('replaced', 30 * DAY)
+      const hold = await budget.reserve(client, 2, 'spotify')
+      if (action === 'block') await limiters.sustained.block(client.clientId, 60)
+      else await limiters.sustained.set(client.clientId, 2, 60)
+      await hold.release()
+      expect((await limiters.sustained.get(client.clientId))?.consumedPoints).toBe(
+        action === 'block' ? 61 : 2,
+      )
+    },
+  )
+
+  it('keeps a shared reservation once any dispatch commits it', async () => {
+    const client = clientAged('shared', 30 * DAY)
+    const hold = await budget.reserve(client, 2, 'spotify')
+    hold.commit()
+    hold.commit()
+    await hold.release()
+    expect((await limiters.sustained.get(client.clientId))?.consumedPoints).toBe(2)
+    expect(snapshot().providers.spotify.budgetPointsCharged).toBe(2)
+  })
+
+  it.each([
     ['a key registered this hour', 3600, 8],
     ['a two-day-old key', 2 * DAY, 4],
     ['a month-old key', 30 * DAY, 2],
@@ -446,11 +553,54 @@ describe('budget insurance limiters', (): void => {
   beforeEach((): void => {
     redis = new RedisMock({ port: NOT_READY_MOCK_PORT }) as unknown as Redis
     // What ioredis reports while it reconnects; the limiter reads only this.
-    Object.defineProperty(redis, 'status', { value: 'reconnecting' })
+    Object.defineProperty(redis, 'status', { value: 'reconnecting', configurable: true })
   })
 
   afterEach((): void => {
     redis.disconnect()
+  })
+
+  it.each([1, 2])('propagates programming errors on Valkey debit attempt %i', async (attempt) => {
+    Object.defineProperty(redis, 'status', { value: 'ready' })
+    let calls = 0
+    let insurance = 0
+    const bug =
+      attempt === 1 ? new TypeError('invalid command') : new RangeError('invalid argument')
+    redis.eval = (async () => {
+      if (++calls === attempt) throw bug
+      throw new Error('store timeout')
+    }) as Redis['eval']
+    const service = new BudgetService(
+      buildRedisBudgetLimiters(redis, SETTINGS, () => {
+        insurance++
+      }),
+      new MetricsService(),
+      NO_CONFIG,
+    )
+    await expect(service.reserve(clientAged('broken', 30 * DAY), 2, 'spotify')).rejects.toBe(bug)
+    expect(calls).toBe(attempt)
+    expect(insurance).toBe(0)
+  })
+
+  it('counts each insurance debit even when both windows reject pending holds', async () => {
+    let calls = 0
+    const limiters = buildRedisBudgetLimiters(
+      redis,
+      { ...SETTINGS, pointsPerMinute: 2, burstPoints: 2 },
+      () => {
+        calls++
+      },
+    )
+    const service = new BudgetService(limiters, new MetricsService(), NO_CONFIG)
+    service.now = (): number => NOW_MS
+    const client = clientAged('pending', 30 * DAY)
+    const first = await service.reserve(client, 2, 'spotify')
+    expect(calls).toBe(1)
+    const second = await service.reserve(client, 2, 'spotify')
+    expect(calls).toBe(3)
+    await expect(service.charge(client, 2, 'spotify')).rejects.toMatchObject({ retryAfterSec: 1 })
+    expect(calls).toBe(5)
+    await Promise.all([first.release(), second.release()])
   })
 
   it('answers from the insurance limiter, and reports it, while the store is not ready', async (): Promise<void> => {
@@ -464,6 +614,18 @@ describe('budget insurance limiters', (): void => {
     await expect(budget.charge(clientAged('client-a', 30 * DAY), 2, 'lrclib')).resolves.toBe(2)
 
     expect(insurance).toBe(1)
+  })
+
+  it('returns a provisional insurance debit to memory even after Redis reconnects', async () => {
+    const limiters = buildRedisBudgetLimiters(redis, SETTINGS)
+    const service = new BudgetService(limiters, new MetricsService(), NO_CONFIG)
+    service.now = (): number => NOW_MS
+    const hold = await service.reserve(clientAged('offline', 30 * DAY), 2, 'spotify')
+    Object.defineProperty(redis, 'status', { value: 'ready' })
+    await hold.release()
+    Object.defineProperty(redis, 'status', { value: 'reconnecting', configurable: true })
+    const remaining = await limiters.sustained.consume('offline', SETTINGS.pointsPerMinute)
+    expect(remaining.consumedPoints).toBe(SETTINGS.pointsPerMinute)
   })
 
   it('counts insurance use in the metrics snapshot when built by the provider', async (): Promise<void> => {

@@ -1,3 +1,4 @@
+import { SpotifyBatch } from './proxy/spotify-batch.js'
 import type { Server } from 'node:http'
 import { BeforeApplicationShutdown, Injectable, Logger } from '@nestjs/common'
 import { HttpAdapterHost } from '@nestjs/core'
@@ -62,7 +63,10 @@ export async function drainHttpServer(
 export class HttpDrainService implements BeforeApplicationShutdown {
   private readonly logger = new Logger(HttpDrainService.name)
 
-  constructor(private readonly adapterHost: HttpAdapterHost) {}
+  constructor(
+    private readonly adapterHost: HttpAdapterHost,
+    private readonly spotify: SpotifyBatch,
+  ) {}
 
   /** Stops accepting requests and waits for those in progress. */
   async beforeApplicationShutdown(): Promise<void> {
@@ -70,9 +74,10 @@ export class HttpDrainService implements BeforeApplicationShutdown {
     // Not listening: an application context, or a test driving the app
     // without a port. Nothing to drain.
     if (server === undefined || !server.listening) {
-      return
+      return this.spotify.sealAndDrain()
     }
     const outcome = await drainHttpServer(server)
+    await this.spotify.sealAndDrain()
     if (outcome === 'forced') {
       this.logger.warn(
         `Requests still in progress after ${DRAIN_DEADLINE_MS} ms of shutdown were cut off`,

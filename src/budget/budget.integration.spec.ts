@@ -88,7 +88,7 @@ describe('Budget through the proxy', (): void => {
   let limiters: BudgetLimiters
   let metrics: MetricsService
   const upstream = new CountingUpstream()
-  const originalConsume: { sustained?: BudgetLimiters['sustained']['consume'] } = {}
+  const originalDebit: { sustained?: BudgetLimiters['sustained']['debit'] } = {}
   // Every gate a test closes; opened after each test so a failed wait never
   // leaves a request held, which would hang app.close().
   const gates: Gate[] = []
@@ -104,7 +104,7 @@ describe('Budget through the proxy', (): void => {
     ;({ app, redis } = await createTestApp({ upstreamFetch: upstream.fetch }))
     limiters = app.get<BudgetLimiters>(BUDGET_LIMITERS)
     metrics = app.get(MetricsService)
-    originalConsume.sustained = limiters.sustained.consume.bind(limiters.sustained)
+    originalDebit.sustained = limiters.sustained.debit!.bind(limiters.sustained)
   })
 
   afterAll(async (): Promise<void> => {
@@ -122,8 +122,8 @@ describe('Budget through the proxy', (): void => {
     for (const held of gates.splice(0)) {
       held.open()
     }
-    if (originalConsume.sustained !== undefined) {
-      limiters.sustained.consume = originalConsume.sustained
+    if (originalDebit.sustained !== undefined) {
+      limiters.sustained.debit = originalDebit.sustained
     }
   })
 
@@ -174,22 +174,22 @@ describe('Budget through the proxy', (): void => {
 
   /**
    * Holds the first charge of the given client (or of anyone) at its sustained
-   * consume until the returned gate opens.
+   * debit until the returned gate opens.
    * @param clientId - Only this client's charge is held; undefined for the first charge.
    * @returns `reached` opens when the charge is being held; open `release` to let it go.
    */
   const holdCharge = (clientId?: string): { reached: Gate; release: Gate } => {
     const reached = closedGate()
     const release = closedGate()
-    const consume = originalConsume.sustained!
+    const debit = originalDebit.sustained!
     let held = false
-    limiters.sustained.consume = async (...args): ReturnType<typeof consume> => {
+    limiters.sustained.debit = async (...args): ReturnType<typeof debit> => {
       if (!held && (clientId === undefined || args[0] === clientId)) {
         held = true
         reached.open()
         await release.promise
       }
-      return consume(...args)
+      return debit(...args)
     }
     return { reached, release }
   }
@@ -221,10 +221,10 @@ describe('Budget through the proxy', (): void => {
     // The budget limiters are the only state-store access on the proxy path, so
     // a hit that never consults them never touches the state store.
     let consults = 0
-    const consume = originalConsume.sustained!
-    limiters.sustained.consume = async (...args): ReturnType<typeof consume> => {
+    const debit = originalDebit.sustained!
+    limiters.sustained.debit = async (...args): ReturnType<typeof debit> => {
       consults += 1
-      return consume(...args)
+      return debit(...args)
     }
 
     const hit = await getAs(client, path)
