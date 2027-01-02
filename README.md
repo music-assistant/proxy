@@ -41,6 +41,7 @@ The full design is in [docs/DESIGN.md](docs/DESIGN.md), and the C4 model in [doc
 
 | Route                                                                              | Purpose                                                   |
 | ---------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `GET /.well-known/ma-proxy-rollout`                                                | Public [registration policy](docs/INTERFACE.md#registration-discovery) |
 | `POST /register`                                                                   | Register a client key                                     |
 | `POST /token`                                                                      | Exchange a signed assertion for a proxy token             |
 | `GET /v1/aggregate/{artist\|album\|track}`                                         | One item's MusicBrainz lookups in one answer              |

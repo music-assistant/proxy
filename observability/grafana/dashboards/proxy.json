@@ -1279,6 +1279,98 @@
           "mode": "multi"
         }
       }
+    },
+    {
+      "id": 30,
+      "title": "Registration admission",
+      "description": "Controlled registration decisions per second by worker fleet outcome.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(ma_proxy_registration_admission_total{job=\"ma-proxy\",instance=~\"$worker\"}[5m]))",
+          "legendFormat": "{{outcome}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 89,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 31,
+      "title": "Registration policy",
+      "description": "Last observed policy per worker. A quiet worker may lag until its next discovery or admission.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ma-proxy-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ma_proxy_registration_policy{job=\"ma-proxy\",instance=~\"$worker\"}",
+          "legendFormat": "{{instance}} {{field}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ma-proxy-prom"
+          },
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 89,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
     }
   ]
 }

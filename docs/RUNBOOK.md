@@ -19,6 +19,54 @@ the desired slots with running allocations, verify Telegraf ingestion, generate
 paused Grafana resources and roll them back. The separate local Prometheus stack
 is a test fixture. Keep a single alert evaluator for the deployment.
 
+## Controlled registration rollout
+
+This affects **new identities across the entire fleet**. The default `REGISTER_ROLLOUT_ENFORCE=false` keeps legacy registration and outage behavior. Discovery reports paused until enforcement is active. Never disable enforcement as a way to pause.
+
+1. Point all workers at one persistent noeviction state Valkey with scripting, TIME, GET, SET (including PX), EXISTS and DEL on `auth:rollout:v1` and its `:lease:*` keys. Test with the deployment identity. Apply the exact public discovery location in [the nginx reference](deploy/nginx.reference.conf). Cache only successful anonymous discovery responses for 60 seconds at the CDN. Use a single cache key per origin and path. Exclude errors and auth POSTs. Never forward client credentials to discovery.
+2. Keep MA enrollment disabled. Run the operator command inside the built proxy environment with its existing `STATE_REDIS_URL`. There is no public management API. Initialize once. Initialization refuses to overwrite state and creates revision 1, paused, with zero credits.
+3. Set `REGISTER_ROLLOUT_ENFORCE=true` on **every** worker. During mixed deployments protect registration at the edge. Verify paused discovery, a new key refused with `rollout_paused`, an existing key replaying successfully and healthy token renewal on each worker. Verify all old binaries are gone before enabling MA discovery.
+4. Read the current revision before every edit. The arguments to update are expected revision, mode, threshold, hourly refill and burst. A stale revision fails. Always read back after a timeout. Example sequence for a new installation
+
+```sh
+node dist/rollout.js init
+node dist/rollout.js read
+# After the fleet checks, open the first 1,000 of 1,000,000 buckets.
+node dist/rollout.js update 1 on 1000 1000 20
+node dist/rollout.js read
+# Emergency pause if revision 2 is still current.
+node dist/rollout.js update 2 paused 1000 1000 20
+```
+
+Threshold accepts 0–1,000,000. Rate and burst accept 1–1,000,000. Each admission costs 3,600,000 credit units. Valkey time adds the hourly rate in units per millisecond. At 1,000/hour the first credit arrives after 3.6 seconds. A full bucket can admit 20 immediately, then up to 1,000 more over an hour. Budget for burst in addition to refill. Updates refill under the previous rate and clamp to the new burst. Pausing freezes credit and stops new admissions immediately. Already admitted writes can finish. Resume with the next revision and `on`.
+
+Observe the first cohort for 24 hours. Expand the threshold manually, accounting for late upgrades. Increase refill to 2,000 then 4,000/hour only while registration latency, database pools, state errors, token traffic and provider throttling remain acceptable. At full threshold retain rate protection until the backlog clears. Inspect the Registration admission and Registration policy Grafana panels. Estimate new registrations over the last hour with the query for your collector. Only `new` counts inserts during enforcement. Replays and legacy queue entries do not represent new admissions. An empty result means missing telemetry. Check worker coverage before increasing the rollout rate.
+
+For [Nomad with Telegraf and VictoriaMetrics](../observability/nomad/README.md), replace `staging` with the exact environment tag from the deployed inventory. Confirm the series exists before using the result.
+
+```promql
+sum(increase(prometheus_ma_proxy_registrations_total{job="ma-proxy",environment="staging",outcome="new"}[1h]))
+```
+
+For the local Prometheus stack scraping workers directly, use the exporter name.
+
+```promql
+sum(increase(ma_proxy_registrations_total{job="ma-proxy",outcome="new"}[1h]))
+```
+
+Check CDN hit rate separately. Each worker shares one discovery read and retains the result or failure for one second. Registration always checks live policy for new keys. A policy gauge shows the last observation on each worker. Use the operator read for authoritative state. Pause on overload, unexpected 503s or rising provider throttling. During state loss new registrations return 503. Before reverting to legacy binaries disable MA enrollment and protect registration at the edge throughout rollback.
+
+### Recover missing, corrupt or rolled-back registration state
+
+A normal pause preserves credits. To recover with zero credit, use this procedure even if the old policy cannot be read.
+
+1. Block all `POST /register` traffic at every edge and direct ingress. Suspend policy edits and automated deployments. Drain and stop every proxy worker using this state store. Plan for token and proxy downtime while workers are stopped.
+2. Confirm all writers have stopped. Wait at least 30 seconds after the last worker exits for outstanding registration leases to expire. Reconcile the state store and verify the authoritative primary and logical database against the workers’ `STATE_REDIS_URL`.
+3. From an authenticated Valkey console on that database, run only `DEL auth:rollout:v1`. A zero result is expected if already missing. Never flush the database or delete other authentication keys.
+4. In a one-off proxy container pointing to that same database, run `node dist/rollout.js init` then `node dist/rollout.js read`. Verify revision 1, enabled false, credit 0, threshold 1000, rate 1000 and burst 20. Discard any pre-recovery update commands because revision numbers restart.
+5. Restart all workers with enforcement enabled. Keep the edge block until private checks confirm paused discovery, refusal of new keys and successful existing-key replays on every worker. Then remove the edge block while still paused. Resume only after checking the current revision and choosing the desired limits again.
+
+
 ## Inspect a worker
 
 Check the private listener for each worker. Only nginx and the node
@@ -190,6 +238,8 @@ claims, with no lookup.
 Every worker pings the primary once a minute (`select 1`), so the outage clock
 starts within a minute even when no client is registering.
 
+With controlled registration enabled, new registrations and requests for tokens with no confirmed registration receive 503. Previously queued keys can replay and drain. Issued tokens and renewals with a verifiable record continue under the usual revocation checks. The table describes default behavior with enforcement off.
+
 | Path | While the primary is unreachable |
 |---|---|
 | `/v1/...` proxy requests | Unaffected. |
@@ -222,7 +272,7 @@ Limits on failing open:
 - After 15 minutes, each worker logs once at `error`, and sends the same
   message to Sentry once per outage. Expect one Sentry event per worker (4 to
   6 per node), grouped as one issue:
-  `Postgres has been unreachable for over 15 minutes; auth is failing open`
+  `Postgres has been unreachable for over 15 minutes. Check registration and token availability.`
 - On recovery: `Postgres reachable again`.
 
 ### What recovers on its own

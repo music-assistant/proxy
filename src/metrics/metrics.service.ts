@@ -312,6 +312,35 @@ export class MetricsService {
     })
   }
 
+  private readonly rolloutDecisions = this.counter(
+    'registration_admission',
+    'Controlled registration outcomes',
+    'outcome',
+  )
+  private readonly observedPolicy = new Gauge({
+    name: 'ma_proxy_registration_policy',
+    help: 'Last registration policy observed by this worker',
+    labelNames: ['field'] as const,
+    registers: [this.registry],
+  })
+
+  rolloutDecision(
+    outcome: 'admitted' | 'replay' | 'paused' | 'capacity' | 'cohort' | 'unavailable',
+  ): void {
+    this.rolloutDecisions.inc({ outcome })
+  }
+
+  rolloutPolicy(policy: {
+    revision: number
+    threshold: number
+    rate: number
+    burst: number
+    enabled: boolean
+  }): void {
+    for (const field of ['revision', 'threshold', 'rate', 'burst', 'enabled'] as const)
+      this.observedPolicy.set({ field }, Number(policy[field]))
+  }
+
   private readonly registrations = this.counter(
     'registrations',
     'Registration service decisions',
@@ -509,6 +538,8 @@ export class MetricsService {
 
   constructor() {
     registerRuntime(this.registry)
+    for (const outcome of ['admitted', 'replay', 'paused', 'cohort', 'capacity', 'unavailable'])
+      this.rolloutDecisions.inc({ outcome }, 0)
     for (const mode of ['normal', 'fail_open']) this.issued.inc({ mode }, 0)
     for (const outcome of ['new', 'existing', 'queued', 'failed'])
       this.registrations.inc({ outcome }, 0)

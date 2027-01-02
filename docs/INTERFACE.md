@@ -81,9 +81,36 @@ The body must be `application/json` and at most 8 kB.
 
 - `client_id` is derived from the key, so the client can compute it itself and registering again is harmless.
 - A repeat registration returns what was stored the first time (time and software metadata), whatever the repeat says.
-- Registration still works while the proxy's database is down: the proxy queues it and writes it later.
+- With rollout enforcement off, the proxy queues registrations during database outages. With enforcement on, unconfirmed registrations and token requests receive 503.
 
 **Per-address limit.** 5 registrations per hour and 20 per day from one address (IPv6: one /64, and 16 times those numbers for one /48). Going over either blocks new registrations from that address for an hour. Keys that are already registered keep working. Register once per key, never once per start-up.
+
+### Registration discovery
+
+MA builds participating in controlled enrollment generate and persist the key once, then check `GET /.well-known/ma-proxy-rollout` on the issuer origin before first registration. Send no credentials, cookies, query or ID. Already registered installs skip discovery and renew normally. A client release switch must stay off until every proxy worker supports and enforces this contract.
+
+A successful response is public JSON cacheable for 60 seconds. For example
+
+```json
+{"version":1,"enabled":true,"admission_threshold":1000,"check_interval_seconds":3600}
+```
+
+Require version 1, boolean enabled, an integer threshold from 0 to 1,000,000 and an integer interval from 300 to 86,400 seconds. Missing, invalid, unknown-version or unavailable responses mean wait. Disabled enforcement publishes a paused response with threshold zero, while legacy registration still works. Under enforcement the proxy rechecks the current policy on every new registration, even after a cached positive decision.
+
+Compute from the exact case-sensitive public key thumbprint (unpadded base64url). Use the first eight SHA-256 bytes as an unsigned big-endian integer.
+
+```python
+import hashlib
+
+digest = hashlib.sha256(("ma-proxy-rollout-v1:" + client_id).encode("utf-8")).digest()
+cohort = int.from_bytes(digest[:8], "big") % 1_000_000
+eligible = policy["enabled"] and cohort < policy["admission_threshold"]
+```
+
+For `AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE` the cohort is 510203. Threshold 510203 excludes it and 510204 admits it subject to capacity. Do not rotate keys to change cohorts.
+
+Schedule one background task per identity. Persist retry deadlines and success across restarts. Spread first checks over 0–60 minutes. If paused or outside the cohort, check again after 75–125% of the interval. Once eligible, wait 0–30 minutes and register with the original key. Reuse it after lost replies. On network failures and 503s use jittered exponential backoff starting at 5–10 minutes and capped at 12 hours. Respect `Retry-After` as a minimum and spread overdue retries. A 401 `not_registered` returns participating clients to discovery. Revocation stops enrollment.
+
 
 ## 2. Get a token: `POST /token`
 
@@ -167,6 +194,8 @@ The token lives 15 minutes (`AUTH_TOKEN_TTL_SECONDS`). Treat it as opaque. Fetch
 | `401` | `invalid_client` | | The assertion is not valid: bad signature, claims, clock or audience | Check the clock and the claims |
 | `401` | `invalid_client` | `not_registered` | The proxy does not know the key | `POST /register`, then `/token` again |
 | `401` | `invalid_client` | `revoked` | The key was revoked | Stop. Generating a new key starts again at the lowest budget. |
+| `429` | `slow_down` | `rollout_paused` or `rollout_cohort` | Enrollment paused or key outside cohort | Rediscover with interval jitter after at least 2,700 seconds |
+| `429` | `slow_down` | `rollout_capacity` | Shared bucket empty | Rediscover after a random 6–18 hours (minimum 21,600 seconds) |
 | `429` | `slow_down` | | Address limit reached | Wait `Retry-After` seconds |
 | `503` | `temporarily_unavailable` | | A store is down or busy | Wait `Retry-After` seconds (5 or 30) and retry with a **new** assertion |
 

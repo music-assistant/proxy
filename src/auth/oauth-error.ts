@@ -11,11 +11,9 @@ export type OAuthErrorCode =
   | 'slow_down'
   | 'temporarily_unavailable'
 
-/**
- * Says which `invalid_client` refusal it is, where the client acts on it:
- * `not_registered` (register the key again) or `revoked` (stop asking).
- */
-export type OAuthRefusalReason = 'not_registered' | 'revoked'
+/** Machine-readable recovery reason for client or rollout refusals. */
+export type OAuthRefusalReason =
+  'not_registered' | 'revoked' | 'rollout_paused' | 'rollout_cohort' | 'rollout_capacity'
 
 /**
  * An error answered as an OAuth error body (`{ error, error_description }`,

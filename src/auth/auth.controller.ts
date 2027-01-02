@@ -58,7 +58,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Register an Ed25519 public key (RFC 7591)',
     description:
-      'Idempotent: client_id is the key thumbprint. Limited per address (5/hour, 20/day by default).',
+      'Idempotent: client_id is the key thumbprint. Address limits apply to all attempts. During rollout only new keys require cohort eligibility and shared capacity.',
   })
   @ApiConsumes('application/json')
   @ApiBody({ type: RegisterRequestModel })
