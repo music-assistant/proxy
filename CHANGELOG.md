@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.0](https://github.com/music-assistant/proxy/compare/v1.3.0...v1.4.0) (2027-01-02)
+
+
+### Features
+
+* **auth:** gate registration by cohort and shared fleet capacity ([#244](https://github.com/music-assistant/proxy/issues/244)) ([e2622f4](https://github.com/music-assistant/proxy/commit/e2622f437d61ef53e0db7a3a58ef89a269e1a481))
+* **proxy:** batch Spotify catalog lookups and queue bounded Valkey writes ([#241](https://github.com/music-assistant/proxy/issues/241)) ([8b2739c](https://github.com/music-assistant/proxy/commit/8b2739c7f6513d48c1684b62e781e9b4c1b74bba))
+* render Telegraf and Grafana monitoring for Nomad workers ([#237](https://github.com/music-assistant/proxy/issues/237)) ([2b85cd0](https://github.com/music-assistant/proxy/commit/2b85cd083de8c7f2fe0cc7c82f3e7373da74df19))
+
+
+### Bug Fixes
+
+* **auth:** spread paused and out-of-cohort registration retries over 6–12 hours ([#245](https://github.com/music-assistant/proxy/issues/245)) ([7050a90](https://github.com/music-assistant/proxy/commit/7050a90ead0947cf7af5a9ddd1ae74799aa062f6))
+
 ## [1.3.0](https://github.com/music-assistant/proxy/compare/v1.2.3...v1.3.0) (2026-12-31)
 
 
