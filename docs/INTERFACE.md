@@ -195,7 +195,7 @@ The token lives 15 minutes (`AUTH_TOKEN_TTL_SECONDS`). Treat it as opaque. Fetch
 | `401` | `invalid_client` | `not_registered` | The proxy does not know the key | `POST /register`, then `/token` again |
 | `401` | `invalid_client` | `revoked` | The key was revoked | Stop. Generating a new key starts again at the lowest budget. |
 | `429` | `slow_down` | `rollout_paused` or `rollout_cohort` | Enrollment paused or key outside cohort | Wait at least `Retry-After` before rediscovery. The proxy draws a fresh uniform delay of 21,600–43,200 seconds (6–12 hours) per refusal. |
-| `429` | `slow_down` | `rollout_capacity` | Shared bucket empty | Rediscover after a random 6–18 hours (minimum 21,600 seconds) |
+| `429` | `slow_down` | `rollout_capacity` | Shared bucket empty | Wait at least `Retry-After` before rediscovery. The proxy draws a fresh uniform delay of 21,600–43,200 seconds (6–12 hours) per refusal. |
 | `429` | `slow_down` | | Address limit reached | Wait `Retry-After` seconds |
 | `503` | `temporarily_unavailable` | | A store is down or busy | Wait `Retry-After` seconds (5 or 30) and retry with a **new** assertion |
 

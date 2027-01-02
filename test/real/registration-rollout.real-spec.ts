@@ -119,10 +119,11 @@ describe('shared registration admission', () => {
       .expect(200)
     expect(await command('read')).toMatchObject({ credit: 3600000 })
   })
-  it.each(['paused', 'cohort'])(
+  it.each(['paused', 'cohort', 'capacity'])(
     'draws a fresh 6–12 hour retry delay for each %s refusal',
     async (reason) => {
       await command('init')
+      if (reason === 'capacity') await command('update', '1', 'on', '1000000', '1', '20')
       if (reason === 'cohort') await command('update', '1', 'on', '0', '1000', '20')
       const rollout = workers[0].get(RegistrationRollout)
       const original = rollout.randomSeconds
@@ -150,11 +151,12 @@ describe('shared registration admission', () => {
     expect(answers.filter((r) => r.status === 201)).toHaveLength(20)
     const refused = answers.filter((r) => r.status === 429)
     expect(refused).toHaveLength(12)
-    expect(
-      refused.every(
-        (r) => r.body.reason === 'rollout_capacity' && r.headers['retry-after'] === '21600',
-      ),
-    ).toBe(true)
+    for (const r of refused) {
+      expect(r.body.reason).toBe('rollout_capacity')
+      expect(r.headers['retry-after']).toMatch(/^\d+$/)
+      expect(Number(r.headers['retry-after'])).toBeGreaterThanOrEqual(21600)
+      expect(Number(r.headers['retry-after'])).toBeLessThanOrEqual(43200)
+    }
     await command('update', '2', 'on', '1000000', '4000', '20')
     await register(newTestClient()).expect(429)
     const text = await workers[0].get(MetricsService).prometheus()
