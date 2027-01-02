@@ -147,6 +147,7 @@ Details are in [Security Hardening](docs/DESIGN.md#security-hardening) in the de
 ## Documentation
 
 - [docs/INTERFACE.md](docs/INTERFACE.md): the client contract (routes, authentication, status codes, headers, budget).
+- [Registration rollout proposal](docs/REGISTRATION-ROLLOUT.md) for MA and proxy contributors, including cohort test vectors, retry behavior and deployment gates.
 - [docs/DESIGN.md](docs/DESIGN.md): the design and the reasons behind it.
 - [docs/RUNBOOK.md](docs/RUNBOOK.md): operating the proxy.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development setup, commit convention and releases.
