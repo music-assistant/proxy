@@ -109,7 +109,7 @@ eligible = policy["enabled"] and cohort < policy["admission_threshold"]
 
 For `AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE` the cohort is 510203. Threshold 510203 excludes it and 510204 admits it subject to capacity. Do not rotate keys to change cohorts.
 
-Schedule one background task per identity. Persist retry deadlines and success across restarts. Spread first checks over 0–60 minutes. If paused or outside the cohort, check again after 75–125% of the interval. Once eligible, wait 0–30 minutes and register with the original key. Reuse it after lost replies. On network failures and 503s use jittered exponential backoff starting at 5–10 minutes and capped at 12 hours. Respect `Retry-After` as a minimum and spread overdue retries. A 401 `not_registered` returns participating clients to discovery. Revocation stops enrollment.
+Schedule one background task per identity. Persist retry deadlines and success across restarts. Spread first checks over 0–60 minutes. If discovery reports a pause or excludes the key, check again after 75–125% of the interval. If `POST /register` returns 429, honor its `Retry-After` before rediscovering. Once eligible, wait 0–30 minutes and register with the original key. Reuse it after lost replies. On network failures and 503s use jittered exponential backoff starting at 5–10 minutes and capped at 12 hours. Respect `Retry-After` as a minimum and spread overdue retries. A 401 `not_registered` returns participating clients to discovery. Revocation stops enrollment.
 
 
 ## 2. Get a token: `POST /token`
@@ -194,7 +194,7 @@ The token lives 15 minutes (`AUTH_TOKEN_TTL_SECONDS`). Treat it as opaque. Fetch
 | `401` | `invalid_client` | | The assertion is not valid: bad signature, claims, clock or audience | Check the clock and the claims |
 | `401` | `invalid_client` | `not_registered` | The proxy does not know the key | `POST /register`, then `/token` again |
 | `401` | `invalid_client` | `revoked` | The key was revoked | Stop. Generating a new key starts again at the lowest budget. |
-| `429` | `slow_down` | `rollout_paused` or `rollout_cohort` | Enrollment paused or key outside cohort | Rediscover with interval jitter after at least 2,700 seconds |
+| `429` | `slow_down` | `rollout_paused` or `rollout_cohort` | Enrollment paused or key outside cohort | Wait at least `Retry-After` before rediscovery. The proxy draws a fresh uniform delay of 21,600–43,200 seconds (6–12 hours) per refusal. |
 | `429` | `slow_down` | `rollout_capacity` | Shared bucket empty | Rediscover after a random 6–18 hours (minimum 21,600 seconds) |
 | `429` | `slow_down` | | Address limit reached | Wait `Retry-After` seconds |
 | `503` | `temporarily_unavailable` | | A store is down or busy | Wait `Retry-After` seconds (5 or 30) and retry with a **new** assertion |

@@ -2,7 +2,7 @@ import { Controller, Get, Header, Inject, Injectable, Logger, UseFilters } from 
 import { ConfigService } from '@nestjs/config'
 import { ApiOkResponse, ApiServiceUnavailableResponse, ApiTags } from '@nestjs/swagger'
 import type { Redis } from 'ioredis'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { STATE_REDIS_CLIENT } from '../redis/redis.constants.js'
 import { MetricsService } from '../metrics/metrics.service.js'
 import { OAuthError, OAuthErrorFilter } from './oauth-error.js'
@@ -31,6 +31,7 @@ export class RegistrationRollout {
 
   private discoveryRead?: Promise<typeof paused>
   private validUntil = 0
+  randomSeconds: (min: number, exclusiveMax: number) => number = randomInt
   now = (): number => performance.now()
 
   discovery(): Promise<typeof paused> {
@@ -76,7 +77,10 @@ export class RegistrationRollout {
         429,
         'slow_down',
         'Registration deferred during rollout',
-        { 'Retry-After': decision === 'capacity' ? '21600' : '2700' },
+        {
+          'Retry-After':
+            decision === 'capacity' ? '21600' : String(this.randomSeconds(21_600, 43_200 + 1)),
+        },
         `rollout_${decision}`,
       )
     }

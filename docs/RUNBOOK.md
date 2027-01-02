@@ -40,6 +40,8 @@ node dist/rollout.js update 2 paused 1000 1000 20
 
 Threshold accepts 0–1,000,000. Rate and burst accept 1–1,000,000. Each admission costs 3,600,000 credit units. Valkey time adds the hourly rate in units per millisecond. At 1,000/hour the first credit arrives after 3.6 seconds. A full bucket can admit 20 immediately, then up to 1,000 more over an hour. Budget for burst in addition to refill. Updates refill under the previous rate and clamp to the new burst. Pausing freezes credit and stops new admissions immediately. Already admitted writes can finish. Resume with the next revision and `on`.
 
+A paused or out-of-cohort registration gets a randomized 6–12 hour `Retry-After`. Allow for that delay plus client jitter after resuming or expanding a cohort. Capacity refusals keep a six-hour minimum.
+
 Observe the first cohort for 24 hours. Expand the threshold manually, accounting for late upgrades. Increase refill to 2,000 then 4,000/hour only while registration latency, database pools, state errors, token traffic and provider throttling remain acceptable. At full threshold retain rate protection until the backlog clears. Inspect the Registration admission and Registration policy Grafana panels. Estimate new registrations over the last hour with the query for your collector. Only `new` counts inserts during enforcement. Replays and legacy queue entries do not represent new admissions. An empty result means missing telemetry. Check worker coverage before increasing the rollout rate.
 
 For [Nomad with Telegraf and VictoriaMetrics](../observability/nomad/README.md), replace `staging` with the exact environment tag from the deployed inventory. Confirm the series exists before using the result.

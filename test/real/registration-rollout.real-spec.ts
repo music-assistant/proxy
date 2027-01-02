@@ -94,7 +94,9 @@ describe('shared registration admission', () => {
     const c = newTestClient()
     await fill(2)
     await command('update', '2', 'on', String(cohort(c.clientId)), '1000', '2')
-    const denied = await register(c).expect(429).expect('Retry-After', '2700')
+    const denied = await register(c).expect(429)
+    expect(Number(denied.headers['retry-after'])).toBeGreaterThanOrEqual(21600)
+    expect(Number(denied.headers['retry-after'])).toBeLessThanOrEqual(43200)
     expect(denied.body.reason).toBe('rollout_cohort')
     await command('update', '3', 'on', String(cohort(c.clientId) + 1), '1000', '2')
     const first = await register(c).expect(201)
@@ -117,6 +119,29 @@ describe('shared registration admission', () => {
       .expect(200)
     expect(await command('read')).toMatchObject({ credit: 3600000 })
   })
+  it.each(['paused', 'cohort'])(
+    'draws a fresh 6–12 hour retry delay for each %s refusal',
+    async (reason) => {
+      await command('init')
+      if (reason === 'cohort') await command('update', '1', 'on', '0', '1000', '20')
+      const rollout = workers[0].get(RegistrationRollout)
+      const original = rollout.randomSeconds
+      let draws = 0
+      rollout.randomSeconds = (min, exclusiveMax): number =>
+        ++draws === 1 ? min : exclusiveMax - 1
+      try {
+        const client = newTestClient()
+        for (const seconds of ['21600', '43200']) {
+          const response = await register(client).expect(429).expect('Retry-After', seconds)
+          expect(response.body).toMatchObject({ error: 'slow_down', reason: 'rollout_' + reason })
+        }
+        expect(draws).toBe(2)
+      } finally {
+        rollout.randomSeconds = original
+      }
+    },
+  )
+
   it('shares one burst across workers even after a policy revision', async () => {
     await fill(20)
     const answers = await Promise.all(
