@@ -90,9 +90,17 @@ test(
     }
     const now = Math.floor(Date.now() / 1000) - 300
     const lines = []
-    function sample(host, name, value, offset, labels = '') {
+    function sample(
+      host,
+      name,
+      value,
+      offset,
+      labels = '',
+      job = 'ma-proxy',
+      environment = 'test',
+    ) {
       lines.push(
-        `prometheus_${name}{job="ma-proxy",environment="test",host="${host}",instance="${host}:0"${labels}} ${value} ${(now + offset) * 1000}`,
+        `prometheus_${name}{job="${job}",environment="${environment}",host="${host}",instance="${host}:0"${labels}} ${value} ${(now + offset) * 1000}`,
       )
     }
     for (const offset of [-90, 0, 30]) {
@@ -129,6 +137,24 @@ test(
         sample('a', 'ma_proxy_cache_' + suffix + '_total', 0, offset, ',provider="musicbrainz"')
     sample('a', 'ma_proxy_registration_queue_depth', 4, 0, ',queue="pending"')
     sample('b', 'ma_proxy_registration_queue_depth', 4, 0, ',queue="pending"')
+    // The runbook must count new registrations across this fleet only.
+    for (const offset of [-3600, -30, 0]) {
+      const active = offset === 0
+      sample('a', 'ma_proxy_registrations_total', active ? 3 : 0, offset, ',outcome="new"')
+      sample('b', 'ma_proxy_registrations_total', active ? 2 : 0, offset, ',outcome="new"')
+      sample('a', 'ma_proxy_registrations_total', active ? 9 : 0, offset, ',outcome="queued"')
+      sample('a', 'ma_proxy_registrations_total', active ? 8 : 0, offset, ',outcome="existing"')
+      sample('a', 'ma_proxy_registrations_total', active ? 7 : 0, offset, ',outcome="new"', 'other')
+      sample(
+        'a',
+        'ma_proxy_registrations_total',
+        active ? 6 : 0,
+        offset,
+        ',outcome="new"',
+        'ma-proxy',
+        'other',
+      )
+    }
     const response = await fetch(base + '/api/v1/import/prometheus', {
       method: 'POST',
       body: lines.join('\n') + '\n',
@@ -145,6 +171,15 @@ test(
       assert.ok(r.ok, expr)
       return (await r.json()).data.result.map((x) => [x.metric.instance, x.value[1]]).sort()
     }
+    const runbook = readFileSync(new URL('../../docs/RUNBOOK.md', import.meta.url), 'utf8')
+    const onboarding = runbook
+      .split('\n')
+      .find((line) => line.startsWith('sum(increase(prometheus_ma_proxy_registrations_total'))
+    assert.ok(onboarding)
+    assert.deepEqual(
+      await query(onboarding.replace('environment="staging"', 'environment="test"')),
+      [[undefined, '5']],
+    )
     for (const { expr } of targets) await query(expr)
     for (const r of rules) await query(r.data[0].model.expr)
     assert.deepEqual(await query(alert('workerdown')), [['b:0', '1']])
