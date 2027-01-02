@@ -1,3 +1,7 @@
+import {
+  REGISTRATIONS_REPOSITORY,
+  type RegistrationsRepository,
+} from '../../src/db/registrations.repository.js'
 import { ConfigService } from '@nestjs/config'
 import type { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
@@ -94,7 +98,15 @@ describe('shared registration admission', () => {
     expect(denied.body.reason).toBe('rollout_cohort')
     await command('update', '3', 'on', String(cohort(c.clientId) + 1), '1000', '2')
     const first = await register(c).expect(201)
-    await discovery().expect(200).expect('Cache-Control', 'public, max-age=60, s-maxage=60')
+    await discovery()
+      .expect(200)
+      .expect('Cache-Control', 'public, max-age=60, s-maxage=60')
+      .expect({
+        version: 1,
+        enabled: true,
+        admission_threshold: cohort(c.clientId) + 1,
+        check_interval_seconds: 3600,
+      })
     await command('update', '4', 'paused', '0', '1000', '2')
     expect((await register(newTestClient(), 1).expect(429)).body.reason).toBe('rollout_paused')
     expect((await register(c, 1).expect(200)).body).toEqual(first.body)
@@ -159,6 +171,81 @@ describe('shared registration admission', () => {
       .type('form')
       .send(tokenForm(mintAssertion(client)))
       .expect(200)
+  })
+
+  it('returns the original registration when another worker takes the last slot after a miss', async () => {
+    await fill(1)
+    const client = newTestClient()
+    const repo = workers[0].get<RegistrationsRepository>(REGISTRATIONS_REPOSITORY)
+    const find = repo.findByClientId
+    let first: unknown
+    repo.findByClientId = async (id, options): ReturnType<typeof find> => {
+      const row = await find.call(repo, id, options)
+      if (id === client.clientId && options?.primary && !row && !first) {
+        first = (await register(client, 1).expect(201)).body
+      }
+      return row
+    }
+    try {
+      const replay = await register(client).expect(200)
+      expect(replay.body).toEqual(first)
+      expect(await command('read')).toMatchObject({ credit: 0 })
+    } finally {
+      repo.findByClientId = find
+    }
+  })
+
+  it('does not refund a lease into a reseeded policy', async () => {
+    await fill(1)
+    await reserveRegistration(redis, 'old', 'owner')
+    await redis.del(POLICY_KEY)
+    await command('init')
+    await finishRegistration(redis, 'old', 'owner', true)
+    expect(await command('read')).toMatchObject({ enabled: false, credit: 0 })
+  })
+
+  // Replace only TIME in the real Valkey script to exercise exact millisecond boundaries.
+  function at(ms: number): Redis {
+    return {
+      eval: (script: string, keys: number, ...args: string[]) =>
+        redis.eval(script.replace("redis.call('TIME')", luaClock(ms)), keys, ...args),
+    } as unknown as Redis
+  }
+
+  function luaClock(ms: number): string {
+    return '{' + Math.floor(ms / 1000) + ',' + (ms % 1000) * 1000 + '}'
+  }
+
+  it.each([
+    [1000, 3600],
+    [4000, 900],
+  ])('refills precisely at %i/hour without late duplicate credits', async (rate, interval) => {
+    const start = 1700000000000
+    await policyCommand(at(start), ['init'])
+    await policyCommand(at(start), ['update', '1', 'on', '1000000', String(rate), '1'])
+    const reserve = async (elapsed: number, id: string): Promise<string> =>
+      (await reserveRegistration(at(start + elapsed), id, id)).decision
+    expect(await reserve(interval - 1, 'early')).toBe('capacity')
+    expect(await reserve(interval, 'duplicate')).toBe('admitted')
+    expect(await reserve(interval * 2, 'winner')).toBe('admitted')
+    await finishRegistration(at(start + interval * 2), 'duplicate', 'duplicate', true)
+    expect(await reserve(interval * 2, 'extra')).toBe('capacity')
+  })
+
+  it('accepts only one racing edit and refills partial credit at the previous rate', async () => {
+    const start = 1700000000000
+    await policyCommand(at(start), ['init'])
+    await policyCommand(at(start), ['update', '1', 'on', '1000000', '1000', '20'])
+    const edits = await Promise.allSettled(
+      ['1', '2'].map((threshold) =>
+        policyCommand(at(start + 1800), ['update', '2', 'on', threshold, '4000', '20']),
+      ),
+    )
+    expect(edits.filter((e) => e.status === 'fulfilled')).toHaveLength(1)
+    expect(await policyCommand(at(start + 2250), ['read'])).toMatchObject({
+      revision: 3,
+      credit: 3600000,
+    })
   })
 
   it('refills from server time, clamps burst and freezes paused time', async () => {

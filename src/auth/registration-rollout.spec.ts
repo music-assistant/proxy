@@ -65,6 +65,9 @@ describe('Registration rollout', () => {
           .send(tokenForm(mintAssertion(client)))
       const state = worker.app.get(AuthStateService)
       await state.syncRevoked()
+      await worker.stateRedis.hset(AUTH_KEYS.pendingRegistrations, client.clientId, 'invalid')
+      await token().expect(503).expect('Retry-After', '30')
+      await worker.stateRedis.hdel(AUTH_KEYS.pendingRegistrations, client.clientId)
       worker.registrations.failure = 'unavailable'
       await register().expect(503).expect('Retry-After', '30')
       expect(await worker.stateRedis.hlen(AUTH_KEYS.pendingRegistrations)).toBe(0)
@@ -79,7 +82,14 @@ describe('Registration rollout', () => {
       await register().expect(200)
       await token().expect(200)
       worker.registrations.failure = undefined
-      await state.syncTick()
+      // Drain after the replica misses, as the queue lookup begins.
+      const lookup = state.findQueuedRegistration.bind(state)
+      state.findQueuedRegistration = async (id, strict): ReturnType<typeof lookup> => {
+        state.findQueuedRegistration = lookup
+        await state.syncTick()
+        return lookup(id, strict)
+      }
+      await token().expect(200)
       await register().expect(200)
       await token().expect(200)
     } finally {

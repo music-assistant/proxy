@@ -58,6 +58,7 @@ if action=='read' then return cjson.encode(p) end
 if action=='update' then
  assert(p.revision==tonumber(ARGV[2]),'stale revision')
  assert(ARGV[3]=='on' or ARGV[3]=='paused','invalid mode')
+ p.lastDebit=nil
  p.revision=p.revision+1
  p.enabled=ARGV[3]=='on'
  p.threshold=tonumber(ARGV[4])
@@ -73,10 +74,15 @@ elseif action=='reserve' then
  elseif p.credit<unit then reason='capacity' end
  if reason then return {reason,cjson.encode(p)} end
  redis.call('SET',KEYS[2],ARGV[3],'PX',30000)
+ p.lastDebit=ARGV[3]
  p.credit=p.credit-unit
 elseif action=='refund' then
  if redis.call('GET',KEYS[2])~=ARGV[2] then return 0 end
  redis.call('DEL',KEYS[2])
+ -- A later debit may have consumed a refill. Returning an earlier credit
+ -- could exceed burst. Policy edits and recovery also invalidate refunds.
+ if p.lastDebit~=ARGV[2] then return 0 end
+ p.lastDebit=nil
  p.credit=math.min(cap,p.credit+unit)
 else return redis.error_reply('invalid operation') end
 local encoded=cjson.encode(p)

@@ -228,6 +228,30 @@ export class AuthService {
     }
   }
 
+  private async pendingStatus(clientId: string): Promise<{
+    pending?: PendingRegistration
+    queueDown: boolean
+  }> {
+    try {
+      const pending = await this.state.findQueuedRegistration(clientId, true)
+      return pending ? { pending, queueDown: false } : { queueDown: false }
+    } catch {
+      return { queueDown: true }
+    }
+  }
+
+  private async primaryReplay(clientId: string): Promise<StoredRegistration | undefined> {
+    const row = await this.repository.findByClientId(clientId, { primary: true })
+    this.state.noteDatabase()
+    if (!row) return undefined
+    return {
+      created: false,
+      createdAtMs: row.createdAt.getTime(),
+      softwareId: row.softwareId,
+      softwareVersion: row.softwareVersion,
+    }
+  }
+
   private async controlledRegistration(
     request: RegistrationRequest,
     ipHash: string,
@@ -235,27 +259,23 @@ export class AuthService {
     const { clientId } = request
     try {
       // Check the queue first so a concurrent drain cannot hide a registration.
-      let queueDown = false
-      const pending = await this.state.findQueuedRegistration(clientId, true).catch(() => {
-        queueDown = true
-        return undefined
-      })
+      const { pending, queueDown } = await this.pendingStatus(clientId)
       let result: StoredRegistration
       if (pending) result = await this.persistQueued(clientId, pending)
       else {
-        const row = await this.repository.findByClientId(clientId, { primary: true })
-        this.state.noteDatabase()
-        if (row)
-          result = {
-            created: false,
-            createdAtMs: row.createdAt.getTime(),
-            softwareId: row.softwareId,
-            softwareVersion: row.softwareVersion,
-          }
+        const replay = await this.primaryReplay(clientId)
+        if (replay) result = replay
         else {
           if (queueDown) throw rolloutUnavailable()
-          // insertIfAbsent is the atomic second existence check under the lease.
-          result = await this.rollout.admit(clientId, () => this.persistOrQueue(request, ipHash))
+          try {
+            result = await this.rollout.admit(clientId, () => this.persistOrQueue(request, ipHash))
+          } catch (error) {
+            if (!(error instanceof OAuthError) || error.getStatus() !== 429) throw error
+            // A concurrent winner can commit and release the last slot after our miss.
+            const winner = await this.primaryReplay(clientId)
+            if (!winner) throw error
+            result = winner
+          }
         }
       }
       this.metrics.rolloutDecision(result.created ? 'admitted' : 'replay')
@@ -713,6 +733,8 @@ export class AuthService {
       replicaDown = true
     }
 
+    // A drain commits to the primary before removing the queue entry.
+    const status = !row && this.rollout.enforced ? await this.pendingStatus(clientId) : undefined
     if (row === undefined) {
       try {
         row = await this.repository.findByClientId(clientId, { primary: true })
@@ -720,7 +742,7 @@ export class AuthService {
       } catch (error) {
         this.failClosedUnlessUnavailable(error)
         this.state.noteDatabase(error)
-        return this.failOpen(clientId)
+        return this.failOpen(clientId, status?.pending)
       }
     }
 
@@ -731,7 +753,8 @@ export class AuthService {
       return { seconds: seconds(row.createdAt.getTime()), known: true }
     }
 
-    const queued = await this.state.findQueuedRegistration(clientId)
+    if (status?.queueDown) throw rolloutUnavailable()
+    const queued = status ? status.pending : await this.state.findQueuedRegistration(clientId)
     if (queued !== undefined) {
       return { seconds: seconds(queued.createdAt), known: true }
     }
@@ -752,11 +775,13 @@ export class AuthService {
    * @param clientId - The client.
    * @returns Now, as an unknown registration.
    */
-  private async failOpen(clientId: string): Promise<CreatedAt> {
+  private async failOpen(clientId: string, pending?: PendingRegistration): Promise<CreatedAt> {
     if (!this.state.revokedSetLoaded()) {
       throw unavailable('The service is starting; retry shortly')
     }
-    const queued = await this.state.findQueuedRegistration(clientId)
+    const queued = this.rollout.enforced
+      ? pending
+      : await this.state.findQueuedRegistration(clientId)
     if (queued !== undefined) {
       return { seconds: seconds(queued.createdAt), known: true }
     }
