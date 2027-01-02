@@ -46,7 +46,17 @@ Observe the first cohort for 24 hours. Expand the threshold manually, accounting
 sum(increase(ma_proxy_registrations_total{outcome=~"new|queued"}[1h]))
 ```
 
-Check CDN hit rate separately. A policy gauge shows the last observation on each worker. Use the operator read for authoritative state. Pause on overload, unexpected 503s or rising provider throttling. During state loss new registrations return 503. After suspected state rollback block new registration at the edge, reconcile state, and restore a paused policy with zero credit before reopening. For a missing key use init. Never flush the state database. Before reverting to legacy binaries disable MA enrollment and protect registration at the edge throughout rollback.
+Check CDN hit rate separately. Each worker shares one discovery read and retains the result or failure for one second. Registration always checks live policy for new keys. A policy gauge shows the last observation on each worker. Use the operator read for authoritative state. Pause on overload, unexpected 503s or rising provider throttling. During state loss new registrations return 503. Before reverting to legacy binaries disable MA enrollment and protect registration at the edge throughout rollback.
+
+### Recover missing, corrupt or rolled-back registration state
+
+A normal pause preserves credits. To recover with zero credit, use this procedure even if the old policy cannot be read.
+
+1. Block all `POST /register` traffic at every edge and direct ingress. Suspend policy edits and automated deployments. Drain and stop every proxy worker using this state store. Plan for token and proxy downtime while workers are stopped.
+2. Confirm all writers have stopped. Wait at least 30 seconds after the last worker exits for outstanding registration leases to expire. Reconcile the state store and verify the authoritative primary and logical database against the workers’ `STATE_REDIS_URL`.
+3. From an authenticated Valkey console on that database, run only `DEL auth:rollout:v1`. A zero result is expected if already missing. Never flush the database or delete other authentication keys.
+4. In a one-off proxy container pointing to that same database, run `node dist/rollout.js init` then `node dist/rollout.js read`. Verify revision 1, enabled false, credit 0, threshold 1000, rate 1000 and burst 20. Discard any pre-recovery update commands because revision numbers restart.
+5. Restart all workers with enforcement enabled. Keep the edge block until private checks confirm paused discovery, refusal of new keys and successful existing-key replays on every worker. Then remove the edge block while still paused. Resume only after checking the current revision and choosing the desired limits again.
 
 
 ## Inspect a worker

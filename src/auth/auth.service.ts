@@ -267,15 +267,11 @@ export class AuthService {
         if (replay) result = replay
         else {
           if (queueDown) throw rolloutUnavailable()
-          try {
-            result = await this.rollout.admit(clientId, () => this.persistOrQueue(request, ipHash))
-          } catch (error) {
-            if (!(error instanceof OAuthError) || error.getStatus() !== 429) throw error
-            // A concurrent winner can commit and release the last slot after our miss.
-            const winner = await this.primaryReplay(clientId)
-            if (!winner) throw error
-            result = winner
-          }
+          result = await this.rollout.admit(
+            clientId,
+            () => this.persistOrQueue(request, ipHash),
+            () => this.primaryReplay(clientId),
+          )
         }
       }
       this.metrics.rolloutDecision(result.created ? 'admitted' : 'replay')

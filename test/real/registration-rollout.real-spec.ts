@@ -66,8 +66,8 @@ describe('shared registration admission', () => {
       .post('/register')
       .set('X-Forwarded-For', '10.12.1.' + ++address)
       .send({ jwks: { keys: [client.publicJwk] }, token_endpoint_auth_method: 'private_key_jwt' })
-  const discovery = (): request.Test =>
-    request(workers[1].getHttpServer()).get('/.well-known/ma-proxy-rollout')
+  const discovery = (i = 1): request.Test =>
+    request(workers[i].getHttpServer()).get('/.well-known/ma-proxy-rollout')
   const command = (...args: string[]): ReturnType<typeof policyCommand> =>
     policyCommand(redis, args)
   // Set the clock ahead in this fixture so wall time cannot refill during the race.
@@ -80,7 +80,7 @@ describe('shared registration admission', () => {
     )
   }
   it('closes on missing or corrupt state, and rejects stale or invalid edits', async () => {
-    await discovery().expect(503).expect('Cache-Control', 'no-store')
+    await discovery(0).expect(503).expect('Cache-Control', 'no-store')
     await register(newTestClient()).expect(503)
     await command('init')
     await expect(command('init')).rejects.toThrow()
@@ -173,27 +173,32 @@ describe('shared registration admission', () => {
       .expect(200)
   })
 
-  it('returns the original registration when another worker takes the last slot after a miss', async () => {
-    await fill(1)
-    const client = newTestClient()
-    const repo = workers[0].get<RegistrationsRepository>(REGISTRATIONS_REPOSITORY)
-    const find = repo.findByClientId
-    let first: unknown
-    repo.findByClientId = async (id, options): ReturnType<typeof find> => {
-      const row = await find.call(repo, id, options)
-      if (id === client.clientId && options?.primary && !row && !first) {
-        first = (await register(client, 1).expect(201)).body
+  it.each(['capacity', 'paused', 'busy'])(
+    'returns the original registration after a concurrent win despite %s',
+    async (reason) => {
+      await fill(1)
+      const client = newTestClient()
+      const repo = workers[0].get<RegistrationsRepository>(REGISTRATIONS_REPOSITORY)
+      const find = repo.findByClientId
+      let first: unknown
+      repo.findByClientId = async (id, options): ReturnType<typeof find> => {
+        const row = await find.call(repo, id, options)
+        if (id === client.clientId && options?.primary && !row && !first) {
+          first = (await register(client, 1).expect(201)).body
+          if (reason === 'paused') await command('update', '2', 'paused', '0', '1000', '1')
+          if (reason === 'busy') await redis.set(POLICY_KEY + ':lease:' + id, 'winner', 'PX', 30000)
+        }
+        return row
       }
-      return row
-    }
-    try {
-      const replay = await register(client).expect(200)
-      expect(replay.body).toEqual(first)
-      expect(await command('read')).toMatchObject({ credit: 0 })
-    } finally {
-      repo.findByClientId = find
-    }
-  })
+      try {
+        const replay = await register(client).expect(200)
+        expect(replay.body).toEqual(first)
+        expect(await command('read')).toMatchObject({ credit: 0 })
+      } finally {
+        repo.findByClientId = find
+      }
+    },
+  )
 
   it('does not refund a lease into a reseeded policy', async () => {
     await fill(1)

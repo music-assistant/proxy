@@ -184,6 +184,21 @@ describe('AuthStateService', (): void => {
       createdAt: 1_700_000_000_000,
     }
 
+    it('distinguishes absence, malformed entries and failed reads in strict mode', async () => {
+      const key = AUTH_KEYS.pendingRegistrations
+      await expect(state.findQueuedRegistration('a', true)).resolves.toBeUndefined()
+      await redis.hset(key, 'a', 'invalid')
+      await expect(state.findQueuedRegistration('a', true)).rejects.toThrow(
+        'Invalid pending registration',
+      )
+      await expect(state.findQueuedRegistration('a')).resolves.toBeUndefined()
+      redis.hget = async (): Promise<never> => {
+        throw new Error('queue unavailable')
+      }
+      await expect(state.findQueuedRegistration('a', true)).rejects.toThrow()
+      await expect(state.findQueuedRegistration('a')).resolves.toBeUndefined()
+    })
+
     it('queues once and answers a repeat with the first registration', async (): Promise<void> => {
       const first = await state.queueRegistration('a', pending)
       const second = await state.queueRegistration('a', {

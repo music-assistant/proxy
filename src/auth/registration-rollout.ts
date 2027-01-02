@@ -29,8 +29,24 @@ export class RegistrationRollout {
     this.enforced = config.get('REGISTER_ROLLOUT_ENFORCE') === 'true'
   }
 
-  async discovery(): Promise<typeof paused> {
-    if (!this.enforced) return paused
+  private discoveryRead?: Promise<typeof paused>
+  private validUntil = 0
+  now = (): number => performance.now()
+
+  discovery(): Promise<typeof paused> {
+    if (!this.enforced) return Promise.resolve(paused)
+    // Share a single in-flight read, then retain either outcome for one second.
+    // Admission never consults this snapshot.
+    if (!this.discoveryRead || this.now() >= this.validUntil) {
+      this.validUntil = Infinity
+      this.discoveryRead = this.readDiscovery().finally(() => {
+        this.validUntil = this.now() + 1000
+      })
+    }
+    return this.discoveryRead
+  }
+
+  private async readDiscovery(): Promise<typeof paused> {
     try {
       const policy = await policyCommand(this.redis, ['read'])
       this.metrics.rolloutPolicy(policy)
@@ -40,12 +56,21 @@ export class RegistrationRollout {
     }
   }
 
-  async admit<T extends { created: boolean }>(id: string, write: () => Promise<T>): Promise<T> {
+  async admit<T extends { created: boolean }>(
+    id: string,
+    write: () => Promise<T>,
+    replay?: () => Promise<T | undefined>,
+  ): Promise<T> {
     const owner = randomUUID()
     const { decision, policy } = await reserveRegistration(this.redis, id, owner).catch(() => {
       throw rolloutUnavailable()
     })
     this.metrics.rolloutPolicy(policy)
+    if (decision !== 'admitted') {
+      // A winner can commit after our primary miss, even while its lease is busy.
+      const winner = await replay?.()
+      if (winner) return winner
+    }
     if (decision === 'paused' || decision === 'cohort' || decision === 'capacity') {
       throw new OAuthError(
         429,
