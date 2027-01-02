@@ -78,8 +78,7 @@ export class RegistrationRollout {
         'slow_down',
         'Registration deferred during rollout',
         {
-          'Retry-After':
-            decision === 'capacity' ? '21600' : String(this.randomSeconds(21_600, 43_200 + 1)),
+          'Retry-After': String(this.randomSeconds(21_600, 43_200 + 1)),
         },
         `rollout_${decision}`,
       )
