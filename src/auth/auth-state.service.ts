@@ -347,7 +347,8 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
     this.outageStartedAt ??= now
     if (!this.outageReported && now - this.outageStartedAt >= OUTAGE_REPORT_AFTER_MS) {
       this.outageReported = true
-      const message = 'Postgres has been unreachable for over 15 minutes; auth is failing open'
+      const message =
+        'Postgres has been unreachable for over 15 minutes. Check registration and token availability.'
       this.logger.error(message)
       this.reportOutage(message)
     }
@@ -446,14 +447,20 @@ export class AuthStateService implements OnApplicationBootstrap, OnModuleDestroy
   /**
    * Looks up a registration still waiting in the queue.
    * @param clientId - The key thumbprint.
-   * @returns The queued registration, or undefined (also when the store is down).
+   * @param strict - Propagate unavailable or malformed queue data during admission.
+   * @returns The queued registration, or undefined on a miss.
    */
-  async findQueuedRegistration(clientId: string): Promise<PendingRegistration | undefined> {
+  async findQueuedRegistration(
+    clientId: string,
+    strict = false,
+  ): Promise<PendingRegistration | undefined> {
     try {
-      return parsePendingRegistration(
-        await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId),
-      )
-    } catch {
+      const raw = await this.redis.hget(AUTH_KEYS.pendingRegistrations, clientId)
+      const entry = parsePendingRegistration(raw)
+      if (strict && raw !== null && !entry) throw new Error('Invalid pending registration')
+      return entry
+    } catch (error) {
+      if (strict) throw error
       return undefined
     }
   }

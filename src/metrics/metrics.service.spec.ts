@@ -111,6 +111,7 @@ it('bounds a fully populated application scrape and observes live state', async 
     for (const store of ['postgres', 'cache'] as const) m.storeError(store, op)
   m.storeError('cache', 'delete')
   m.storeError('state', 'command')
+  m.rolloutPolicy({ revision: 1, threshold: 1000, enabled: false, rate: 1000, burst: 20 })
   m.writerPending(1, 123)
   m.writerPipeline(3, 0.01)
   for (const event of ['saturated', 'skipped', 'conflict', 'drain_timeout', 'reuse'] as const)
@@ -121,7 +122,7 @@ it('bounds a fully populated application scrape and observes live state', async 
   }
   const text = await m.prometheus()
   const after = samples(text)
-  expect(after.size).toBe(1548)
+  expect(after.size).toBe(1559)
   for (const key of alertSeries) expect(after.get(key)).toBe(1)
   expect(text).toContain('ma_proxy_cool_down_remaining_seconds{provider="tidal"} 4')
   rest = -1

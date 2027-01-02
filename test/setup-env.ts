@@ -42,6 +42,7 @@ export function setupTestEnv(): void {
   process.env.STATE_REDIS_URL ??= 'redis://127.0.0.1:6380'
   process.env.DATABASE_URL ??= 'postgres://proxy_app@127.0.0.1:5432/proxy'
   process.env.AUTH_ISSUER = TEST_AUTH_ISSUER
+  delete process.env.REGISTER_ROLLOUT_ENFORCE
   process.env.AUTH_SIGNING_JWK = JSON.stringify(TEST_AUTH_SIGNING_JWK)
   process.env.IP_HASH_SALT = TEST_IP_HASH_SALT
   process.env.PROXY_USER_AGENT = 'MAP-Test/1.0'

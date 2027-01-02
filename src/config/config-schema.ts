@@ -199,6 +199,9 @@ export class EnvironmentVariables {
   TRUST_PROXY?: string
 
   // Per-address limits on /register and /token.
+  @IsIn(['true', 'false'])
+  REGISTER_ROLLOUT_ENFORCE = 'false'
+
   @Matches(POSITIVE_INTEGER, { message: 'REGISTER_LIMIT_PER_HOUR must be a positive integer' })
   REGISTER_LIMIT_PER_HOUR: string = '5'
 

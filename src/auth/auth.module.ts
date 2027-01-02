@@ -18,6 +18,7 @@ import { registerBodyParser, tokenBodyParser } from './body-parsers.js'
 import { IpHashService } from './ip-hash.service.js'
 import { IpLimiterService, ipLimitersProvider } from './ip-limiter.service.js'
 import { ProxyTokenGuard } from './proxy-token.guard.js'
+import { RegistrationRollout, RegistrationDiscoveryController } from './registration-rollout.js'
 
 /**
  * Registration, token issue and the global token guard. Global so the auth
@@ -25,8 +26,9 @@ import { ProxyTokenGuard } from './proxy-token.guard.js'
  */
 @Global()
 @Module({
-  controllers: [AuthController],
+  controllers: [AuthController, RegistrationDiscoveryController],
   providers: [
+    RegistrationRollout,
     AuthKeyService,
     AuthService,
     AuthStateService,

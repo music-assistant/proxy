@@ -23,6 +23,7 @@ import {
   type PendingRegistration,
 } from './auth-state.service.js'
 import { OAuthError } from './oauth-error.js'
+import { RegistrationRollout, rolloutUnavailable } from './registration-rollout.js'
 import { RegisterRequestDto } from './register.dto.js'
 
 /** RFC 7523 §2.2 assertion type. */
@@ -171,6 +172,7 @@ export class AuthService {
 
   constructor(
     configService: ConfigService,
+    private readonly rollout: RegistrationRollout,
     private readonly keys: AuthKeyService,
     private readonly state: AuthStateService,
     private readonly metrics: MetricsService,
@@ -204,7 +206,9 @@ export class AuthService {
     let stored: StoredRegistration
     try {
       request = this.parseRegistration(body)
-      stored = await this.persistOrQueue(request, ipHash)
+      stored = this.rollout.enforced
+        ? await this.controlledRegistration(request, ipHash)
+        : await this.persistOrQueue(request, ipHash)
     } catch (error) {
       this.metrics.registration('failed')
       throw error
@@ -221,6 +225,56 @@ export class AuthService {
         ...(stored.softwareId === null ? {} : { software_id: stored.softwareId }),
         ...(stored.softwareVersion === null ? {} : { software_version: stored.softwareVersion }),
       },
+    }
+  }
+
+  private async controlledRegistration(
+    request: RegistrationRequest,
+    ipHash: string,
+  ): Promise<StoredRegistration> {
+    const { clientId } = request
+    try {
+      // Check the queue first so a concurrent drain cannot hide a registration.
+      let queueDown = false
+      const pending = await this.state.findQueuedRegistration(clientId, true).catch(() => {
+        queueDown = true
+        return undefined
+      })
+      let result: StoredRegistration
+      if (pending) result = await this.persistQueued(clientId, pending)
+      else {
+        const row = await this.repository.findByClientId(clientId, { primary: true })
+        this.state.noteDatabase()
+        if (row)
+          result = {
+            created: false,
+            createdAtMs: row.createdAt.getTime(),
+            softwareId: row.softwareId,
+            softwareVersion: row.softwareVersion,
+          }
+        else {
+          if (queueDown) throw rolloutUnavailable()
+          // insertIfAbsent is the atomic second existence check under the lease.
+          result = await this.rollout.admit(clientId, () => this.persistOrQueue(request, ipHash))
+        }
+      }
+      this.metrics.rolloutDecision(result.created ? 'admitted' : 'replay')
+      return result
+    } catch (error) {
+      const reason = error instanceof OAuthError ? error.reason : undefined
+      this.metrics.rolloutDecision(
+        reason === 'rollout_paused'
+          ? 'paused'
+          : reason === 'rollout_cohort'
+            ? 'cohort'
+            : reason === 'rollout_capacity'
+              ? 'capacity'
+              : 'unavailable',
+      )
+      if (error instanceof OAuthError) throw error
+      this.failClosedUnlessUnavailable(error)
+      this.state.noteDatabase(error)
+      throw rolloutUnavailable()
     }
   }
 
@@ -249,7 +303,9 @@ export class AuthService {
     // Registered during an outage and not drained yet: that registration was
     // already acknowledged, so it is the one to write, with its time and
     // metadata, and this request is a replay of it.
-    const queued = await this.state.findQueuedRegistration(clientId)
+    const queued = this.rollout.enforced
+      ? undefined
+      : await this.state.findQueuedRegistration(clientId)
     if (queued !== undefined) {
       return this.persistQueued(clientId, queued)
     }
@@ -268,6 +324,7 @@ export class AuthService {
     } catch (error) {
       this.failClosedUnlessUnavailable(error)
       this.state.noteDatabase(error)
+      if (this.rollout.enforced) throw rolloutUnavailable()
       return this.queue(clientId, { publicJwk, ipHash, ...asRequested })
     }
     if (created) {
@@ -289,6 +346,7 @@ export class AuthService {
     // The row exists, so a failure here is not a reason to queue it again.
     try {
       const existing = await this.repository.findByClientId(clientId, { primary: true })
+      if (!existing && this.rollout.enforced) throw rolloutUnavailable()
       return existing === undefined
         ? { created: false, ...fallback }
         : {
@@ -299,6 +357,7 @@ export class AuthService {
           }
     } catch (error) {
       this.failClosedUnlessUnavailable(error)
+      if (this.rollout.enforced) throw rolloutUnavailable()
       return { created: false, ...fallback }
     }
   }
@@ -637,7 +696,7 @@ export class AuthService {
    * registration a moment old may not have replicated yet) or cannot be
    * reached, then the queue of registrations taken during an outage.
    *
-   * Only when the primary is unreachable too does it fail OPEN, counting the
+   * Outside controlled rollout, an unreachable primary can fail open, counting the
    * key as brand new, and then only once the revoked set is known (so a
    * worker that booted into a double outage cannot admit revoked clients) and
    * within the per-worker fail-open rate. A saturated database fails closed.
@@ -689,7 +748,7 @@ export class AuthService {
   }
 
   /**
-   * The fail-open answer while Postgres is unreachable: the key counts as new.
+   * During rollout only a confirmed queued key can recover here. Otherwise an unknown key counts as new.
    * @param clientId - The client.
    * @returns Now, as an unknown registration.
    */
@@ -701,6 +760,7 @@ export class AuthService {
     if (queued !== undefined) {
       return { seconds: seconds(queued.createdAt), known: true }
     }
+    if (this.rollout.enforced) throw rolloutUnavailable()
     try {
       await this.failOpenLimiter.consume('all')
     } catch {

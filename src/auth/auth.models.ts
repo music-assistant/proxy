@@ -137,8 +137,8 @@ export class OAuthErrorModel {
   error_description!: string
 
   @ApiPropertyOptional({
-    enum: ['not_registered', 'revoked'],
-    description: 'Which invalid_client refusal it is: register again, or stop',
+    enum: ['not_registered', 'revoked', 'rollout_paused', 'rollout_cohort', 'rollout_capacity'],
+    description: 'Client refusal or registration rollout reason',
   })
   reason?: string
 }

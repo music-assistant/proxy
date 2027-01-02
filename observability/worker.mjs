@@ -19,6 +19,7 @@ m.registerProxyGauges(
   () => (mode === 'outage' ? 5 : 0),
 )
 m.registerQueues(() => ({ pending: 0, dead: 0 }))
+m.rolloutPolicy({ revision: 1, enabled: true, threshold: 1000, rate: 1000, burst: 20 })
 setInterval(() => {
   if (mode === 'idle') return
   const down = mode === 'outage'
@@ -31,6 +32,7 @@ setInterval(() => {
   m.cacheStale('musicbrainz')
   m.aggregate('album', !down)
   m.aggregateAnswer('album', performance.now() - 80, 3, down ? 'upstream' : undefined)
+  m.rolloutDecision(down ? 'unavailable' : 'admitted')
   m.tokenIssued(!down)
   if (down) {
     m.failOpenToken()

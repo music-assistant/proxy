@@ -130,6 +130,7 @@ describe('validate', (): void => {
   it('applies the documented defaults when optional settings are unset', (): void => {
     const result = validate(VALID_CONFIG)
 
+    expect(result.REGISTER_ROLLOUT_ENFORCE).toBe('false')
     expect(result.AUTH_TOKEN_TTL_SECONDS).toBe('900')
     expect(result.REGISTER_LIMIT_PER_HOUR).toBe('5')
     expect(result.REGISTER_LIMIT_PER_DAY).toBe('20')
@@ -144,6 +145,15 @@ describe('validate', (): void => {
     // Resolved by the consumer from DATABASE_URL, not defaulted here.
     expect(result.DATABASE_REPLICA_URL).toBeUndefined()
     expect(result.MIGRATE_DATABASE_URL).toBeUndefined()
+  })
+
+  it('requires an explicit boolean string for rollout enforcement', () => {
+    expect(
+      validate({ ...VALID_CONFIG, REGISTER_ROLLOUT_ENFORCE: 'true' }).REGISTER_ROLLOUT_ENFORCE,
+    ).toBe('true')
+    expect(messageFor({ ...VALID_CONFIG, REGISTER_ROLLOUT_ENFORCE: 'yes' })).toContain(
+      'REGISTER_ROLLOUT_ENFORCE',
+    )
   })
 
   it('keeps an explicitly configured value over the default', (): void => {

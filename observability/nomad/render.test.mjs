@@ -45,7 +45,7 @@ test('desired slots are distinct across hosts, scale with inventory and reject d
 })
 
 test('scope every panel and paused alert to one queue domain', () => {
-  assert.equal(targets.length, 28)
+  assert.equal(targets.length, 30)
   assert.equal(rules.length, 13)
   assert.equal(new Set(rules.map((r) => r.uid)).size, 13)
   for (const { expr } of targets) {
